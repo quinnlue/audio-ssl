@@ -69,7 +69,7 @@ def test_float16_grad_scaler_reports_unscaled_grad_norm() -> None:
     def first_step_grad_norm(mixed_precision) -> float:
         config = with_device(
             DEFAULT_CASE.training_config(
-                optimizer=SGDOptimizerConfig(lr=0.0), mixed_precision=mixed_precision
+                optimizer=SGDOptimizerConfig(lr=1e-6), mixed_precision=mixed_precision
             ),
             "cuda",
         )
