@@ -1035,7 +1035,11 @@ def _execute_ddp_rank(
             run_config,
             model=model,
             resume_from=resume_from,
-            extra_callbacks=[status_cb, interrupt_cb],
+            extra_callbacks=[
+                status_cb,
+                interrupt_cb,
+                *_in_training_eval_callbacks(spec, run_dir, train_config, device_obj),
+            ],
         )
         checkpoint_cb = next((cb for cb in trainer.callbacks if isinstance(cb, Checkpoint)), None)
         if checkpoint_cb is None:

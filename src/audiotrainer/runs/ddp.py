@@ -97,24 +97,25 @@ def launch_training_ranks(
         cmd.append("--retry-failed")
     proc = subprocess.Popen(cmd, start_new_session=True)
     try:
-        while True:
-            code = proc.poll()
-            if code is not None:
-                return
+        while proc.poll() is None:
             if stop_requested():
-                proc.send_signal(signal.SIGTERM)
-                try:
-                    proc.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=10)
+                _stop_launcher(proc)
                 return
             time.sleep(0.05)
     except BaseException:
-        if proc.poll() is None:
-            proc.send_signal(signal.SIGTERM)
-            try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        _stop_launcher(proc)
         raise
+
+
+def _stop_launcher(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    proc.send_signal(signal.SIGTERM)
+    try:
+        proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=10)
