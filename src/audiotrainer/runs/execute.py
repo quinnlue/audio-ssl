@@ -817,11 +817,17 @@ def execute_run(
                     )
                 prior_status = _read_status(run_dir) or {}
                 state_after = prior_status.get("state")
-                if state_after == "interrupted" or stop.requested:
+                if state_after == "interrupted":
                     return None, 4
                 if state_after == "failed":
                     loaded = RunResult.load(run_dir) if (run_dir / "result.json").exists() else None
                     return loaded, 1
+                if stop.requested and not _training_finalized_in_result(run_dir):
+                    status.update(prior_status)
+                    status["state"] = "interrupted"
+                    status["updated_at"] = _utc_now()
+                    write_json_atomic(run_dir / "status.json", status)
+                    return None, 4
                 if not (run_dir / "result.json").exists():
                     err = {
                         "type": "RuntimeError",

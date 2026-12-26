@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import signal
 import subprocess
@@ -14,6 +15,8 @@ import torch
 import torch.distributed as dist
 
 PROCESS_GROUP_TIMEOUT = timedelta(minutes=60)
+_LAUNCHER_PARENT = "REALSSL_DDP_WORKER_PID"
+_RANK_PARENT = "REALSSL_DDP_LAUNCHER_PID"
 
 
 def is_torchrun_rank() -> bool:
@@ -67,6 +70,26 @@ def assert_devices_available(devices: int, device: torch.device) -> None:
         )
 
 
+def _bind_to_parent(expected_pid: int) -> None:
+    """On Linux, terminate the child if its owner exits unexpectedly."""
+
+    if sys.platform != "linux":
+        return
+    pr_set_pdeathsig = 1
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(pr_set_pdeathsig, int(signal.SIGKILL), 0, 0, 0) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    if os.getppid() != expected_pid:
+        raise RuntimeError("distributed process owner exited during startup")
+
+
+def bind_rank_to_launcher() -> None:
+    expected_pid = os.environ.get(_RANK_PARENT)
+    if expected_pid is not None:
+        _bind_to_parent(int(expected_pid))
+
+
 def launch_training_ranks(
     config: Path,
     run_dir: Path,
@@ -82,7 +105,7 @@ def launch_training_ranks(
     cmd = [
         sys.executable,
         "-m",
-        "torch.distributed.run",
+        "audiotrainer.runs.ddp",
         "--standalone",
         f"--nproc-per-node={nproc}",
         "--max-restarts",
@@ -101,7 +124,8 @@ def launch_training_ranks(
     # Torchrun's callable workers inherit the launcher group, so a queue-wide
     # forced stop also reaches ranks and their DataLoader children.
     owns_group = os.getpid() == os.getpgrp()
-    proc = subprocess.Popen(cmd, start_new_session=not owns_group)
+    env = {**os.environ, _LAUNCHER_PARENT: str(os.getpid())}
+    proc = subprocess.Popen(cmd, start_new_session=not owns_group, env=env)
     group = os.getpgrp() if owns_group else proc.pid
     try:
         while proc.poll() is None:
@@ -127,3 +151,14 @@ def _stop_launcher(proc: subprocess.Popen, group: int) -> None:
         except ProcessLookupError:
             pass
         proc.wait(timeout=10)
+
+def _launch() -> None:
+    from torch.distributed.run import main
+
+    _bind_to_parent(int(os.environ[_LAUNCHER_PARENT]))
+    os.environ[_RANK_PARENT] = str(os.getpid())
+    main()
+
+
+if __name__ == "__main__":
+    _launch()

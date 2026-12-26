@@ -9,12 +9,15 @@ from pathlib import Path
 
 import audiotrainer.synthetic_data  # noqa: F401
 from audiotrainer.runs.check import execute_worker_smoke
+from audiotrainer.runs.ddp import bind_rank_to_launcher, is_torchrun_rank
 from audiotrainer.runs.execute import execute_run
 from audiotrainer.runs.files import write_invalid_config_failure
 from audiotrainer.runs.spec import RunSpecValidationError, load_run_spec
 
 
 def main(argv: list[str] | None = None) -> int:
+    if is_torchrun_rank():
+        bind_rank_to_launcher()
     parser = argparse.ArgumentParser(prog="audiotrainer.runs.worker")
     parser.add_argument("config", type=Path)
     parser.add_argument("run_dir", type=Path)
