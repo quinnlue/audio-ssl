@@ -361,7 +361,6 @@ class Trainer:
             checkpoint_callback._callback_states_provider = self._collect_callback_states
             checkpoint_callback._scaler_state_provider = self._scaler_state_dict
 
-        self._runner_managed = runner_managed
         self._sample_rate_hz = self._resolve_sample_rate()
         self._last_step_perf_counter: float | None = None
         self._throughput_ema: float | None = None
@@ -709,6 +708,8 @@ class Trainer:
         trainer.state.skipped_optimizer_steps = int(
             payload.get("skipped_optimizer_steps", 0)
         )
+        trainer.state.last_metrics = dict(payload.get("last_metrics", {}))
+        trainer.state.last_loss = payload.get("last_loss")
         trainer.state.last_val_metrics = dict(payload.get("last_val_metrics", {}))
         trainer.state.best_metric = payload.get("best_metric")
         trainer.state.best_optimizer_step = payload.get("best_optimizer_step")
@@ -720,10 +721,14 @@ class Trainer:
         present = {cb.callback_name() for cb in trainer.callbacks}
         missing = sorted(set(callback_states) - present)
         if missing:
-            raise RuntimeError(
-                "Trainer.from_checkpoint: checkpoint has callback state for "
-                f"{missing} but those callbacks are not attached"
-            )
+            if not runner_managed:
+                raise RuntimeError(
+                    "Trainer.from_checkpoint: checkpoint has callback state for "
+                    f"{missing} but those callbacks are not attached"
+                )
+            removed = [name for name in missing if callback_states[name]]
+            if removed:
+                logger.warning("Skipping checkpoint state for detached callbacks %s", removed)
         for callback in trainer.callbacks:
             name = callback.callback_name()
             if name in callback_states:
@@ -731,19 +736,6 @@ class Trainer:
 
         restore_training_rng(objective, payload["rng"])
         return trainer
-
-    def write_last_checkpoint(self, path: Path | None = None) -> Path:
-        """Atomically write ``last.pt`` via the attached :class:`Checkpoint` callback."""
-        checkpoint = self._checkpoint_callback()
-        if checkpoint is None:
-            raise RuntimeError("write_last_checkpoint requires an attached Checkpoint callback")
-        return checkpoint.write_last(self.state, path=path)
-
-    def _checkpoint_callback(self) -> Checkpoint | None:
-        for callback in self.callbacks:
-            if isinstance(callback, Checkpoint):
-                return callback
-        return None
 
     def _scaler_state_dict(self) -> dict[str, Any] | None:
         return self._scaler.state_dict() if self._scaler is not None else None

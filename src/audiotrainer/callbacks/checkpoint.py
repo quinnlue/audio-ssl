@@ -58,6 +58,8 @@ def build_checkpoint_payload(
         "resume_epoch": state.epoch,
         "resume_batch_index": state.global_step,  # interpreted mod len(loader) on resume
         "epoch_complete": False,
+        "last_metrics": dict(state.last_metrics),
+        "last_loss": state.last_loss,
         "last_val_metrics": dict(state.last_val_metrics),
         "best_metric": state.best_metric,
         "best_optimizer_step": state.best_optimizer_step,
@@ -140,18 +142,10 @@ class Checkpoint(Callback):
         self._last_last_pt_optimizer_step = state.optimizer_step
         self.emit("checkpoint_written", path=last_path)
 
-    def write_last(self, state: TrainerState, *, path: Path | None = None) -> Path:
+    def write_last(self, state: TrainerState) -> Path:
         """Atomically write ``last.pt`` (for cooperative shutdown without ``on_train_end``)."""
-        if path is None:
-            self._write_last(state)
-            return self.save_dir / "last.pt"
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_save(self._payload(state), path)
-        if path.name == "last.pt" and path.parent == self.save_dir:
-            self._last_last_pt_optimizer_step = state.optimizer_step
-        self.emit("checkpoint_written", path=path)
-        return path
+        self._write_last(state)
+        return self.save_dir / "last.pt"
 
     def _write_checkpoint(self, state: TrainerState, snapshot_name: str) -> None:
         payload = self._payload(state)

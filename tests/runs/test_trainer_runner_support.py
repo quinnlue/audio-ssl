@@ -109,9 +109,14 @@ def test_write_last_checkpoint_without_train_end_hooks(tmp_path: Path) -> None:
     run = DEFAULT_CASE.run(num_batches=2, max_epochs=1, checkpoint=CheckpointConfig(save_dir=str(tmp_path)))
     trainer = run.trainer()
     trainer.state.optimizer_step = 3
-    path = trainer.write_last_checkpoint()
+    trainer.state.last_metrics = {"train/loss": 0.25}
+    trainer.state.last_loss = 0.25
+    writer = next(callback for callback in trainer.callbacks if isinstance(callback, Checkpoint))
+    path = writer.write_last(trainer.state)
     payload = torch.load(path, weights_only=False)
     assert payload["optimizer_step"] == 3
+    assert payload["last_metrics"] == {"train/loss": 0.25}
+    assert payload["last_loss"] == 0.25
 
 
 @dataclass
