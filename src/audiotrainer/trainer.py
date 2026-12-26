@@ -378,6 +378,7 @@ class Trainer:
         self._pending_step_loss_count: float = 0
         self._start_epoch = 0
         self._resume_batch_index = 0
+        self._skip_window_remaining = 0
         self._stop = False
         self._update_session_active = False
         self._updating = False
@@ -872,9 +873,14 @@ class Trainer:
             skip_fn(skip)
             batch_start = skip + 1
             skip = 0
+        self._skip_window_remaining = 0
         for batch_index, batch in enumerate(self.train_loader, start=batch_start):
             if skip > 0:
                 skip -= 1
+                continue
+            if self._skip_window_remaining > 0:
+                self._skip_window_remaining -= 1
+                self.state.global_step += 1
                 continue
             if self._max_steps is not None and self.state.optimizer_step >= self._max_steps:
                 self._stop = True
@@ -885,6 +891,7 @@ class Trainer:
             if not torch.isfinite(loss).all():
                 self._handle_nonfinite("loss", float("nan"))
                 self.state.global_step += 1
+                self._drop_accumulation_window(batch_index, n_batches)
                 continue
 
             # Scale by microbatches in this window (partial last window).
@@ -907,6 +914,25 @@ class Trainer:
                 break
 
         self._resume_batch_index = 0
+        self._skip_window_remaining = 0
+
+    def _drop_accumulation_window(self, batch_index: int, n_batches: int | None) -> None:
+        """Discard the current accumulation window after a skipped microbatch.
+
+        Gradients from earlier microbatches in the window must not leak into the
+        next window. Remaining microbatches of this window are skipped so every
+        rank takes the same path under DDP.
+        """
+        self._clear_accumulation()
+        if n_batches is None:
+            remaining_in_window = self._grad_accum_steps - (
+                (batch_index - 1) % self._grad_accum_steps
+            ) - 1
+        else:
+            start = batch_index - ((batch_index - 1) % self._grad_accum_steps)
+            end = min(start + self._grad_accum_steps - 1, n_batches)
+            remaining_in_window = end - batch_index
+        self._skip_window_remaining = max(remaining_in_window, 0)
 
     def _window_size(self, batch_index: int, n_batches: int | None) -> int:
         if n_batches is None:

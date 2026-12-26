@@ -27,32 +27,28 @@ def test_skip_at_end_of_accumulation_window_drops_leftover_gradients() -> None:
     )
     trainer = run.trainer()
     seen = {"forwards": 0}
-    leftover_after_skip: list[bool] = []
+    leftover_before_next_window: list[bool] = []
     original_forward = type(trainer.objective).forward
-    original_handle = trainer._handle_nonfinite
 
     def exploding_on_window_end(batch):
         seen["forwards"] += 1
+        if seen["forwards"] == 3:
+            leftover_before_next_window.append(
+                any(
+                    param.grad is not None and torch.count_nonzero(param.grad).item() > 0
+                    for param in trainer.objective.parameters()
+                )
+            )
         out = original_forward(trainer.objective, batch)
         if seen["forwards"] == 2:
             out.loss = torch.tensor(float("nan"), requires_grad=True)
         return out
 
-    def record_grads_after_skip(*args, **kwargs):
-        original_handle(*args, **kwargs)
-        leftover_after_skip.append(
-            any(
-                param.grad is not None and torch.count_nonzero(param.grad).item() > 0
-                for param in trainer.objective.parameters()
-            )
-        )
-
     trainer.objective.forward = exploding_on_window_end  # type: ignore[method-assign]
-    trainer._handle_nonfinite = record_grads_after_skip  # type: ignore[method-assign]
     trainer.fit()
 
-    assert leftover_after_skip, "expected the skip policy to handle a non-finite window-end loss"
-    assert leftover_after_skip[0] is False, (
+    assert leftover_before_next_window, "expected training to continue after the skipped window"
+    assert leftover_before_next_window[0] is False, (
         "skip at the end of an accumulation window left gradients from earlier "
         "microbatches; the whole window should be dropped"
     )
