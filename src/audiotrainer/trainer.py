@@ -176,6 +176,10 @@ def _teardown_package_logging(run_dir: Path | None) -> None:
     handler.close()
 
 
+class CooperativeTrainingStop(BaseException):
+    """A coordinated early stop that leaves the distributed group usable."""
+
+
 class Trainer:
     """Single-device SSL trainer.
 
@@ -1287,8 +1291,7 @@ def _broadcast_training_error(exc: BaseException) -> None:
     process-group connection so peers fail their next collective within seconds.
     NCCL does not always surface a peer exit, so abort that backend when present.
     """
-    del exc
-    if dist_world_size() <= 1:
+    if isinstance(exc, CooperativeTrainingStop) or dist_world_size() <= 1:
         return
     try:
         import torch.distributed as dist

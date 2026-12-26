@@ -51,7 +51,7 @@ from audiotrainer.runs.files import (
 from audiotrainer.runs.spec import InitFromCheckpoint, InitFromPretrained, RunSpec, run_identity
 from audiotrainer.state import TrainerState
 from audiotrainer.step import StepContext
-from audiotrainer.trainer import _run_file_logging
+from audiotrainer.trainer import CooperativeTrainingStop, _run_file_logging
 
 
 SCHEMA_VERSION = 1
@@ -59,7 +59,7 @@ _TRACEBACK_TAIL_LINES = 40
 _STATUS_MIN_INTERVAL_SEC = 10.0
 
 
-class RunInterrupted(BaseException):
+class RunInterrupted(CooperativeTrainingStop):
     """Training stopped by SIGINT/SIGTERM after saving a checkpoint."""
 
 
