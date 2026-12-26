@@ -1,4 +1,6 @@
-"""Run configuration loading (no training execution)."""
+"""Run configuration and execution."""
+
+from .execute import RunResult, execute_run, plan_run
 
 from .spec import (
     EvalRequest,
@@ -18,10 +20,13 @@ __all__ = [
     "InitFrom",
     "InitFromCheckpoint",
     "InitFromPretrained",
+    "RunResult",
     "RunSpec",
     "RunSpecValidationError",
+    "execute_run",
     "load_run_spec",
     "load_run_spec_from_mapping",
     "load_run_specs",
+    "plan_run",
     "run_identity",
 ]

@@ -21,6 +21,9 @@ dependencies = [
     "wandb",
 ]
 
+[project.scripts]
+realssl = "audiotrainer.runs.cli:main"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/audiossl", "src/audiotrainer"]
 

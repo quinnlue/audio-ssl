@@ -122,6 +122,11 @@ class ResumableSampler(Sampler[int]):
         self.rank = rank
         self.world_size = world_size
         self._batches_to_skip = 0
+        self._epoch_seed: int | None = None
+
+    def seed_epoch(self, seed: int) -> None:
+        """Seed the next shuffle after any DataLoader worker-seed draw."""
+        self._epoch_seed = seed
 
     def skip_next_batches(self, n: int) -> None:
         """Skip the first ``n`` batches on the next iteration only."""
@@ -134,6 +139,9 @@ class ResumableSampler(Sampler[int]):
         if self.length == 0:
             return []
         if self.shuffle:
+            if self._epoch_seed is not None:
+                self.generator.manual_seed(self._epoch_seed)
+                self._epoch_seed = None
             return torch.randperm(self.length, generator=self.generator).tolist()
         return list(range(self.length))
 

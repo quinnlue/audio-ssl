@@ -1,5 +1,5 @@
 from .augment.augmentor import AugmentationPipeline
-from .build import build_trainer
+from .build import TrainerBuildComponents, build_trainer, build_trainer_components
 from .callbacks import (
     Callback,
     Checkpoint,
@@ -40,7 +40,9 @@ __all__ = [
     "build_optimizer",
     "build_param_groups",
     "build_scheduler",
+    "TrainerBuildComponents",
     "build_trainer",
+    "build_trainer_components",
     "collate_fn",
     "collate_labeled_fn",
     "config_fingerprint",

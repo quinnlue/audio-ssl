@@ -37,6 +37,7 @@ from .callbacks import (
     build_checkpoint_payload,
     sort_callbacks,
 )
+from .data import ResumableSampler
 from .fingerprint import config_fingerprint, resume_compatible_payload
 from .optim import build_optimizer, build_scheduler
 from .provenance import assert_clean_git, collect_provenance
@@ -83,24 +84,71 @@ def _copy_to_cpu(value: Any) -> Any:
     return copy.deepcopy(value)
 
 
-def _configure_package_logging(run_dir: Path | None) -> None:
+_RUN_FILE_HANDLERS: dict[Path, logging.FileHandler] = {}
+_RUN_FILE_HANDLER_COUNTS: dict[Path, int] = {}
+_PACKAGE_LOGGERS = ("audiotrainer", "audiossl")
+
+
+def _ensure_stream_logging() -> None:
     root = logging.getLogger("audiotrainer")
-    if root.handlers:
+    if any(isinstance(h, logging.StreamHandler) for h in root.handlers):
         return
     root.setLevel(logging.INFO)
-    formatter = logging.Formatter("[%(name)s] %(message)s")
     stream = logging.StreamHandler()
-    stream.setFormatter(formatter)
+    stream.setFormatter(logging.Formatter("[%(name)s] %(message)s"))
     root.addHandler(stream)
-    if run_dir is not None:
-        run_dir.mkdir(parents=True, exist_ok=True)
-        file_handler = logging.FileHandler(run_dir / "train.log", encoding="utf-8")
-        file_handler.setFormatter(
-            logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
-        )
-        root.addHandler(file_handler)
-        logging.getLogger("audiossl").addHandler(file_handler)
-        logging.getLogger("audiossl").setLevel(logging.INFO)
+
+
+def _attach_run_file_logging(run_dir: Path) -> Path:
+    _ensure_stream_logging()
+    run_path = Path(run_dir)
+    run_path.mkdir(parents=True, exist_ok=True)
+    if run_path in _RUN_FILE_HANDLERS:
+        _RUN_FILE_HANDLER_COUNTS[run_path] = _RUN_FILE_HANDLER_COUNTS.get(run_path, 1) + 1
+        return run_path
+    file_handler = logging.FileHandler(run_path / "train.log", encoding="utf-8", mode="a")
+    file_handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    )
+    _RUN_FILE_HANDLERS[run_path] = file_handler
+    _RUN_FILE_HANDLER_COUNTS[run_path] = 1
+    for name in _PACKAGE_LOGGERS:
+        log = logging.getLogger(name)
+        log.addHandler(file_handler)
+        if name == "audiossl":
+            log.setLevel(logging.INFO)
+    return run_path
+
+
+@contextlib.contextmanager
+def _run_file_logging(run_dir: Path | None) -> Iterator[None]:
+    """Hold a per-run ``train.log`` handler for the duration of one execution."""
+    if run_dir is None:
+        _ensure_stream_logging()
+        yield
+        return
+    active = _attach_run_file_logging(Path(run_dir))
+    try:
+        yield
+    finally:
+        _teardown_package_logging(active)
+
+
+def _teardown_package_logging(run_dir: Path | None) -> None:
+    if run_dir is None:
+        return
+    run_path = Path(run_dir)
+    count = _RUN_FILE_HANDLER_COUNTS.get(run_path, 0)
+    if count > 1:
+        _RUN_FILE_HANDLER_COUNTS[run_path] = count - 1
+        return
+    _RUN_FILE_HANDLER_COUNTS.pop(run_path, None)
+    handler = _RUN_FILE_HANDLERS.pop(run_path, None)
+    if handler is None:
+        return
+    for name in _PACKAGE_LOGGERS:
+        logging.getLogger(name).removeHandler(handler)
+    handler.close()
 
 
 class Trainer:
@@ -121,6 +169,7 @@ class Trainer:
         run_config: RunConfig | None = None,
         data_fingerprint: str,
         callbacks: Sequence[Callback] = (),
+        runner_managed: bool = False,
     ) -> None:
         if not isinstance(model, AudioModel):
             raise TypeError(f"Trainer expected AudioModel, got {type(model).__name__}")
@@ -273,8 +322,8 @@ class Trainer:
             assert_clean_git(provenance)
 
         run_dir = self._resolve_run_dir()
-        _configure_package_logging(run_dir)
-        if run_dir is not None:
+        _ensure_stream_logging()
+        if run_dir is not None and not runner_managed:
             self._write_run_record(run_dir, fingerprint, provenance)
 
         self.state = TrainerState(
@@ -319,6 +368,7 @@ class Trainer:
             callback.attach(self._emit_event)
         if checkpoint_callback is not None:
             checkpoint_callback._callback_states_provider = self._collect_callback_states
+            checkpoint_callback._scaler_state_provider = self._scaler_state_dict
 
         self._sample_rate_hz = self._resolve_sample_rate()
         self._last_step_perf_counter: float | None = None
@@ -359,30 +409,31 @@ class Trainer:
         self._pending_step_loss_count = 0
         self._stop = False
 
-        try:
-            self._call_callbacks("on_train_start")
-            self._call_objective_hooks("on_train_start")
-            epoch = self._start_epoch
-            while not self._stop:
-                if self._max_epochs is not None and epoch >= self._max_epochs:
-                    break
-                if self._max_steps is not None and self.state.optimizer_step >= self._max_steps:
-                    break
-                self.state.epoch = epoch
-                self._call_callbacks("on_train_epoch_start")
-                self._call_objective_hooks("on_epoch_start")
-                self._train_epoch()
-                self._call_objective_hooks("on_epoch_end")
-                self._call_callbacks("on_train_epoch_end")
-                epoch += 1
-                self._resume_batch_index = 0
-            self._call_objective_hooks("on_train_end")
-            self._call_callbacks("on_train_end")
-        except BaseException as exc:
+        with _run_file_logging(self._resolve_run_dir()):
             try:
-                self._call_callbacks("on_exception", exc=exc)
-            finally:
-                raise
+                self._call_callbacks("on_train_start")
+                self._call_objective_hooks("on_train_start")
+                epoch = self._start_epoch
+                while not self._stop:
+                    if self._max_epochs is not None and epoch >= self._max_epochs:
+                        break
+                    if self._max_steps is not None and self.state.optimizer_step >= self._max_steps:
+                        break
+                    self.state.epoch = epoch
+                    self._call_callbacks("on_train_epoch_start")
+                    self._call_objective_hooks("on_epoch_start")
+                    self._train_epoch()
+                    self._call_objective_hooks("on_epoch_end")
+                    self._call_callbacks("on_train_epoch_end")
+                    epoch += 1
+                    self._resume_batch_index = 0
+                self._call_objective_hooks("on_train_end")
+                self._call_callbacks("on_train_end")
+            except BaseException as exc:
+                try:
+                    self._call_callbacks("on_exception", exc=exc)
+                finally:
+                    raise
         return self.state
 
     @contextlib.contextmanager
@@ -397,21 +448,23 @@ class Trainer:
         self._update_session_active = True
         self._last_step_perf_counter = time.perf_counter()
         try:
-            self._call_callbacks("on_train_start")
-            self._call_objective_hooks("on_train_start")
-            self._call_callbacks("on_train_epoch_start")
-            self._call_objective_hooks("on_epoch_start")
-            self._clear_accumulation()
-            yield self
-            self._call_objective_hooks("on_epoch_end")
-            self._call_callbacks("on_train_epoch_end")
-            self._call_objective_hooks("on_train_end")
-            self._call_callbacks("on_train_end")
-        except BaseException as exc:
-            try:
-                self._call_callbacks("on_exception", exc=exc)
-            finally:
-                raise
+            with _run_file_logging(self._resolve_run_dir()):
+                try:
+                    self._call_callbacks("on_train_start")
+                    self._call_objective_hooks("on_train_start")
+                    self._call_callbacks("on_train_epoch_start")
+                    self._call_objective_hooks("on_epoch_start")
+                    self._clear_accumulation()
+                    yield self
+                    self._call_objective_hooks("on_epoch_end")
+                    self._call_callbacks("on_train_epoch_end")
+                    self._call_objective_hooks("on_train_end")
+                    self._call_callbacks("on_train_end")
+                except BaseException as exc:
+                    try:
+                        self._call_callbacks("on_exception", exc=exc)
+                    finally:
+                        raise
         finally:
             self._update_session_active = False
 
@@ -541,6 +594,7 @@ class Trainer:
         run_config: RunConfig | None = None,
         data_fingerprint: str,
         callbacks: Sequence[Callback] = (),
+        runner_managed: bool = False,
     ) -> Trainer:
         path = Path(path)
         if not path.exists():
@@ -613,6 +667,7 @@ class Trainer:
             run_config=run_config,
             data_fingerprint=data_fingerprint,
             callbacks=callbacks,
+            runner_managed=runner_managed,
         )
 
         trainer.optimizer.load_state_dict(payload["optimizer_state"])
@@ -629,6 +684,16 @@ class Trainer:
                 trainer.scheduler.step()
         else:
             trainer.scheduler.load_state_dict(payload["scheduler_state"])
+
+        scaler_state = payload.get("scaler_state")
+        if trainer._scaler is not None:
+            if scaler_state is None:
+                logger.warning(
+                    "Trainer.from_checkpoint: checkpoint has no scaler_state; "
+                    "continuing with a fresh GradScaler scale"
+                )
+            else:
+                trainer._scaler.load_state_dict(scaler_state)
 
         saved_provenance = payload.get("provenance") or {}
         changed = sorted(
@@ -652,6 +717,8 @@ class Trainer:
         trainer.state.skipped_optimizer_steps = int(
             payload.get("skipped_optimizer_steps", 0)
         )
+        trainer.state.last_metrics = dict(payload.get("last_metrics", {}))
+        trainer.state.last_loss = payload.get("last_loss")
         trainer.state.last_val_metrics = dict(payload.get("last_val_metrics", {}))
         trainer.state.best_metric = payload.get("best_metric")
         trainer.state.best_optimizer_step = payload.get("best_optimizer_step")
@@ -663,17 +730,30 @@ class Trainer:
         present = {cb.callback_name() for cb in trainer.callbacks}
         missing = sorted(set(callback_states) - present)
         if missing:
-            raise RuntimeError(
-                "Trainer.from_checkpoint: checkpoint has callback state for "
-                f"{missing} but those callbacks are not attached"
-            )
+            if not runner_managed:
+                raise RuntimeError(
+                    "Trainer.from_checkpoint: checkpoint has callback state for "
+                    f"{missing} but those callbacks are not attached"
+                )
+            removed = [name for name in missing if callback_states[name]]
+            if removed:
+                logger.warning("Skipping checkpoint state for detached callbacks %s", removed)
         for callback in trainer.callbacks:
             name = callback.callback_name()
             if name in callback_states:
                 callback.load_state_dict(callback_states[name])
 
+        loaded_step = int(payload["optimizer_step"])
+        for callback in trainer.callbacks:
+            if isinstance(callback, Checkpoint):
+                # last.pt already holds this step; a no-op resume must not rewrite it.
+                callback._last_last_pt_optimizer_step = loaded_step
+
         restore_training_rng(objective, payload["rng"])
         return trainer
+
+    def _scaler_state_dict(self) -> dict[str, Any] | None:
+        return self._scaler.state_dict() if self._scaler is not None else None
 
     # ---------------- internals ------------------------------------------
 
@@ -782,7 +862,17 @@ class Trainer:
             loader_generator.manual_seed(data_seed)
 
         skip = self._resume_batch_index
-        for batch_index, batch in enumerate(self.train_loader, start=1):
+        batch_start = 1
+        sampler = getattr(self.train_loader, "sampler", None)
+        if isinstance(sampler, ResumableSampler) and self.train_loader.persistent_workers:
+            # A reconstructed loader draws a new worker seed even when a reused loader does not.
+            sampler.seed_epoch(data_seed)
+        skip_fn = getattr(sampler, "skip_next_batches", None)
+        if skip > 0 and sampler is not None and callable(skip_fn):
+            skip_fn(skip)
+            batch_start = skip + 1
+            skip = 0
+        for batch_index, batch in enumerate(self.train_loader, start=batch_start):
             if skip > 0:
                 skip -= 1
                 continue
