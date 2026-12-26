@@ -75,7 +75,8 @@ def launch_training_ranks(
     retry_failed: bool,
     nproc: int,
     stop_requested,
-) -> None:
+    smoke_steps: int | None = None,
+) -> int:
     """Start ``torch.distributed.run`` and wait, forwarding stop signals."""
 
     cmd = [
@@ -95,13 +96,16 @@ def launch_training_ranks(
     ]
     if retry_failed:
         cmd.append("--retry-failed")
+    if smoke_steps is not None:
+        cmd.extend(("--smoke-steps", str(smoke_steps)))
     proc = subprocess.Popen(cmd, start_new_session=True)
     try:
         while proc.poll() is None:
             if stop_requested():
                 _stop_launcher(proc)
-                return
+                break
             time.sleep(0.05)
+        return proc.wait()
     except BaseException:
         _stop_launcher(proc)
         raise

@@ -8,7 +8,7 @@ import traceback
 from pathlib import Path
 
 import audiotrainer.synthetic_data  # noqa: F401
-from audiotrainer.runs.check import execute_smoke
+from audiotrainer.runs.check import execute_worker_smoke
 from audiotrainer.runs.execute import execute_run
 from audiotrainer.runs.files import write_invalid_config_failure
 from audiotrainer.runs.spec import RunSpecValidationError, load_run_spec
@@ -40,8 +40,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.smoke_steps is not None:
         try:
-            execute_smoke(
+            execute_worker_smoke(
                 spec,
+                args.config,
                 run_dir,
                 device=args.device,
                 steps=args.smoke_steps,
