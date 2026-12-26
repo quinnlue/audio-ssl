@@ -1010,6 +1010,17 @@ class BatchConfig:
     """Batch composition: everything about batching that changes the trained model.
 
     Worker counts and pinning are operational and live in ``RunConfig.loader``.
+
+    With ``devices > 1`` the effective batch is
+    ``per_device_batch_size * gradient_accumulation_steps * devices``. Three
+    differences from a single process with that large batch are accepted and
+    not corrected here:
+
+    * Contrastive objectives use negatives from their own GPU only.
+    * Objectives that average over masked frames, such as wav2vec2, average
+      each GPU first and then across GPUs. That is not quite the same as one
+      large batch.
+    * The learning rate is not scaled automatically.
     """
 
     per_device_batch_size: int

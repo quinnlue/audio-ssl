@@ -14,6 +14,7 @@ from audiossl.config.batch_dataclasses import (
     EncoderOutput,
     ObjectiveOutput,
 )
+from audiossl.distributed import all_reduce_mean
 from audiossl.runtime import apply_runtime_to_module, runtime_seed_scope
 from ..protocols import AugmentationPipeline
 
@@ -169,6 +170,7 @@ class DINOObjective(Objective):
         with torch.no_grad():
             batch_center = output.teacher_logits_uncentered.detach().mean(dim=0)
             batch_center = batch_center.to(device=self.center.device, dtype=self.center.dtype)
+            all_reduce_mean(batch_center)
             momentum = float(self.config.center_momentum)
             self.center.mul_(momentum).add_(batch_center, alpha=1.0 - momentum)
 
