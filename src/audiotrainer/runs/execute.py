@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import os
@@ -157,14 +158,36 @@ def _stored_identity(run_dir: Path) -> str | None:
 def _eval_results_missing(spec: RunSpec, run_dir: Path) -> bool:
     if not spec.evals:
         return False
-    result_path = run_dir / "result.json"
-    if not result_path.exists():
+    from audiotrainer.evals.runner import (
+        eval_params,
+        existing_eval_matches,
+        resolve_checkpoint,
+    )
+    from audiotrainer.evals.source import eval_source_record
+    from audiotrainer.evals.weights import checkpoint_step, load_checkpoint_payload
+
+    ckpt = resolve_checkpoint(run_dir, "last")
+    if ckpt is None:
         return True
-    result = json.loads(result_path.read_text(encoding="utf-8"))
-    evals = result.get("evals") or {}
+    try:
+        payload = load_checkpoint_payload(ckpt)
+    except Exception:
+        return True
+    checkpoint_meta = {
+        "path": "checkpoints/last.pt" if (run_dir / "checkpoints" / "last.pt").is_file()
+        else "checkpoints/model.safetensors",
+        "optimizer_step": checkpoint_step(payload),
+    }
     for request in spec.evals:
-        entry = evals.get(request.name)
-        if not entry or entry.get("state") != "completed":
+        path = run_dir / "evals" / f"{request.name}.json"
+        source = eval_source_record(request.eval)
+        if not existing_eval_matches(
+            path,
+            params=eval_params(request.eval),
+            source_sha256=source["sha256"],
+            weights=request.weights,
+            checkpoint=checkpoint_meta,
+        ):
             return True
     return False
 
@@ -502,10 +525,50 @@ def _export_model(model: AudioModel, path: Path) -> None:
     os.replace(temporary, path)
 
 
-def run_eval_stage(spec: RunSpec, run_dir: Path, result: RunResult) -> RunResult:
+def _in_training_eval_callbacks(spec, run_dir, train_config, device):
+    if not spec.evals:
+        return []
+    from audiotrainer.evals.callback import in_training_callbacks
+
+    return in_training_callbacks(
+        spec.evals, run_dir=run_dir, train_config=train_config, device=device
+    )
+
+
+def run_eval_stage(
+    spec: RunSpec,
+    run_dir: Path,
+    result: RunResult,
+    *,
+    device: str | torch.device | None = None,
+) -> RunResult:
     if not spec.evals:
         return replace(result, state="completed", error=None)
-    raise NotImplementedError("evals are not implemented yet")
+    from audiotrainer.evals.runner import evals_failed, run_evals_on_folder
+
+    status = _read_status(run_dir) or {}
+    status["state"] = "evaluating"
+    status["updated_at"] = _utc_now()
+    write_json_atomic(run_dir / "status.json", status)
+    summaries = run_evals_on_folder(
+        run_dir,
+        spec.evals,
+        device=device if device is not None else spec.train.model.runtime.device,
+        checkpoint="last",
+        spec=spec,
+        status=status,
+    )
+    failed = evals_failed(summaries, spec.evals)
+    state = "evals_failed" if failed else "completed"
+    error = None
+    if failed:
+        error = {
+            "type": "EvalError",
+            "message": "one or more evals failed",
+            "traceback_tail": "",
+            "log": "stdout.log",
+        }
+    return replace(result, state=state, evals=summaries, error=error)
 
 
 def execute_run(
@@ -654,7 +717,13 @@ def execute_run(
                     run_config,
                     model=model,
                     resume_from=resume_from,
-                    extra_callbacks=[status_cb, interrupt_cb],
+                    extra_callbacks=[
+                        status_cb,
+                        interrupt_cb,
+                        *_in_training_eval_callbacks(
+                            spec, run_dir, train_config, device_obj
+                        ),
+                    ],
                 )
             finally:
                 runtime = (
@@ -702,32 +771,24 @@ def execute_run(
             write_json_atomic(run_dir / "status.json", status)
             trainer = None
             del model
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         elif evals_only and (run_dir / "result.json").exists():
             result = RunResult.load(run_dir)
 
         if result is None:
             return None, 1
 
-        try:
-            final = run_eval_stage(spec, run_dir, result)
-        except NotImplementedError as exc:
-            err = _failure_error(exc)
-            if spec.evals:
-                status["state"] = "evals_failed"
-                status["error"] = err
-                failed = replace(result, state="evals_failed", error=err)
-                write_json_atomic(run_dir / "result.json", failed.to_json())
-                write_json_atomic(run_dir / "status.json", status)
-                return failed, 3
-            final = replace(result, state="completed", error=None)
-
+        final = run_eval_stage(spec, run_dir, result, device=device_obj)
         write_json_atomic(run_dir / "result.json", final.to_json())
         status["state"] = final.state
-        status["error"] = None
+        status["error"] = final.error
+        status["current_eval"] = None
         status["optimizer_step"] = final.optimizer_steps
         status["updated_at"] = _utc_now()
         write_json_atomic(run_dir / "status.json", status)
-        return final, 0
+        return final, 0 if final.state == "completed" else 3
 
     except BaseException as exc:
         if isinstance(exc, RunInterrupted):
