@@ -604,7 +604,7 @@ def run_jobs(
                 if not running:
                     break
             else:
-                while pending and free_slots:
+                while pending and free_slots and stop_signum is None:
                     job = pending.pop(0)
                     slot = free_slots.pop(0)
                     job.run_dir.mkdir(parents=True, exist_ok=True)
@@ -625,6 +625,10 @@ def run_jobs(
                     )
                     if on_start is not None:
                         on_start(job, slot)
+                    if stop_signum is not None:
+                        signum = signal.SIGKILL if second_signal else signal.SIGTERM
+                        _signal_group(proc.pid, signum)
+                        break
 
             if not pending and not running:
                 break

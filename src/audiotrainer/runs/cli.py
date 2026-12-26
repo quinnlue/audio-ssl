@@ -1,10 +1,9 @@
-"""realssl command-line interface: run, check, status, and eval."""
+"""``realssl`` command-line interface: run, check, status, and eval."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import subprocess
 import sys
 from pathlib import Path
 
@@ -38,8 +37,7 @@ def _print_input_errors(messages: list[str] | tuple[str, ...], *, json_output: b
     if json_output:
         print(json.dumps({"ok": False, "errors": list(messages)}), flush=True)
     else:
-        print("
-".join(messages), file=sys.stderr)
+        print("\n".join(messages), file=sys.stderr)
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -165,8 +163,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         if args.json:
             print(json.dumps({"ok": False, "errors": errors}))
         else:
-            print("
-".join(errors), file=sys.stderr)
+            print("\n".join(errors), file=sys.stderr)
         return 2
 
     try:
@@ -179,8 +176,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         if args.json:
             print(json.dumps({"ok": False, "errors": list(exc.messages)}))
         else:
-            print("
-".join(exc.messages), file=sys.stderr)
+            print("\n".join(exc.messages), file=sys.stderr)
         return 2
 
     results: list[dict] = []
@@ -250,7 +246,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             if code == 3:
                 exit_code = 3
             elif exit_code == 0:
-                exit_code = code
+                exit_code = int(code)
 
     payload = {"ok": exit_code == 0, "exit_code": exit_code, "runs": results}
     if args.json:

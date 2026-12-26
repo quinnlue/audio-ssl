@@ -487,3 +487,108 @@ def test_unstarted_check_smoke_is_not_reported_ok(tmp_path: Path) -> None:
     for name in unstarted:
         assert by_name[name]["ok"] is False, stdout + stderr
         assert by_name[name]["parameter_count"] is None
+
+
+def test_realssl_eval_cpu_slots_limits_parallelism(tmp_path: Path) -> None:
+    plugin = tmp_path / "score.py"
+    plugin.write_text(
+        "from audiotrainer.evals import Eval, EvalContext, register_eval\n"
+        "@register_eval('slot_score')\n"
+        "class SlotScore(Eval):\n"
+        "    def run(self, model, ctx: EvalContext):\n"
+        "        assert ctx.smoke is False\n"
+        "        return {'score': 1.0}\n",
+        encoding="utf-8",
+    )
+    eval_file = tmp_path / "eval.json"
+    eval_file.write_text(
+        json.dumps({"type": "slot_score", "name": "score", "plugins": [str(plugin)]}),
+        encoding="utf-8",
+    )
+    run_dirs: list[Path] = []
+    for index in range(3):
+        cfg = write_config(tmp_path / f"cfg{index}.json", name=f"run-{index}", max_steps=4)
+        run_dir = tmp_path / "out" / f"run-{index}"
+        code = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "audiotrainer.runs.worker",
+                str(cfg),
+                str(run_dir),
+                "--device",
+                "cpu",
+            ],
+            env=_env(),
+            timeout=DEVICE_TIMEOUT,
+            check=False,
+        ).returncode
+        assert code == 0
+        run_dirs.append(run_dir)
+
+    proc = _popen_cli(
+        [
+            "eval",
+            *(str(path) for path in run_dirs),
+            "--eval",
+            str(eval_file),
+            "--cpu-slots",
+            "2",
+        ]
+    )
+    peak = 0
+
+    def evaluating() -> int:
+        total = 0
+        for run_dir in run_dirs:
+            status_path = run_dir / "status.json"
+            if not status_path.exists():
+                continue
+            state = json.loads(status_path.read_text(encoding="utf-8")).get("state")
+            if state == "evaluating" or RunLock.is_held(run_dir):
+                total += 1
+        return total
+
+    _wait_until(lambda: evaluating() >= 1, timeout=DEVICE_TIMEOUT, proc=proc)
+    deadline = time.monotonic() + DEVICE_TIMEOUT
+    while proc.poll() is None and time.monotonic() < deadline:
+        peak = max(peak, evaluating())
+        if peak > 2:
+            proc.kill()
+            proc.wait(timeout=30)
+            raise AssertionError(f"more than two eval workers at once (peak={peak})")
+        time.sleep(0.02)
+    stdout, stderr = proc.communicate(timeout=DEVICE_TIMEOUT)
+    assert proc.returncode == 0, stdout + stderr
+    assert peak <= 2
+    for run_dir in run_dirs:
+        assert (run_dir / "evals" / "score.json").is_file()
+
+
+def test_check_smoke_runs_config_evals(tmp_path: Path) -> None:
+    plugin = tmp_path / "smoke_eval.py"
+    plugin.write_text(
+        "from audiotrainer.evals import Eval, EvalContext, register_eval\n"
+        "@register_eval('smoke_score')\n"
+        "class SmokeScore(Eval):\n"
+        "    def run(self, model, ctx: EvalContext):\n"
+        "        assert ctx.smoke is True\n"
+        "        assert ctx.max_batches == 2\n"
+        "        return {'ok': 1.0}\n",
+        encoding="utf-8",
+    )
+    cfg = write_config(
+        tmp_path / "cfg.json",
+        name="smoke-eval-run",
+        max_steps=8,
+        extra={
+            "evals": [{"type": "smoke_score", "name": "probe"}],
+            "plugins": [str(plugin)],
+        },
+    )
+    before = set(Path(tempfile.gettempdir()).glob("realssl-check-*"))
+    result = _cli(["check", str(cfg), "--smoke", "first", "--cpu", "--steps", "2"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    created = list(set(Path(tempfile.gettempdir()).glob("realssl-check-*")) - before)
+    assert not created, "smoke temp folder should be removed on success"
+    assert "smoke-eval-run:" in result.stdout and ": ok" in result.stdout.split("smoke-eval-run:")[1]
