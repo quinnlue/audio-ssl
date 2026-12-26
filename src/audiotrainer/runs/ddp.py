@@ -87,8 +87,8 @@ def launch_training_ranks(
         f"--nproc-per-node={nproc}",
         "--max-restarts",
         "0",
-        "-m",
-        "audiotrainer.runs.worker",
+        "--run-path",
+        str(Path(__file__).with_name("worker.py").resolve()),
         str(config),
         str(run_dir),
         "--device",
@@ -98,20 +98,24 @@ def launch_training_ranks(
         cmd.append("--retry-failed")
     if smoke_steps is not None:
         cmd.extend(("--smoke-steps", str(smoke_steps)))
-    proc = subprocess.Popen(cmd, start_new_session=True)
+    # Torchrun's callable workers inherit the launcher group, so a queue-wide
+    # forced stop also reaches ranks and their DataLoader children.
+    owns_group = os.getpid() == os.getpgrp()
+    proc = subprocess.Popen(cmd, start_new_session=not owns_group)
+    group = os.getpgrp() if owns_group else proc.pid
     try:
         while proc.poll() is None:
             if stop_requested():
-                _stop_launcher(proc)
+                _stop_launcher(proc, group)
                 break
             time.sleep(0.05)
         return proc.wait()
     except BaseException:
-        _stop_launcher(proc)
+        _stop_launcher(proc, group)
         raise
 
 
-def _stop_launcher(proc: subprocess.Popen) -> None:
+def _stop_launcher(proc: subprocess.Popen, group: int) -> None:
     if proc.poll() is not None:
         return
     proc.send_signal(signal.SIGTERM)
@@ -119,7 +123,7 @@ def _stop_launcher(proc: subprocess.Popen) -> None:
         proc.wait(timeout=30)
     except subprocess.TimeoutExpired:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(group, signal.SIGKILL)
         except ProcessLookupError:
             pass
         proc.wait(timeout=10)

@@ -66,4 +66,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Torchrun's callable launcher must return on success so it can report the
+    # rank's completion through its multiprocessing result queue.
+    code = main()
+    if code:
+        raise SystemExit(code)
