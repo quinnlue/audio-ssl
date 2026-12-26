@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import shutil
 import sys
@@ -15,13 +16,23 @@ from typing import Any
 
 import torch
 
+from audiossl.distributed import gather_objects, is_main
 from audiossl.modelling.model import AudioModel
 from audiotrainer.callbacks import Callback, Checkpoint
 from audiotrainer.runs.execute import (
+    _StopController,
     _apply_init_weights,
     _build_trainer,
     _with_device,
     _write_config,
+)
+from audiotrainer.runs.ddp import (
+    assert_devices_available,
+    destroy_rank_process_group,
+    init_rank_process_group,
+    is_torchrun_rank,
+    launch_training_ranks,
+    rank_device,
 )
 from audiotrainer.runs.files import RunLock, write_json_atomic
 from audiotrainer.runs.queue import (
@@ -30,7 +41,7 @@ from audiotrainer.runs.queue import (
     check_gpu_mode,
     collect_config_paths,
     run_jobs,
-    select_slots,
+    select_run_slots,
 )
 from audiotrainer.runs.spec import (
     RunSpec,
@@ -40,9 +51,10 @@ from audiotrainer.runs.spec import (
 )
 from audiotrainer.state import TrainerState
 from audiotrainer.step import StepContext
+from audiotrainer.trainer import CooperativeTrainingStop
 
 
-class SmokeStop(BaseException):
+class SmokeStop(CooperativeTrainingStop):
     """Internal stop after the requested number of smoke optimizer steps."""
 
 
@@ -111,12 +123,46 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
+def execute_worker_smoke(
+    spec: RunSpec, config: Path, run_dir: Path, *, device: str, steps: int,
+) -> None:
+    """Run a smoke job locally or across the requested ranks."""
+
+    if spec.devices == 1:
+        execute_smoke(spec, run_dir, device=device, steps=steps)
+        return
+    if is_torchrun_rank():
+        selected = rank_device(device)
+        init_rank_process_group(selected)
+        try:
+            execute_smoke(spec, run_dir, device=selected, steps=steps, evaluate=False)
+        finally:
+            destroy_rank_process_group()
+        return
+
+    selected = torch.device(device)
+    assert_devices_available(spec.devices, selected)
+    stop = _StopController()
+    stop.install()
+    try:
+        code = launch_training_ranks(
+            config, run_dir, device=device, retry_failed=False,
+            nproc=spec.devices, stop_requested=lambda: stop.requested, smoke_steps=steps,
+        )
+    finally:
+        stop.restore()
+    if code != 0 or not (run_dir / "smoke.json").is_file():
+        raise RuntimeError(f"distributed smoke did not complete (launcher exit {code})")
+    _smoke_evals(spec, run_dir, selected)
+
+
 def execute_smoke(
     spec: RunSpec,
     run_dir: str | Path,
     *,
     device: str | torch.device,
     steps: int,
+    evaluate: bool = True,
 ) -> dict[str, Any]:
     """Train ``steps`` optimizer steps with the original horizon, then save and load.
 
@@ -126,7 +172,8 @@ def execute_smoke(
 
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
-    _write_config(spec, run_dir)
+    if is_main():
+        _write_config(spec, run_dir)
     if steps < 1:
         raise ValueError(f"smoke steps must be >= 1, got {steps}")
     device_obj = torch.device(device)
@@ -167,22 +214,21 @@ def execute_smoke(
     if checkpoint_cb is None:
         raise RuntimeError("smoke run expected Checkpoint callback to be attached")
     last_path = checkpoint_cb.write_last(trainer.state)
+    peak = torch.cuda.max_memory_allocated(device_obj) if device_obj.type == "cuda" else 0
+    peak_mem = max(gather_objects(int(peak)))
+    if not is_main():
+        return {}
     payload = torch.load(last_path, map_location="cpu", weights_only=False)
     model_state = payload.get("model_state")
     if not isinstance(model_state, dict):
         raise RuntimeError(f"smoke checkpoint missing model_state: {last_path}")
     trainer.model.load_state_dict(model_state, strict=True)
 
-    _smoke_evals(spec, run_dir, device_obj)
-
     timed = timer.step_seconds[0:]  # first optimizer step already excluded
     seconds_per_step = float(sum(timed) / len(timed)) if timed else None
     estimated_hours = None
     if seconds_per_step is not None:
         estimated_hours = seconds_per_step * float(total_steps) / 3600.0
-    peak_mem = 0
-    if device_obj.type == "cuda":
-        peak_mem = int(torch.cuda.max_memory_allocated(device_obj))
     report = {
         "ok": True,
         "name": spec.name,
@@ -197,6 +243,10 @@ def execute_smoke(
         "checkpoint": "checkpoints/last.pt",
         "updated_at": _utc_now(),
     }
+    if evaluate:
+        del trainer, model, checkpoint_cb, timer, stopper, payload, model_state
+        gc.collect()
+        _smoke_evals(spec, run_dir, device_obj)
     write_json_atomic(run_dir / "smoke.json", report)
     return report
 
@@ -271,17 +321,17 @@ def check_runs(
     except RunSpecValidationError as exc:
         raise QueueInputError(list(exc.messages)) from exc
 
-    reports = [CheckReport(name=spec.name, ok=True) for spec in specs]
-    if smoke == "none":
-        _print_check(reports, json_output=json_output)
-        return reports, 0
-
-    device, slots = select_slots(
+    device, slots = select_run_slots(
+        specs,
         cpu=cpu,
         cpu_slots=cpu_slots,
         gpus=gpus,
         physical_count=physical_count,
     )
+    reports = [CheckReport(name=spec.name, ok=True) for spec in specs]
+    if smoke == "none":
+        _print_check(reports, json_output=json_output)
+        return reports, 0
 
     smoke_specs = specs[:1] if smoke == "first" else list(specs)
     path_by_name: dict[str, Path] = {}

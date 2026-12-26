@@ -8,6 +8,7 @@ import json
 import os
 import signal
 import sys
+import tempfile
 import time
 import traceback
 from dataclasses import dataclass, replace
@@ -25,11 +26,20 @@ from audiossl.config.run import RunConfig
 from audiossl.modelling.model import AudioModel
 from audiossl.pretrained.download import resolve_checkpoint
 from audiossl.pretrained.registry import get_pretrained_spec
+from audiossl.distributed import all_reduce_any, is_main
 from audiossl.runtime import configure_runtime
 
 from audiotrainer.build import build_trainer
 from audiotrainer.callbacks import Callback, Checkpoint
 from audiotrainer.fingerprint import config_fingerprint
+from audiotrainer.runs.ddp import (
+    assert_devices_available,
+    destroy_rank_process_group,
+    init_rank_process_group,
+    is_torchrun_rank,
+    launch_training_ranks,
+    rank_device,
+)
 from audiotrainer.runs.files import (
     RunLock,
     ensure_stdout_log,
@@ -41,7 +51,7 @@ from audiotrainer.runs.files import (
 from audiotrainer.runs.spec import InitFromCheckpoint, InitFromPretrained, RunSpec, run_identity
 from audiotrainer.state import TrainerState
 from audiotrainer.step import StepContext
-from audiotrainer.trainer import _run_file_logging
+from audiotrainer.trainer import CooperativeTrainingStop, _run_file_logging
 
 
 SCHEMA_VERSION = 1
@@ -49,7 +59,7 @@ _TRACEBACK_TAIL_LINES = 40
 _STATUS_MIN_INTERVAL_SEC = 10.0
 
 
-class RunInterrupted(BaseException):
+class RunInterrupted(CooperativeTrainingStop):
     """Training stopped by SIGINT/SIGTERM after saving a checkpoint."""
 
 
@@ -434,6 +444,8 @@ class _StatusCallback(Callback):
         self._previous_seconds = float(state.get("training_seconds", 0.0))
 
     def _touch(self, state: TrainerState, *, force: bool = False) -> None:
+        if not is_main():
+            return
         now = time.monotonic()
         if not force and now - self._last_write < _STATUS_MIN_INTERVAL_SEC:
             return
@@ -478,7 +490,8 @@ class _InterruptCallback(Callback):
         self._stop_if_requested(state)
 
     def _stop_if_requested(self, state: TrainerState) -> None:
-        if not self._stop.requested:
+        requested = all_reduce_any(self._stop.requested)
+        if not requested:
             return
         if self._checkpoint is None:
             raise RuntimeError("RunInterrupt callback is missing its Checkpoint binding")
@@ -642,9 +655,18 @@ def execute_run(
     retry_failed: bool = False,
 ) -> tuple[RunResult | None, int]:
     run_dir = Path(run_dir)
+    if is_torchrun_rank():
+        return _execute_ddp_rank(
+            spec,
+            run_dir,
+            device=device,
+            retry_failed=retry_failed,
+        )
     device_obj = torch.device(device)
-    if spec.devices != 1:
-        print(f"devices={spec.devices} is unsupported by the single-run worker", file=sys.stderr)
+    try:
+        assert_devices_available(spec.devices, device_obj)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
         return None, 2
     train_config = _with_device(spec.train, device_obj)
 
@@ -773,80 +795,125 @@ def execute_run(
             init_ckpt_hash: str | None = None
             interrupt_cb = _InterruptCallback(stop)
             status_cb = _StatusCallback(run_dir, status)
-            model = None
-            try:
-                if resume_from is None and spec.init_from is not None:
-                    model = AudioModel(train_config.model)
-                    init_ckpt_hash = _apply_init_weights(model, spec.init_from, device=device_obj)
-                trainer = _build_trainer(
-                    spec,
-                    train_config,
-                    run_config,
-                    model=model,
-                    resume_from=resume_from,
-                    extra_callbacks=[
-                        status_cb,
-                        interrupt_cb,
-                        *_in_training_eval_callbacks(
-                            spec, run_dir, train_config, device_obj
-                        ),
-                    ],
-                )
-            finally:
-                runtime = (
-                    trainer.state.applied_runtime if trainer is not None
-                    else _applied_runtime_for_train(train_config)
-                )
+            if spec.devices > 1:
                 write_attempt_record(
                     run_dir,
                     attempt,
-                    applied_runtime=runtime,
+                    applied_runtime=_applied_runtime_for_train(train_config),
                     plugins=spec.plugins,
                     resumed_from_step=resumed_step,
-                    init_checkpoint_sha256=init_ckpt_hash,
+                    init_checkpoint_sha256=None,
                 )
-            checkpoint_cb = next((cb for cb in trainer.callbacks if isinstance(cb, Checkpoint)), None)
-            if checkpoint_cb is None:
-                raise RuntimeError("run worker expected Checkpoint callback to be attached")
-            interrupt_cb.bind_checkpoint(checkpoint_cb, len(trainer.train_loader))
-            status["total_optimizer_steps"] = trainer._total_optimizer_steps
+                with tempfile.TemporaryDirectory(prefix=".rank-config-", dir=run_dir) as directory:
+                    launch_cfg = Path(directory) / "config.json"
+                    write_json_atomic(launch_cfg, spec.to_json())
+                    launch_training_ranks(
+                        launch_cfg,
+                        run_dir,
+                        device=str(device_obj),
+                        retry_failed=retry_failed,
+                        nproc=spec.devices,
+                        stop_requested=lambda: stop.requested,
+                    )
+                prior_status = _read_status(run_dir) or {}
+                state_after = prior_status.get("state")
+                if state_after == "interrupted":
+                    return None, 4
+                if state_after == "failed":
+                    loaded = RunResult.load(run_dir) if (run_dir / "result.json").exists() else None
+                    return loaded, 1
+                if stop.requested and not _training_finalized_in_result(run_dir):
+                    status.update(prior_status)
+                    status["state"] = "interrupted"
+                    status["updated_at"] = _utc_now()
+                    write_json_atomic(run_dir / "status.json", status)
+                    return None, 4
+                if not (run_dir / "result.json").exists():
+                    err = {
+                        "type": "RuntimeError",
+                        "message": "DDP training exited without writing result.json",
+                        "traceback_tail": "",
+                        "log": "stdout.log",
+                    }
+                    failed = _persist_failure(run_dir, prior_status or status, None, err)
+                    return failed, 1
+                result = RunResult.load(run_dir)
+                status.update(_read_status(run_dir) or {})
+            else:
+                model = None
+                try:
+                    if resume_from is None and spec.init_from is not None:
+                        model = AudioModel(train_config.model)
+                        init_ckpt_hash = _apply_init_weights(model, spec.init_from, device=device_obj)
+                    trainer = _build_trainer(
+                        spec,
+                        train_config,
+                        run_config,
+                        model=model,
+                        resume_from=resume_from,
+                        extra_callbacks=[
+                            status_cb,
+                            interrupt_cb,
+                            *_in_training_eval_callbacks(
+                                spec, run_dir, train_config, device_obj
+                            ),
+                        ],
+                    )
+                finally:
+                    runtime = (
+                        trainer.state.applied_runtime if trainer is not None
+                        else _applied_runtime_for_train(train_config)
+                    )
+                    write_attempt_record(
+                        run_dir,
+                        attempt,
+                        applied_runtime=runtime,
+                        plugins=spec.plugins,
+                        resumed_from_step=resumed_step,
+                        init_checkpoint_sha256=init_ckpt_hash,
+                    )
+                checkpoint_cb = next((cb for cb in trainer.callbacks if isinstance(cb, Checkpoint)), None)
+                if checkpoint_cb is None:
+                    raise RuntimeError("run worker expected Checkpoint callback to be attached")
+                interrupt_cb.bind_checkpoint(checkpoint_cb, len(trainer.train_loader))
+                status["total_optimizer_steps"] = trainer._total_optimizer_steps
 
-            try:
-                trainer.fit()
-            except RunInterrupted:
-                status["state"] = "interrupted"
+                try:
+                    trainer.fit()
+                except RunInterrupted:
+                    status["state"] = "interrupted"
+                    status["optimizer_step"] = trainer.state.optimizer_step
+                    status["updated_at"] = _utc_now()
+                    ensure_stdout_log(run_dir)
+                    write_json_atomic(run_dir / "status.json", status)
+                    return None, 4
+
+                (run_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
+                _export_model(trainer.model, run_dir / "checkpoints" / "model.safetensors")
+                result = _training_result(
+                    spec,
+                    train_config,
+                    run_dir,
+                    state="evaluating",
+                    data_fingerprint=data_fingerprint,
+                    progress=trainer.state,
+                    train_seconds=status_cb.training_seconds,
+                )
+                write_json_atomic(run_dir / "result.json", result.to_json())
+                status["state"] = "evaluating"
                 status["optimizer_step"] = trainer.state.optimizer_step
-                status["updated_at"] = _utc_now()
-                ensure_stdout_log(run_dir)
                 write_json_atomic(run_dir / "status.json", status)
-                return None, 4
-
-            (run_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
-            _export_model(trainer.model, run_dir / "checkpoints" / "model.safetensors")
-            result = _training_result(
-                spec,
-                train_config,
-                run_dir,
-                state="evaluating",
-                data_fingerprint=data_fingerprint,
-                progress=trainer.state,
-                train_seconds=status_cb.training_seconds,
-            )
-            write_json_atomic(run_dir / "result.json", result.to_json())
-            status["state"] = "evaluating"
-            status["optimizer_step"] = trainer.state.optimizer_step
-            write_json_atomic(run_dir / "status.json", status)
-            _release_trainer_for_evals(
-                trainer, interrupt_cb=interrupt_cb, checkpoint_cb=checkpoint_cb
-            )
-            interrupt_cb = None
-            status_cb = None
-            checkpoint_cb = None
-            trainer = None
-            model = None
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+                _release_trainer_for_evals(
+                    trainer, interrupt_cb=interrupt_cb, checkpoint_cb=checkpoint_cb
+                )
+                interrupt_cb = None
+                status_cb = None
+                checkpoint_cb = None
+                trainer = None
+                model = None
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
         elif evals_only and (run_dir / "result.json").exists():
             result = RunResult.load(run_dir)
 
@@ -940,6 +1007,111 @@ def execute_run(
             log_cm.__exit__(None, None, None)
         stop.restore()
         lock.release()
+
+
+def _execute_ddp_rank(
+    spec: RunSpec,
+    run_dir: Path,
+    *,
+    device: str | torch.device,
+    retry_failed: bool = False,
+) -> tuple[RunResult | None, int]:
+    """Train on one DDP rank. The parent worker owns the lock, evals, and CLI status."""
+
+    del retry_failed
+    _assert_identity(spec, run_dir)
+    device_obj = rank_device(device)
+    init_rank_process_group(device_obj)
+    train_config = _with_device(spec.train, device_obj)
+    run_config = spec.run_config(str(run_dir))
+    last_ckpt = run_dir / "checkpoints" / "last.pt"
+    resume_from = last_ckpt if last_ckpt.exists() else None
+    stop = _StopController()
+    stop.install()
+    trainer = None
+    status = _read_status(run_dir) or {}
+    status_cb = _StatusCallback(run_dir, status)
+    interrupt_cb = _InterruptCallback(stop)
+    data_fingerprint = _capture_data_fingerprint(spec)
+    try:
+        model: AudioModel | None = None
+        if resume_from is None and spec.init_from is not None:
+            model = AudioModel(train_config.model)
+            _apply_init_weights(model, spec.init_from, device=device_obj)
+        trainer = _build_trainer(
+            spec,
+            train_config,
+            run_config,
+            model=model,
+            resume_from=resume_from,
+            extra_callbacks=[
+                status_cb,
+                interrupt_cb,
+                *_in_training_eval_callbacks(spec, run_dir, train_config, device_obj),
+            ],
+        )
+        checkpoint_cb = next((cb for cb in trainer.callbacks if isinstance(cb, Checkpoint)), None)
+        if checkpoint_cb is None:
+            raise RuntimeError("run worker expected Checkpoint callback to be attached")
+        interrupt_cb.bind_checkpoint(checkpoint_cb, len(trainer.train_loader))
+        status["total_optimizer_steps"] = trainer._total_optimizer_steps
+        try:
+            trainer.fit()
+        except RunInterrupted:
+            if is_main():
+                status["state"] = "interrupted"
+                status["optimizer_step"] = trainer.state.optimizer_step
+                status["updated_at"] = _utc_now()
+                ensure_stdout_log(run_dir)
+                write_json_atomic(run_dir / "status.json", status)
+            return None, 4
+
+        if is_main():
+            (run_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
+            _export_model(trainer.model, run_dir / "checkpoints" / "model.safetensors")
+            result = _training_result(
+                spec,
+                train_config,
+                run_dir,
+                state="evaluating",
+                data_fingerprint=data_fingerprint,
+                progress=trainer.state,
+                train_seconds=status_cb.training_seconds,
+            )
+            write_json_atomic(run_dir / "result.json", result.to_json())
+            status["state"] = "evaluating"
+            status["optimizer_step"] = trainer.state.optimizer_step
+            status["updated_at"] = _utc_now()
+            write_json_atomic(run_dir / "status.json", status)
+            return result, 0
+        return None, 0
+    except BaseException as exc:
+        if isinstance(exc, RunInterrupted):
+            if is_main():
+                saved_step = _checkpoint_optimizer_step(last_ckpt)
+                status["state"] = "interrupted"
+                if saved_step is not None:
+                    status["optimizer_step"] = saved_step
+                status["updated_at"] = _utc_now()
+                ensure_stdout_log(run_dir)
+                write_json_atomic(run_dir / "status.json", status)
+            return None, 4
+        err = _failure_error(exc)
+        if is_main():
+            result = _training_result(
+                spec,
+                train_config,
+                run_dir,
+                state="failed",
+                data_fingerprint=data_fingerprint,
+                progress=trainer.state if trainer is not None else None,
+                error=err,
+            )
+            _persist_failure(run_dir, status or {"name": spec.name}, result, err)
+        return None, 1
+    finally:
+        stop.restore()
+        destroy_rank_process_group()
 
 
 __all__ = [

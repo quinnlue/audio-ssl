@@ -8,13 +8,16 @@ import traceback
 from pathlib import Path
 
 import audiotrainer.synthetic_data  # noqa: F401
-from audiotrainer.runs.check import execute_smoke
+from audiotrainer.runs.check import execute_worker_smoke
+from audiotrainer.runs.ddp import bind_rank_to_launcher, is_torchrun_rank
 from audiotrainer.runs.execute import execute_run
 from audiotrainer.runs.files import write_invalid_config_failure
 from audiotrainer.runs.spec import RunSpecValidationError, load_run_spec
 
 
 def main(argv: list[str] | None = None) -> int:
+    if is_torchrun_rank():
+        bind_rank_to_launcher()
     parser = argparse.ArgumentParser(prog="audiotrainer.runs.worker")
     parser.add_argument("config", type=Path)
     parser.add_argument("run_dir", type=Path)
@@ -40,8 +43,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.smoke_steps is not None:
         try:
-            execute_smoke(
+            execute_worker_smoke(
                 spec,
+                args.config,
                 run_dir,
                 device=args.device,
                 steps=args.smoke_steps,
@@ -65,4 +69,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Torchrun's callable launcher must return on success so it can report the
+    # rank's completion through its multiprocessing result queue.
+    code = main()
+    if code:
+        raise SystemExit(code)

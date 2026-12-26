@@ -9,6 +9,8 @@ from typing import Any, ClassVar
 
 import torch
 
+from audiossl.distributed import is_main
+
 from audiossl.config import AudioSSLTrainingConfig, WandBConfig
 
 from ..fingerprint import _to_plain
@@ -80,6 +82,8 @@ class WandBLogger(Callback):
         self._run_id = state.get("run_id")
 
     def on_train_start(self, state: TrainerState) -> None:
+        if not is_main():
+            return
         self._finished = False
         self._last_logged_step = 0
         self._agg_sum.clear()
@@ -118,6 +122,8 @@ class WandBLogger(Callback):
 
     def on_optimizer_step(self, state: TrainerState, ctx: StepContext) -> None:
         del ctx
+        if not is_main():
+            return
         step = state.optimizer_step
         if self._run is None or step == 0:
             return
@@ -146,7 +152,7 @@ class WandBLogger(Callback):
         self._last_logged_step = step
 
     def on_checkpoint_written(self, state: TrainerState, path: Path) -> None:
-        if not self._config.upload_checkpoints or self._run is None:
+        if not is_main() or not self._config.upload_checkpoints or self._run is None:
             return
         try:
             import wandb
@@ -168,6 +174,8 @@ class WandBLogger(Callback):
         )
 
     def on_validation_end(self, state: TrainerState) -> None:
+        if not is_main():
+            return
         produced = state.last_produced_val_metrics
         if self._run is not None and produced:
             self._log(dict(produced), state.optimizer_step)
@@ -180,10 +188,14 @@ class WandBLogger(Callback):
 
     def on_train_end(self, state: TrainerState) -> None:
         del state
+        if not is_main():
+            return
         self._finish(exit_code=0)
 
     def on_exception(self, state: TrainerState, exc: BaseException) -> None:
         del state, exc
+        if not is_main():
+            return
         self._finish(exit_code=1)
 
     def _finish(self, *, exit_code: int) -> None:

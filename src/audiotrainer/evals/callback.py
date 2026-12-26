@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import torch
+from audiossl.distributed import broadcast_object, is_main
 from audiossl.runtime import derive_seed
 
 from audiotrainer.callbacks.callback import Callback
@@ -81,40 +82,54 @@ class InTrainingEvalCallback(Callback):
 
     def _run_eval(self, state: TrainerState) -> None:
         self.emit("validation_start")
-        seed = derive_seed(state.applied_runtime.seed, self.request.name)
-        metrics: dict[str, float] = {}
-        error: dict[str, Any] | None = None
-        model_copy = None
-        try:
-            with isolate_random_state(seed=seed):
-                model_copy = copy.deepcopy(state.model)
-                objective_state = state.objective.state_dict()
-                if self.request.weights == "teacher":
-                    load_eval_weights(
-                        model_copy, {"objective_state": objective_state},
-                        weights="teacher", checkpoint_path=self.run_dir,
+        payload: dict[str, Any]
+        if is_main():
+            seed = derive_seed(state.applied_runtime.seed, self.request.name)
+            metrics: dict[str, float] = {}
+            error: dict[str, Any] | None = None
+            model_copy = None
+            try:
+                with isolate_random_state(seed=seed):
+                    model_copy = copy.deepcopy(state.model)
+                    objective_state = state.objective.state_dict()
+                    if self.request.weights == "teacher":
+                        load_eval_weights(
+                            model_copy, {"objective_state": objective_state},
+                            weights="teacher", checkpoint_path=self.run_dir,
+                        )
+                    ctx = EvalContext(
+                        device=self.device,
+                        seed=seed,
+                        out_dir=self.run_dir / "evals" / self.request.name,
+                        run_dir=self.run_dir,
+                        optimizer_step=state.optimizer_step,
+                        train_config=self.train_config,
+                        objective_state=objective_state,
                     )
-                ctx = EvalContext(
-                    device=self.device,
-                    seed=seed,
-                    out_dir=self.run_dir / "evals" / self.request.name,
-                    run_dir=self.run_dir,
-                    optimizer_step=state.optimizer_step,
-                    train_config=self.train_config,
-                    objective_state=objective_state,
-                )
-                raw = self.request.eval.run(model_copy, ctx)
-            produced = normalize_eval_metrics(raw)
-            metrics = {
-                f"val/{self.request.name}/{key}": value
-                for key, value in produced.items()
+                    raw = self.request.eval.run(model_copy, ctx)
+                produced = normalize_eval_metrics(raw)
+                metrics = {
+                    f"val/{self.request.name}/{key}": value
+                    for key, value in produced.items()
+                }
+            except (Exception, SystemExit) as exc:  # noqa: BLE001 — training must continue
+                logger.exception("in-training eval %s failed", self.request.name)
+                error = {"type": type(exc).__name__, "message": str(exc)}
+            finally:
+                del model_copy
+            row = {
+                "optimizer_step": state.optimizer_step,
+                "metrics": {
+                    key.split("/", 2)[-1]: value for key, value in metrics.items()
+                },
+                "state": "completed" if error is None and metrics else "failed",
+                "error": error,
             }
-        except (Exception, SystemExit) as exc:  # noqa: BLE001 — training must continue
-            logger.exception("in-training eval %s failed", self.request.name)
-            error = {"type": type(exc).__name__, "message": str(exc)}
-        finally:
-            del model_copy
-
+            payload = {"metrics": metrics, "row": row}
+        else:
+            payload = {"metrics": {}, "row": None}
+        payload = broadcast_object(payload)
+        metrics = dict(payload.get("metrics") or {})
         if metrics:
             state.last_produced_val_metrics = dict(metrics)
             merged = dict(state.last_val_metrics)
@@ -122,16 +137,9 @@ class InTrainingEvalCallback(Callback):
             state.last_val_metrics = merged
         else:
             state.last_produced_val_metrics = {}
-
-        row = {
-            "optimizer_step": state.optimizer_step,
-            "metrics": {
-                key.split("/", 2)[-1]: value for key, value in metrics.items()
-            },
-            "state": "completed" if error is None and metrics else "failed",
-            "error": error,
-        }
-        _append_jsonl(self.run_dir / "evals" / f"{self.request.name}.steps.jsonl", row)
+        row = payload.get("row")
+        if is_main() and row is not None:
+            _append_jsonl(self.run_dir / "evals" / f"{self.request.name}.steps.jsonl", row)
         self._last_step = state.optimizer_step
         self.emit("validation_end")
 

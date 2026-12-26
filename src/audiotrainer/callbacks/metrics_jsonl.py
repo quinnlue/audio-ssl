@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+
+from audiossl.distributed import is_main
 from typing import Any, ClassVar, TextIO
 
 from ..state import TrainerState
@@ -23,12 +25,14 @@ class MetricsJsonlLogger(Callback):
 
     def on_train_start(self, state: TrainerState) -> None:
         del state
+        if not is_main():
+            return
         self._run_dir.mkdir(parents=True, exist_ok=True)
         self._fp = self._path.open("a", encoding="utf-8")
 
     def on_optimizer_step(self, state: TrainerState, ctx: StepContext) -> None:
         del ctx
-        if self._fp is None:
+        if not is_main() or self._fp is None:
             return
         payload = {
             "epoch": state.epoch,
@@ -42,7 +46,7 @@ class MetricsJsonlLogger(Callback):
 
     def on_validation_end(self, state: TrainerState) -> None:
         produced = state.last_produced_val_metrics
-        if self._fp is None or not produced:
+        if not is_main() or self._fp is None or not produced:
             return
         payload = {
             "event": "validation",
