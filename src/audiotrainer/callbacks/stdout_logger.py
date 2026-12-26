@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from typing import ClassVar
 
+from audiossl.distributed import is_main
+
 from audiossl.config.batch_dataclasses import AudioBatch, ObjectiveOutput
 
 from ..state import TrainerState
@@ -33,6 +35,8 @@ class StdoutLogger(Callback):
         self._last_logged_step = 0
 
     def on_train_start(self, state: TrainerState) -> None:
+        if not is_main():
+            return
         max_epochs = state.train_config.trainer.loop.max_epochs
         max_steps = state.train_config.trainer.loop.max_steps
         logger.info(
@@ -46,6 +50,8 @@ class StdoutLogger(Callback):
 
     def on_optimizer_step(self, state: TrainerState, ctx: StepContext) -> None:
         del ctx
+        if not is_main():
+            return
         step = state.optimizer_step
         if step == 0 or step == self._last_logged_step:
             return
@@ -65,6 +71,8 @@ class StdoutLogger(Callback):
         del state, batch, output
 
     def on_validation_end(self, state: TrainerState) -> None:
+        if not is_main():
+            return
         if not state.last_val_metrics:
             logger.info(
                 "validation epoch=%s step=%s", state.epoch, state.optimizer_step

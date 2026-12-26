@@ -9,6 +9,7 @@ from typing import Any, ClassVar
 import torch
 
 from audiossl.config.run import CheckpointConfig
+from audiossl.distributed import gather_objects, is_main, world_size
 
 from ..fingerprint import _to_plain
 from ..rng import capture_training_rng
@@ -37,11 +38,12 @@ def build_checkpoint_payload(
     """Build the on-disk checkpoint payload. Exposed for testing and tooling."""
 
     rng = capture_training_rng(state.objective)
+    rng_by_rank = gather_objects(rng)
     # Single source of truth: objective_state includes the student model.
     objective_state = state.objective.state_dict()
     from dataclasses import asdict
 
-    return {
+    payload = {
         "objective_state": objective_state,
         "model_state": {
             key.removeprefix("model."): value
@@ -63,7 +65,8 @@ def build_checkpoint_payload(
         "last_val_metrics": dict(state.last_val_metrics),
         "best_metric": state.best_metric,
         "best_optimizer_step": state.best_optimizer_step,
-        "rng": rng,
+        "rng": rng_by_rank[0],
+        "world_size": world_size(),
         "config_fingerprint": state.config_fingerprint,
         "data_fingerprint": state.data_fingerprint,
         "train_config": _to_plain(asdict(state.train_config)),
@@ -71,6 +74,9 @@ def build_checkpoint_payload(
         "callbacks": callback_states or {},
         "scaler_state": scaler_state,
     }
+    if world_size() > 1:
+        payload["rng_by_rank"] = rng_by_rank
+    return payload
 
 
 class Checkpoint(Callback):
@@ -137,9 +143,12 @@ class Checkpoint(Callback):
         )
 
     def _write_last(self, state: TrainerState) -> None:
-        last_path = self.save_dir / "last.pt"
-        _atomic_save(self._payload(state), last_path)
+        payload = self._payload(state)
         self._last_last_pt_optimizer_step = state.optimizer_step
+        if not is_main():
+            return
+        last_path = self.save_dir / "last.pt"
+        _atomic_save(payload, last_path)
         self.emit("checkpoint_written", path=last_path)
 
     def write_last(self, state: TrainerState) -> Path:
@@ -149,9 +158,11 @@ class Checkpoint(Callback):
 
     def _write_checkpoint(self, state: TrainerState, snapshot_name: str) -> None:
         payload = self._payload(state)
+        self._last_last_pt_optimizer_step = state.optimizer_step
+        if not is_main():
+            return
         last_path = self.save_dir / "last.pt"
         _atomic_save(payload, last_path)
-        self._last_last_pt_optimizer_step = state.optimizer_step
         self.emit("checkpoint_written", path=last_path)
         snapshot_path = self.save_dir / snapshot_name
         _atomic_save(payload, snapshot_path)
@@ -165,8 +176,11 @@ class Checkpoint(Callback):
         if self._is_better(metric, state.best_metric):
             state.best_metric = metric
             state.best_optimizer_step = state.optimizer_step
+            payload = self._payload(state)
+            if not is_main():
+                return
             best_path = self.save_dir / "best.pt"
-            _atomic_save(self._payload(state), best_path)
+            _atomic_save(payload, best_path)
             self.emit("checkpoint_written", path=best_path)
 
     def _prune_rotated(self, prefix: str) -> None:

@@ -7,6 +7,7 @@ import copy
 import json
 import logging
 import math
+import random
 import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict
@@ -23,6 +24,16 @@ from audiossl.config import (
 )
 from audiossl.config.batch_dataclasses import AudioBatch, ObjectiveOutput
 from audiossl.config.run import RunConfig
+from audiossl.distributed import (
+    all_reduce_any,
+    all_reduce_mean,
+    all_reduce_sum,
+    broadcast_object,
+    gather_objects,
+    is_main,
+    rank as dist_rank,
+    world_size as dist_world_size,
+)
 from audiossl.modelling.model import AudioModel
 from audiossl.modelling.objectives._base import OBJECTIVE_HOOKS, Objective
 from audiossl.runtime import apply_global_runtime, derive_seed
@@ -68,6 +79,18 @@ _SNAPSHOT_FIELDS = (
     "best_metric",
     "best_optimizer_step",
 )
+
+
+def _reseed_for_rank(seed: int) -> None:
+    """Give ranks after 0 a distinct global RNG stream after shared construction."""
+    current = dist_rank()
+    if current <= 0:
+        return
+    rank_seed = derive_seed(seed, f"global/rank{current}")
+    random.seed(rank_seed)
+    torch.manual_seed(rank_seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(rank_seed)
 
 
 def _copy_to_cpu(value: Any) -> Any:
@@ -123,6 +146,9 @@ def _attach_run_file_logging(run_dir: Path) -> Path:
 @contextlib.contextmanager
 def _run_file_logging(run_dir: Path | None) -> Iterator[None]:
     """Hold a per-run ``train.log`` handler for the duration of one execution."""
+    if not is_main():
+        yield
+        return
     if run_dir is None:
         _ensure_stream_logging()
         yield
@@ -286,6 +312,7 @@ class Trainer:
                 )
 
         apply_global_runtime(model.config.runtime)
+        _reseed_for_rank(model.config.runtime.seed)
 
         self.model = model
         self.objective = objective
@@ -323,7 +350,7 @@ class Trainer:
 
         run_dir = self._resolve_run_dir()
         _ensure_stream_logging()
-        if run_dir is not None and not runner_managed:
+        if run_dir is not None and not runner_managed and is_main():
             self._write_run_record(run_dir, fingerprint, provenance)
 
         self.state = TrainerState(
@@ -338,7 +365,8 @@ class Trainer:
             applied_runtime=model.applied_runtime,
             provenance=provenance,
         )
-        logger.info("run fingerprint=%s provenance=%s", fingerprint, provenance)
+        if is_main():
+            logger.info("run fingerprint=%s provenance=%s", fingerprint, provenance)
 
         auto_callbacks: list[Callback] = []
         if run_dir is not None:
@@ -383,6 +411,32 @@ class Trainer:
         self._update_session_active = False
         self._updating = False
         self._last_output: ObjectiveOutput | None = None
+        self._ddp = None
+        if dist_world_size() > 1:
+            ddp_kwargs: dict[str, Any] = {
+                "broadcast_buffers": False,
+                "find_unused_parameters": False,
+            }
+            if device.type == "cuda":
+                index = device.index if device.index is not None else torch.cuda.current_device()
+                ddp_kwargs["device_ids"] = [index]
+            self._ddp = torch.nn.parallel.DistributedDataParallel(objective, **ddp_kwargs)
+        self._assert_equal_loader_lengths()
+        if is_main():
+            batch = self.train_config.trainer.batch
+            effective = (
+                batch.per_device_batch_size
+                * batch.gradient_accumulation_steps
+                * dist_world_size()
+            )
+            logger.info(
+                "effective batch size=%s (per_device_batch_size=%s "
+                "gradient_accumulation_steps=%s devices=%s)",
+                effective,
+                batch.per_device_batch_size,
+                batch.gradient_accumulation_steps,
+                dist_world_size(),
+            )
 
     @classmethod
     def from_config(
@@ -434,6 +488,7 @@ class Trainer:
                 try:
                     self._call_callbacks("on_exception", exc=exc)
                 finally:
+                    _broadcast_training_error(exc)
                     raise
         return self.state
 
@@ -607,6 +662,14 @@ class Trainer:
             weights_only=False,
         )
 
+        saved_world_size = int(payload.get("world_size", 1))
+        if saved_world_size != dist_world_size():
+            raise RuntimeError(
+                "Trainer.from_checkpoint: refusing to resume with a different world_size. "
+                f"checkpoint world_size={saved_world_size}, current world_size={dist_world_size()}. "
+                "DDP resumes must use the same number of processes as the original run."
+            )
+
         global_step = int(payload["global_step"])
         epoch = int(payload["epoch"])
         try:
@@ -750,7 +813,11 @@ class Trainer:
                 # last.pt already holds this step; a no-op resume must not rewrite it.
                 callback._last_last_pt_optimizer_step = loaded_step
 
-        restore_training_rng(objective, payload["rng"])
+        rng_by_rank = payload.get("rng_by_rank")
+        if rng_by_rank is not None:
+            restore_training_rng(objective, rng_by_rank[dist_rank()])
+        else:
+            restore_training_rng(objective, payload["rng"])
         return trainer
 
     def _scaler_state_dict(self) -> dict[str, Any] | None:
@@ -834,6 +901,39 @@ class Trainer:
             step_was_skipped=step_was_skipped,
         )
 
+    def _assert_equal_loader_lengths(self) -> None:
+        if self.train_loader is None:
+            return
+        try:
+            length = len(self.train_loader)
+        except TypeError:
+            length = None
+        lengths = gather_objects(length)
+        if len(set(lengths)) != 1:
+            raise RuntimeError(
+                "Trainer: train_loader length differs across ranks "
+                f"{lengths}; unequal lengths hang DDP"
+            )
+
+    def _train_module(self):
+        return self._ddp if self._ddp is not None else self.objective
+
+    @contextlib.contextmanager
+    def _ddp_sync_ctx(self, *, sync: bool):
+        if self._ddp is None or sync:
+            yield
+            return
+        with self._ddp.no_sync():
+            yield
+
+    def _average_batch_norm_buffers(self) -> None:
+        for module in self.objective.modules():
+            if isinstance(module, torch.nn.BatchNorm1d):
+                if module.running_mean is not None:
+                    all_reduce_mean(module.running_mean.data)
+                if module.running_var is not None:
+                    all_reduce_mean(module.running_var.data)
+
     def _forward_batch(self, batch: AudioBatch) -> tuple[AudioBatch, ObjectiveOutput]:
         batch = self._move_batch(batch)
         input_seconds = float(batch.mask.sum().item()) / self._sample_rate_hz
@@ -841,7 +941,7 @@ class Trainer:
         self._pending_step_input_seconds += input_seconds
         self._call_callbacks("on_train_batch_start", batch=batch)
         with self._autocast_ctx():
-            output = self.objective(batch)
+            output = self._train_module()(batch)
         self._call_objective_hooks("on_after_forward", output)
         return batch, output
 
@@ -882,30 +982,33 @@ class Trainer:
                 self._skip_window_remaining -= 1
                 self.state.global_step += 1
                 continue
+            self._stop = all_reduce_any(self._stop)
             if self._max_steps is not None and self.state.optimizer_step >= self._max_steps:
                 self._stop = True
                 break
-
-            batch, output = self._forward_batch(batch)
-            loss = output.loss
-            if not torch.isfinite(loss).all():
-                self._handle_nonfinite("loss", float("nan"))
-                self.state.global_step += 1
-                self._drop_accumulation_window(batch_index, n_batches)
-                continue
-
-            # Scale by microbatches in this window (partial last window).
-            window_size = self._window_size(batch_index, n_batches)
-            scaled = loss / window_size
-            self._backward(scaled)
-            self._pending_step_loss_sum += float(loss.detach().item())
-            self._pending_step_loss_count += 1
-            self.state.global_step += 1
 
             is_step_boundary = (
                 batch_index % self._grad_accum_steps == 0
                 or (n_batches is not None and batch_index == n_batches)
             )
+            with self._ddp_sync_ctx(sync=is_step_boundary):
+                batch, output = self._forward_batch(batch)
+                loss = output.loss
+                nonfinite = all_reduce_any(not bool(torch.isfinite(loss).all()))
+                if nonfinite:
+                    self._handle_nonfinite("loss", float("nan"))
+                    self.state.global_step += 1
+                    self._drop_accumulation_window(batch_index, n_batches)
+                    continue
+
+                # Scale by microbatches in this window (partial last window).
+                window_size = self._window_size(batch_index, n_batches)
+                scaled = loss / window_size
+                self._backward(scaled)
+            self._pending_step_loss_sum += float(loss.detach().item())
+            self._pending_step_loss_count += 1
+            self.state.global_step += 1
+
             if is_step_boundary:
                 self._optimizer_step_boundary()
 
@@ -972,7 +1075,7 @@ class Trainer:
             ),
             error_if_nonfinite=False,
         )
-        if not torch.isfinite(grad_norm):
+        if all_reduce_any(not bool(torch.isfinite(grad_norm))):
             self._handle_nonfinite("grad_norm", float(grad_norm))
             if self._scaler is not None:
                 self._scaler.update()
@@ -1007,9 +1110,17 @@ class Trainer:
             self.state.last_loss = (
                 self._pending_step_loss_sum / self._pending_step_loss_count
             )
-        self._update_throughput(self._pending_step_input_seconds)
+        if self.state.last_loss is not None:
+            loss_tensor = torch.tensor(float(self.state.last_loss), dtype=torch.float64)
+            self.state.last_loss = float(all_reduce_mean(loss_tensor).item())
+        seconds_tensor = torch.tensor(
+            float(self._pending_step_input_seconds), dtype=torch.float64
+        )
+        summed_seconds = float(all_reduce_sum(seconds_tensor).item())
+        self._update_throughput(summed_seconds)
         self._clear_accumulation()
 
+        self._average_batch_norm_buffers()
         ctx = self._step_context(step_was_skipped=False)
         self._call_objective_hooks("on_after_optimizer_step", ctx_override=ctx)
         self.state.last_metrics = self._collect_metrics(ctx, objective_metrics)
@@ -1017,6 +1128,7 @@ class Trainer:
 
         if self._max_steps is not None and self.state.optimizer_step >= self._max_steps:
             self._stop = True
+        self._stop = all_reduce_any(self._stop)
 
     def _collect_metrics(
         self, ctx: StepContext, objective_metrics: dict[str, float] | None = None
@@ -1165,6 +1277,22 @@ class Trainer:
             self.objective.on_after_forward(output, ctx)
             return
         getattr(self.objective, name)(ctx)
+
+
+def _broadcast_training_error(exc: BaseException) -> None:
+    """Best-effort notice so other ranks fail instead of waiting on a collective."""
+    if dist_world_size() <= 1:
+        return
+    try:
+        broadcast_object(
+            {
+                "rank": dist_rank(),
+                "type": type(exc).__name__,
+                "message": str(exc),
+            }
+        )
+    except Exception:
+        return
 
 
 def _matches_resume_config(

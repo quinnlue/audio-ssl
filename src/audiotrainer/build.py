@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -16,6 +17,8 @@ from audiossl.modelling.model import AudioModel
 from audiossl.modelling.objectives import build_objective
 from audiossl.modelling.objectives._base import Objective
 from audiossl.rng import new_manual_seed_generator
+from audiossl.distributed import rank as dist_rank
+from audiossl.distributed import world_size as dist_world_size
 from audiossl.runtime import derive_seed
 
 from .augment import AugmentationPipeline
@@ -30,6 +33,30 @@ logger = logging.getLogger(__name__)
 def _worker_init_fn(worker_id: int) -> None:
     worker_seed = torch.initial_seed() % 2**31
     torch.manual_seed(worker_seed + worker_id)
+
+
+def _rank_component_seed(seed: int, component: str) -> int:
+    """Rank 0 keeps ``component``; later ranks use ``component/rank{r}``."""
+    current = dist_rank()
+    if current <= 0:
+        return derive_seed(seed, component)
+    return derive_seed(seed, f"{component}/rank{current}")
+
+
+def _make_train_loader(data: DataModule, batch, loader, *, generator: torch.Generator):
+    kwargs = {"generator": generator}
+    try:
+        parameters = inspect.signature(data.make_train_loader).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    accepts_var_kw = any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters.values()
+    )
+    if accepts_var_kw or "rank" in parameters:
+        kwargs["rank"] = dist_rank()
+    if accepts_var_kw or "world_size" in parameters:
+        kwargs["world_size"] = dist_world_size()
+    return data.make_train_loader(batch, loader, **kwargs)
 
 
 @dataclass(frozen=True)
@@ -78,7 +105,7 @@ def build_trainer_components(
 
     augmentor = None
     if train_config.trainer.augmentor is not None:
-        aug_gen = new_manual_seed_generator(derive_seed(seed, "augment"), rng_device)
+        aug_gen = new_manual_seed_generator(_rank_component_seed(seed, "augment"), rng_device)
         augmentor = AugmentationPipeline(train_config.trainer.augmentor, generator=aug_gen)
 
     objective_cls_uses_generator = False
@@ -94,7 +121,9 @@ def build_trainer_components(
 
     generator = None
     if objective_cls_uses_generator:
-        generator = new_manual_seed_generator(derive_seed(seed, "objective/masking"), rng_device)
+        generator = new_manual_seed_generator(
+            _rank_component_seed(seed, "objective/masking"), rng_device
+        )
 
     objective = build_objective(
         model,
@@ -104,7 +133,8 @@ def build_trainer_components(
     )
 
     train_gen = torch.Generator().manual_seed(derive_seed(seed, "data/train"))
-    train_loader = data.make_train_loader(
+    train_loader = _make_train_loader(
+        data,
         train_config.trainer.batch,
         run_config.loader,
         generator=train_gen,

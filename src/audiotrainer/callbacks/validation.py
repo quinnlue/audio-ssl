@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, ClassVar
 
+from audiossl.distributed import broadcast_object, is_main
+
 from ..evaluation import Evaluator
 from ..evals.rng import isolate_random_state
 from ..state import TrainerState
@@ -58,12 +60,31 @@ class ValidationCallback(Callback):
 
     def _run_validation(self, state: TrainerState) -> None:
         self.emit("validation_start")
-        with isolate_random_state():
-            metrics = self.evaluator.evaluate(state.model, state)
-        produced = {
-            key if key.startswith("val/") else f"val/{key}": float(value)
-            for key, value in metrics.items()
-        }
+        payload: dict[str, Any]
+        if is_main():
+            try:
+                with isolate_random_state():
+                    metrics = self.evaluator.evaluate(state.model, state)
+                produced = {
+                    key if key.startswith("val/") else f"val/{key}": float(value)
+                    for key, value in metrics.items()
+                }
+                payload = {"ok": True, "metrics": produced}
+            except Exception as exc:  # noqa: BLE001 — broadcast so other ranks fail too
+                payload = {
+                    "ok": False,
+                    "error_type": type(exc).__name__,
+                    "error_message": str(exc),
+                }
+        else:
+            payload = {"ok": True, "metrics": {}}
+        payload = broadcast_object(payload)
+        if not payload.get("ok", False):
+            raise RuntimeError(
+                "Validation failed on rank 0: "
+                f"{payload.get('error_type')}: {payload.get('error_message')}"
+            )
+        produced = dict(payload.get("metrics") or {})
         state.last_produced_val_metrics = produced
         merged = dict(state.last_val_metrics)
         merged.update(produced)
