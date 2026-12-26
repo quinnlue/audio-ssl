@@ -126,30 +126,28 @@ def launch_training_ranks(
     owns_group = os.getpid() == os.getpgrp()
     env = {**os.environ, _LAUNCHER_PARENT: str(os.getpid())}
     proc = subprocess.Popen(cmd, start_new_session=not owns_group, env=env)
-    group = os.getpgrp() if owns_group else proc.pid
     try:
         while proc.poll() is None:
             if stop_requested():
-                _stop_launcher(proc, group)
+                _stop_launcher(proc)
                 break
             time.sleep(0.05)
         return proc.wait()
     except BaseException:
-        _stop_launcher(proc, group)
+        _stop_launcher(proc)
         raise
 
 
-def _stop_launcher(proc: subprocess.Popen, group: int) -> None:
+def _stop_launcher(proc: subprocess.Popen) -> None:
     if proc.poll() is not None:
         return
     proc.send_signal(signal.SIGTERM)
     try:
-        proc.wait(timeout=30)
+        # Torchrun has its own grace period for stopping ranks. Let it reap
+        # them first. Killing the whole group here would kill this worker too.
+        proc.wait(timeout=45)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(group, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        proc.kill()
         proc.wait(timeout=10)
 
 def _launch() -> None:
