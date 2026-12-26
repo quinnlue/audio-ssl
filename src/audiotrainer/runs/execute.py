@@ -8,6 +8,7 @@ import json
 import os
 import signal
 import sys
+import tempfile
 import time
 import traceback
 from dataclasses import dataclass, replace
@@ -652,7 +653,6 @@ def execute_run(
     *,
     device: str | torch.device,
     retry_failed: bool = False,
-    config_path: str | Path | None = None,
 ) -> tuple[RunResult | None, int]:
     run_dir = Path(run_dir)
     if is_torchrun_rank():
@@ -804,15 +804,17 @@ def execute_run(
                     resumed_from_step=resumed_step,
                     init_checkpoint_sha256=None,
                 )
-                launch_cfg = Path(config_path) if config_path is not None else (run_dir / "config.json")
-                launch_training_ranks(
-                    launch_cfg,
-                    run_dir,
-                    device=str(device_obj),
-                    retry_failed=retry_failed,
-                    nproc=spec.devices,
-                    stop_requested=lambda: stop.requested,
-                )
+                with tempfile.TemporaryDirectory(prefix=".rank-config-", dir=run_dir) as directory:
+                    launch_cfg = Path(directory) / "config.json"
+                    write_json_atomic(launch_cfg, spec.to_json())
+                    launch_training_ranks(
+                        launch_cfg,
+                        run_dir,
+                        device=str(device_obj),
+                        retry_failed=retry_failed,
+                        nproc=spec.devices,
+                        stop_requested=lambda: stop.requested,
+                    )
                 prior_status = _read_status(run_dir) or {}
                 state_after = prior_status.get("state")
                 if state_after == "interrupted" or stop.requested:
@@ -1011,6 +1013,7 @@ def _execute_ddp_rank(
     """Train on one DDP rank. The parent worker owns the lock, evals, and CLI status."""
 
     del retry_failed
+    _assert_identity(spec, run_dir)
     device_obj = rank_device(device)
     init_rank_process_group(device_obj)
     train_config = _with_device(spec.train, device_obj)
@@ -1045,6 +1048,7 @@ def _execute_ddp_rank(
         if checkpoint_cb is None:
             raise RuntimeError("run worker expected Checkpoint callback to be attached")
         interrupt_cb.bind_checkpoint(checkpoint_cb, len(trainer.train_loader))
+        status["total_optimizer_steps"] = trainer._total_optimizer_steps
         try:
             trainer.fit()
         except RunInterrupted:

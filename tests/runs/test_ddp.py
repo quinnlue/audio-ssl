@@ -171,6 +171,20 @@ def _run_cli(config: Path, out: Path, timeout: float = SUBPROCESS_TIMEOUT) -> su
 
 def test_devices_two_realssl_run_layout_and_metrics(tmp_path: Path) -> None:
     cfg = write_config(tmp_path / "cfg.json", name="ddp-layout", max_steps=3)
+    plugin = tmp_path / "rank_process_eval.py"
+    plugin.write_text(
+        "import torch.distributed as dist\n"
+        "from audiotrainer.evals import Eval, register_eval\n"
+        "@register_eval('rank_process')\n"
+        "class RankProcess(Eval):\n"
+        "    def run(self, model, ctx):\n"
+        "        return {'distributed': float(dist.is_initialized())}\n",
+        encoding="utf-8",
+    )
+    payload = json.loads(cfg.read_text())
+    payload["plugins"] = [str(plugin)]
+    payload["evals"] = [{"type": "rank_process", "every_n_steps": 1}]
+    cfg.write_text(json.dumps(payload), encoding="utf-8")
     out = tmp_path / "out"
     proc = _run_cli(cfg, out)
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -198,6 +212,14 @@ def test_devices_two_realssl_run_layout_and_metrics(tmp_path: Path) -> None:
     status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
     assert status["state"] == "completed"
     assert status["devices"] == 2
+    eval_dir = run_dir / "evals"
+    live = [json.loads(line) for line in (eval_dir / "rank_process.steps.jsonl").read_text().splitlines()]
+    assert [(row["optimizer_step"], row["metrics"]["distributed"]) for row in live] == [
+        (1, 1.0), (2, 1.0), (3, 1.0),
+    ]
+    final = json.loads((eval_dir / "rank_process.json").read_text())
+    assert final["metrics"] == {"distributed": 0.0}
+
     spec = load_run_spec(cfg)
     assert spec.devices == 2
 

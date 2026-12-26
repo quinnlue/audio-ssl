@@ -57,7 +57,6 @@ def main(argv: list[str] | None = None) -> int:
             run_dir,
             device=args.device,
             retry_failed=args.retry_failed,
-            config_path=args.config,
         )
         return code
     except Exception:
