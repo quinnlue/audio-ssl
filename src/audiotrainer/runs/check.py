@@ -21,6 +21,7 @@ from audiotrainer.runs.execute import (
     _apply_init_weights,
     _build_trainer,
     _with_device,
+    _write_config,
 )
 from audiotrainer.runs.files import RunLock, write_json_atomic
 from audiotrainer.runs.queue import (
@@ -125,6 +126,7 @@ def execute_smoke(
 
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
+    _write_config(spec, run_dir)
     if steps < 1:
         raise ValueError(f"smoke steps must be >= 1, got {steps}")
     device_obj = torch.device(device)
