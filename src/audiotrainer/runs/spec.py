@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import traceback
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, fields, is_dataclass
 from difflib import get_close_matches
@@ -19,9 +20,8 @@ from audiossl.pretrained.registry import get_pretrained_spec
 
 from audiotrainer.data import DataSource
 from audiotrainer.fingerprint import _to_plain, experiment_payload
-from audiotrainer.plugins import (
-    DATA_SOURCES, EVALS, Eval, PluginRecord, load_plugins, plugin_is_available,
-)
+from audiotrainer.plugins import DATA_SOURCES, EVALS, Eval, PluginRecord, load_plugins
+from audiotrainer.plugins import required_plugin_source
 
 import audiotrainer.synthetic_data  # noqa: F401
 
@@ -316,14 +316,6 @@ def _parse_run_spec(
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{file_label}: run: {exc}")
 
-    if errors:
-        return None, errors
-
-    if train is None or data is None:
-        return None, [f"{file_label}: run config failed validation"]
-
-    init_from = _init_from_from_mapping(init_from_raw)
-
     for request in evals:
         validate = getattr(request.eval, "validate", None)
         if callable(validate):
@@ -341,6 +333,8 @@ def _parse_run_spec(
 
     if errors:
         return None, errors
+    if train is None or data is None:
+        return None, [f"{file_label}: run config failed validation"]
 
     name = raw["name"]
     assert isinstance(name, str)
@@ -352,7 +346,7 @@ def _parse_run_spec(
             data=data,
             evals=tuple(evals),
             run=dict(run_raw) if isinstance(run_raw, Mapping) else {},
-            init_from=init_from,
+            init_from=_init_from_from_mapping(init_from_raw),
             devices=devices,
             plugin_entries=plugin_entries,
             plugins=plugin_records,
@@ -645,19 +639,23 @@ def _build_plugin(
         )
         return None
 
-    if not plugin_is_available(cls, plugin_records):
+    missing_plugin = required_plugin_source(cls, plugin_records)
+    if missing_plugin is not None:
         errors.append(
-            f"{file_label}: {field_prefix}.type={type_name!r} is registered by a plugin "
-            f"source that is not listed in this config's plugins; add that plugin file or "
-            f"module to plugins"
+            f"{file_label}: {field_prefix}.type={type_name!r} requires "
+            f"{missing_plugin!r} in plugins"
         )
         return None
 
     allowed = {field.name for field in fields(cls)}
-    for key in sorted(set(payload) - allowed - {"type"}):
-        suggestion = _suggest_key(key, allowed)
+    unexpected = set(payload) - allowed - {"type"}
+    options = allowed | (_EVAL_JSON_KEYS if registry is EVALS else {"type"})
+    for key in sorted(unexpected):
+        suggestion = _suggest_key(key, options)
         hint = f"; did you mean {suggestion!r}?" if suggestion else ""
         errors.append(f"{file_label}: unknown field {field_prefix}.{key}{hint}")
+    if unexpected:
+        return None
 
     reserved = _DATA_CLASS_RESERVED if registry is DATA_SOURCES else _EVAL_CLASS_RESERVED
     for field in fields(cls):
@@ -672,7 +670,7 @@ def _build_plugin(
         return _build_dataclass(
             cls,
             build_payload,
-            f"{file_label}: {field_prefix}",
+            field_prefix,
             strict_scalars=True,
         )
     except Exception as exc:  # noqa: BLE001
@@ -701,7 +699,7 @@ def _format_import_error(file_label: str, exc: BaseException) -> str:
     message = f"{file_label}: {exc}"
     cause = exc.__cause__
     if cause is not None:
-        message = f"{message} (caused by {type(cause).__name__}: {cause})"
+        message += "\n" + "".join(traceback.format_exception(cause, limit=-2)).rstrip()
     return message
 
 

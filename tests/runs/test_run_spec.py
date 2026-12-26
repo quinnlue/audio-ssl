@@ -57,9 +57,7 @@ def test_examples_load_and_round_trip() -> None:
         reloaded = load_run_spec_from_mapping(
             spec.to_json(), path.parent, source_label=path
         )
-        assert reloaded.name == spec.name
-        assert reloaded.train == spec.train
-        assert reloaded.data == spec.data
+        assert reloaded == spec
 
 
 def test_train_round_trip_preserves_runtime_device(tmp_path: Path, minimal_run_json: Path) -> None:
@@ -196,9 +194,7 @@ def test_plugin_file_path_normalized_in_resolved_json(tmp_path: Path, minimal_ru
     other_dir.mkdir()
     reloaded = load_run_spec_from_mapping(resolved, other_dir, source_label="config.json")
     assert reloaded.plugin_entries == (str(plugin.resolve()),)
-    assert reloaded.train == spec.train
-    assert reloaded.data == spec.data
-    assert reloaded.name == spec.name
+    assert reloaded == spec
 
 
 def test_plugin_module_name_round_trips(tmp_path: Path, minimal_run_json: Path) -> None:
@@ -315,7 +311,7 @@ def test_float_normalization_is_opt_in() -> None:
 def test_plugin_missing_on_second_config_in_queue(tmp_path: Path, minimal_run_json: Path) -> None:
     plugin_dir = tmp_path / "plugins"
     plugin_dir.mkdir()
-    plugin = plugin_dir / "only_a.py"
+    plugin = plugin_dir / "only_a_helper.py"
     plugin.write_text(
         textwrap.dedent(
             """
@@ -334,10 +330,12 @@ def test_plugin_missing_on_second_config_in_queue(tmp_path: Path, minimal_run_js
         ),
         encoding="utf-8",
     )
+    entry = plugin_dir / "only_a_entry.py"
+    entry.write_text("import only_a_helper\n", encoding="utf-8")
     base = json.loads(minimal_run_json.read_text())
     cfg_a = dict(base)
     cfg_a["name"] = "run-a"
-    cfg_a["plugins"] = [str(plugin.resolve())]
+    cfg_a["plugins"] = [str(entry)]
     cfg_a["data"] = {"type": "only_a"}
     cfg_b = dict(base)
     cfg_b["name"] = "run-b"
@@ -349,5 +347,20 @@ def test_plugin_missing_on_second_config_in_queue(tmp_path: Path, minimal_run_js
     with pytest.raises(RunSpecValidationError) as exc:
         load_run_specs([path_a, path_b])
     msg = "\n".join(exc.value.messages)
-    assert "run-b" in msg or "b.json" in msg
-    assert "plugins" in msg
+    assert f"{path_b}: data.type='only_a' requires {str(plugin)!r} in plugins" in msg
+
+    cfg_b["plugins"] = [str(plugin)]
+    path_b.write_text(json.dumps(cfg_b))
+    assert [spec.name for spec in load_run_specs([path_a, path_b])] == ["run-a", "run-b"]
+
+
+def test_reports_plugin_value_errors_with_other_fields(
+    tmp_path: Path, minimal_run_json: Path
+) -> None:
+    data = json.loads(minimal_run_json.read_text())
+    data["devices"] = 0
+    data["data"]["num_examples"] = 0
+    with pytest.raises(RunSpecValidationError) as error:
+        load_run_spec_from_mapping(data, tmp_path, source_label="cfg.json")
+    assert "devices must be >= 1" in str(error.value)
+    assert "synthetic.num_examples must be >= 1" in str(error.value)

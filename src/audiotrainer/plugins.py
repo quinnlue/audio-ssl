@@ -115,10 +115,15 @@ def _track_registrations() -> Iterator[set[type]]:
     )
 
 
-def plugin_is_available(cls: type, records: tuple[PluginRecord, ...]) -> bool:
-    """Check that a config declared the plugin that registered this class."""
+def required_plugin_source(cls: type, records: tuple[PluginRecord, ...]) -> str | None:
+    """Return the source to declare when a config relies on another config's plugin."""
     source = _PLUGIN_REGISTRATIONS.get(cls)
-    return source is None or any(record.path == source for record in records)
+    if source is None:
+        return None
+    definition = _module_path(cls.__module__)
+    if any(record.path == source or Path(record.path) == definition for record in records):
+        return None
+    return str(definition) if definition is not None else source
 
 
 def _spec_origin_path(spec: importlib.machinery.ModuleSpec) -> Path | None:
@@ -259,7 +264,7 @@ __all__ = [
     "Eval",
     "PluginRecord",
     "load_plugins",
-    "plugin_is_available",
     "register_data",
     "register_eval",
+    "required_plugin_source",
 ]
