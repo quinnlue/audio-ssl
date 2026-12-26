@@ -330,6 +330,20 @@ def _persist_failure(
         return failed
     return None
 
+def _acquire_run_lock(lock: RunLock, *, attempts: int = 25, delay_s: float = 0.01) -> bool:
+    """Take ``run.lock``, retrying briefly if a status probe holds it."""
+
+    for attempt in range(max(int(attempts), 1)):
+        try:
+            lock.acquire()
+            return True
+        except RuntimeError:
+            if attempt + 1 >= attempts:
+                return False
+            time.sleep(delay_s)
+    return False
+
+
 def plan_run(spec: RunSpec, run_dir: str | Path, *, lock: RunLock | None = None) -> Action:
     """Decide what to do for ``spec`` at ``run_dir`` without side effects."""
 
@@ -650,13 +664,12 @@ def execute_run(
     if action == Action.SKIP:
         return RunResult.load(run_dir), 0
     if action == Action.BUSY:
-        return None, 0
+        # Another live worker owns this folder. Not a completed run.
+        return None, 5
 
     lock = RunLock(run_dir)
-    try:
-        lock.acquire()
-    except RuntimeError:
-        return None, 0
+    if not _acquire_run_lock(lock):
+        return None, 5
 
     stop = _StopController()
     stop.install()
@@ -700,7 +713,7 @@ def execute_run(
         if action == Action.SKIP:
             return RunResult.load(run_dir), 0
         if action == Action.BUSY:
-            return None, 0
+            return None, 5
 
         log_cm = _run_file_logging(run_dir)
         log_cm.__enter__()

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import subprocess
+import time
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -66,26 +67,44 @@ class RunLock:
         self._fp = None
 
     @staticmethod
-    def is_held(run_dir: str | Path, *, holder: RunLock | None = None) -> bool:
+    def is_held(
+        run_dir: str | Path,
+        *,
+        holder: RunLock | None = None,
+        retries: int = 8,
+        retry_delay_s: float = 0.01,
+    ) -> bool:
         """Return whether a *different* process holds ``run.lock``.
 
         When ``holder`` is this worker's acquired lock, returns false.
+
+        A probe takes ``LOCK_EX`` only long enough to test the lock, which can
+        briefly race a starting worker. Retry a held result so a transient
+        probe is not reported as a live worker.
         """
 
         if holder is not None and holder._fp is not None:
             return False
         path = Path(run_dir) / "run.lock"
-        try:
-            lock_file = path.open("rb")
-        except FileNotFoundError:
-            return False
-        with lock_file as fp:
+        attempts = max(int(retries), 1)
+        for attempt in range(attempts):
             try:
-                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True
-            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
-            return False
+                lock_file = path.open("rb")
+            except FileNotFoundError:
+                return False
+            with lock_file as fp:
+                try:
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    held = True
+                else:
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+                    held = False
+            if not held:
+                return False
+            if attempt + 1 < attempts:
+                time.sleep(retry_delay_s)
+        return True
 
     def acquire(self) -> None:
         self._run_dir.mkdir(parents=True, exist_ok=True)
