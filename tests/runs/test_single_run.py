@@ -228,7 +228,7 @@ def test_resume_grad_accum_mae_matches_uninterrupted(tmp_path: Path) -> None:
     def term(proc: subprocess.Popen[bytes]) -> None:
         proc.send_signal(signal.SIGTERM)
 
-    assert _run_with_rendezvous(cfg_i, run_i, pause_step=3, on_marker=term) == 4
+    assert _run_with_rendezvous(cfg_i, run_i, pause_step=4, on_marker=term) == 4
     assert _run_worker(cfg_i, run_i) == 0
     assert_state_dicts_equal(_state_dict_from_last(run_u), _state_dict_from_last(run_i))
 
@@ -248,6 +248,7 @@ def test_metrics_monotonic_and_two_attempts_after_resume(tmp_path: Path) -> None
         if line.strip() and "optimizer_step" in line and "event" not in line
     ]
     assert steps == sorted(steps)
+    assert len(steps) == len(set(steps))
     assert (run_dir / "attempts/0001.json").exists()
     assert (run_dir / "attempts/0002.json").exists()
 
