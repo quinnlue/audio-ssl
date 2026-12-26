@@ -178,6 +178,9 @@ def test_plugin_file_path_normalized_in_resolved_json(tmp_path: Path, minimal_ru
     other_dir.mkdir()
     reloaded = load_run_spec_from_mapping(resolved, other_dir, source_label="config.json")
     assert reloaded.plugin_entries == (str(plugin.resolve()),)
+    assert reloaded.train == spec.train
+    assert reloaded.data == spec.data
+    assert reloaded.name == spec.name
 
 
 def test_plugin_module_name_round_trips(tmp_path: Path, minimal_run_json: Path) -> None:
@@ -194,3 +197,46 @@ def test_plugin_module_name_round_trips(tmp_path: Path, minimal_run_json: Path) 
     other.mkdir()
     reloaded = load_run_spec_from_mapping(spec.to_json(), other, source_label="config.json")
     assert reloaded.plugin_entries == ("audiotrainer.synthetic_data",)
+
+@pytest.mark.parametrize(
+    "mutation,match",
+    [
+        ({"init_from": {}}, "init_from must set exactly one"),
+        ({"init_from": {"pretrained": "nope", "checkpoint": "/x"}}, "exactly one"),
+        ({"evals": [{"type": "x", "name": []}]}, "evals\\[0\\].name must be str, got list"),
+        ({"evals": [{"type": "x", "every_n_steps": 0}]}, "every_n_steps must be >= 1"),
+        ({"run": {"checkpoint": {"monitor": "val/loss"}}}, None),
+        ({"run": {"checkpoint": {"save_every_n_epochs": None, "save_every_n_steps": None}}}, "cannot disable"),
+    ],
+)
+def test_validation_regressions(
+    minimal_run_json: Path,
+    tmp_path: Path,
+    mutation: dict,
+    match: str | None,
+) -> None:
+    data = json.loads(minimal_run_json.read_text())
+    for key, value in mutation.items():
+        data[key] = value
+    if match is None:
+        load_run_spec_from_mapping(data, tmp_path, source_label="cfg.json")
+        return
+    with pytest.raises(RunSpecValidationError, match=match):
+        load_run_spec_from_mapping(data, tmp_path, source_label="cfg.json")
+
+
+def test_train_typo_suggests_close_field(tmp_path: Path, minimal_run_json: Path) -> None:
+    data = json.loads(minimal_run_json.read_text())
+    data["train"]["modl"] = data["train"].pop("model")
+    with pytest.raises(RunSpecValidationError, match="did you mean 'model'"):
+        load_run_spec_from_mapping(data, tmp_path, source_label="cfg.json")
+
+
+def test_load_run_specs_reports_missing_path_with_invalid_file(tmp_path: Path, minimal_run_json: Path) -> None:
+    missing = tmp_path / "missing-dir"
+    with pytest.raises(RunSpecValidationError) as exc:
+        load_run_specs([minimal_run_json, missing])
+    msg = "\n".join(exc.value.messages)
+    assert "missing-dir" in msg
+    assert str(minimal_run_json) not in msg or "missing-dir" in msg
+

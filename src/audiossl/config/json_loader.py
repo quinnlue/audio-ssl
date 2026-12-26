@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import typing
 from collections.abc import Mapping
+from difflib import get_close_matches
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 from types import NoneType, UnionType
@@ -190,6 +191,10 @@ def _build_dataclass(cls: type, data: Any, path: str, *, strict_scalars: bool = 
     extras = set(data) - field_names
     if extras:
         extra = sorted(extras)[0]
+        if strict_scalars:
+            matches = get_close_matches(extra, sorted(field_names), n=1, cutoff=0.6)
+            hint = f"; did you mean {matches[0]!r}?" if matches else ""
+            raise TypeError(f"Unknown field {path}.{extra}{hint}")
         raise TypeError(f"Unknown field {path}.{extra}")
 
     hints = get_type_hints(cls)

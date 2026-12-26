@@ -11,10 +11,9 @@ from difflib import get_close_matches
 from pathlib import Path
 from typing import Any, Literal, get_type_hints
 
-from audiossl.config import AudioSSLTrainingConfig, load_config
+from audiossl.config import AudioSSLTrainingConfig, load_config, validate_config
 from audiossl.config.json_loader import _build_dataclass, _build_value
 from audiossl.config.run import CheckpointConfig, RunConfig
-from audiossl.config.validate_config import _validate_run
 from audiossl.pretrained.registry import get_pretrained_spec
 
 from audiotrainer.data import DataSource
@@ -172,12 +171,13 @@ def load_run_spec_from_mapping(
 def load_run_specs(paths: Sequence[str | Path]) -> list[RunSpec]:
     """Load many JSON files and/or directories of ``*.json`` configs."""
 
-    files = _collect_json_paths(paths)
+    files, path_errors = _collect_json_paths(paths)
+    errors: list[str] = list(path_errors)
     if not files:
-        raise RunSpecValidationError(["No run config JSON files found"])
+        if not errors:
+            errors.append("No run config JSON files found")
 
     specs: list[RunSpec] = []
-    errors: list[str] = []
     names: dict[str, Path] = {}
 
     for config_path in files:
@@ -280,12 +280,15 @@ def _parse_run_spec(
             if request is not None:
                 evals.append(request)
 
-    init_from = _coerce_init_from(init_from_raw, file_label, errors)
-    devices = devices_raw if isinstance(devices_raw, int) and not isinstance(devices_raw, bool) else 1
+    devices = (
+        devices_raw
+        if isinstance(devices_raw, int) and not isinstance(devices_raw, bool)
+        else 1
+    )
 
     if isinstance(run_raw, Mapping):
         try:
-            _validate_run(_build_run_config(run_raw, _PLACEHOLDER_RUN_DIR))
+            validate_config(_build_run_config(run_raw, _PLACEHOLDER_RUN_DIR))
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{file_label}: run: {exc}")
 
@@ -294,6 +297,8 @@ def _parse_run_spec(
 
     if train is None or data is None:
         return None, [f"{file_label}: run config failed validation"]
+
+    init_from = _init_from_from_mapping(init_from_raw)
 
     for request in evals:
         validate = getattr(request.eval, "validate", None)
@@ -445,7 +450,9 @@ def _validate_run_section(run: Mapping[str, Any], file_label: str) -> list[str]:
                 f"{file_label}: run.checkpoint.save_dir is owned by the runner; remove it"
             )
         if (
-            checkpoint.get("save_every_n_epochs") is None
+            "save_every_n_epochs" in checkpoint
+            and "save_every_n_steps" in checkpoint
+            and checkpoint.get("save_every_n_epochs") is None
             and checkpoint.get("save_every_n_steps") is None
         ):
             errors.append(f"{file_label}: run.checkpoint cannot disable checkpointing")
@@ -491,18 +498,16 @@ def _validate_init_from(value: Any, file_label: str) -> list[str]:
     return []
 
 
-def _coerce_init_from(
-    value: Any,
-    file_label: str,
-    errors: list[str],
-) -> InitFrom | None:
+def _init_from_from_mapping(value: Any) -> InitFrom | None:
     if value is None or value is _UNSET:
         return None
     if not isinstance(value, Mapping):
         return None
     if "pretrained" in value:
         return InitFromPretrained(pretrained=value["pretrained"])
-    return InitFromCheckpoint(checkpoint=value["checkpoint"])
+    if "checkpoint" in value:
+        return InitFromCheckpoint(checkpoint=value["checkpoint"])
+    return None
 
 
 def _validate_devices(value: Any, file_label: str) -> list[str]:
@@ -513,14 +518,6 @@ def _validate_devices(value: Any, file_label: str) -> list[str]:
     return []
 
 
-def _coerce_devices(value: Any, file_label: str, errors: list[str]) -> int:
-    if value is _UNSET:
-        errors.append(f"{file_label}: devices must be int")
-        return 1
-    if isinstance(value, bool) or not isinstance(value, int):
-        errors.append(f"{file_label}: devices must be int, got {type(value).__name__}")
-        return 1
-    return value
 
 
 def _validate_evals_json(evals: list[Any], file_label: str) -> list[str]:
@@ -536,19 +533,29 @@ def _validate_evals_json(evals: list[Any], file_label: str) -> list[str]:
             errors.append(f"{file_label}: {prefix}.type must be str")
             continue
         name = item.get("name", type_name)
-        errors.extend(_validate_name_field(name, file_label, f"{prefix}.name"))
-        if name in names:
-            errors.append(f"{file_label}: duplicate eval name {name!r}")
-        names.add(name)
+        name_errors = _validate_name_field(name, file_label, f"{prefix}.name")
+        errors.extend(name_errors)
+        if not name_errors and isinstance(name, str):
+            if name in names:
+                errors.append(f"{file_label}: duplicate eval name {name!r}")
+            names.add(name)
         weights = item.get("weights", "student")
         if weights not in ("student", "teacher"):
             errors.append(
                 f"{file_label}: {prefix}.weights must be 'student' or 'teacher'"
             )
         every = item.get("every_n_steps")
-        if every is not None and (isinstance(every, bool) or not isinstance(every, int)):
-            errors.append(f"{file_label}: {prefix}.every_n_steps must be int or null")
+        if every is not None:
+            if isinstance(every, bool) or not isinstance(every, int):
+                errors.append(
+                    f"{file_label}: {prefix}.every_n_steps must be int or null"
+                )
+            elif every < 1:
+                errors.append(
+                    f"{file_label}: {prefix}.every_n_steps must be >= 1, got {every}"
+                )
     return errors
+
 
 
 def _build_eval_request(
@@ -644,21 +651,23 @@ def _build_plugin(
         return None
 
 
-def _collect_json_paths(paths: Sequence[str | Path]) -> list[Path]:
+def _collect_json_paths(
+    paths: Sequence[str | Path],
+) -> tuple[list[Path], list[str]]:
     collected: list[Path] = []
+    errors: list[str] = []
     for entry in paths:
         path = Path(entry).expanduser()
         if path.is_dir():
             json_files = sorted(path.glob("*.json"))
             if not json_files:
-                raise RunSpecValidationError(
-                    [f"{path}: folder contains no *.json run configs"]
-                )
-            collected.extend(json_files)
+                errors.append(f"{path}: folder contains no *.json run configs")
+            else:
+                collected.extend(json_files)
         elif path.is_file():
             collected.append(path)
         else:
-            raise RunSpecValidationError([f"{path}: not a file or directory"])
+            errors.append(f"{path}: not a file or directory")
     seen: set[Path] = set()
     unique: list[Path] = []
     for path in collected:
@@ -666,7 +675,7 @@ def _collect_json_paths(paths: Sequence[str | Path]) -> list[Path]:
         if resolved not in seen:
             seen.add(resolved)
             unique.append(resolved)
-    return unique
+    return unique, errors
 
 
 def _data_identity_slice(data: DataSource) -> dict[str, Any]:
