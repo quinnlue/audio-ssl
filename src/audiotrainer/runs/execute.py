@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import sys
 import os
 import json
 import signal
@@ -27,11 +26,13 @@ from audiossl.pretrained.registry import get_pretrained_spec
 from audiossl.runtime import configure_runtime
 
 from audiotrainer.build import build_trainer
-from audiotrainer.callbacks import Callback, Checkpoint, sort_callbacks
+from audiotrainer.callbacks import Callback, Checkpoint
 from audiotrainer.fingerprint import config_fingerprint
 from audiotrainer.runs.files import (
+    ensure_stdout_log,
     may_write_run_artifacts,
     RunLock,
+    reset_metrics,
     truncate_metrics,
     write_attempt_record,
     write_json_atomic,
@@ -203,17 +204,28 @@ def _checkpoint_optimizer_step(path: Path) -> int | None:
     return int(payload.get("optimizer_step", 0))
 
 
+def _capture_data_fingerprint(spec: RunSpec) -> str:
+    try:
+        return spec.data.fingerprint()
+    except Exception:
+        return ""
+
+
 def _skeleton_result(
     spec: RunSpec,
     train_config: AudioSSLTrainingConfig,
     *,
     state: str,
+    data_fingerprint: str,
     optimizer_steps: int = 0,
     train_seconds: float = 0.0,
     error: dict[str, Any] | None = None,
 ) -> RunResult:
-    data_fp = spec.data.fingerprint()
-    fp = config_fingerprint(train_config, data_fingerprint=data_fp)
+    data_fp = data_fingerprint
+    if data_fp:
+        fp = config_fingerprint(train_config, data_fingerprint=data_fp)
+    else:
+        fp = ""
     return RunResult(
         schema_version=SCHEMA_VERSION,
         name=spec.name,
@@ -242,6 +254,7 @@ def _persist_failure(
     status["state"] = "failed"
     status["error"] = err
     status["updated_at"] = _utc_now()
+    ensure_stdout_log(run_dir)
     write_json_atomic(run_dir / "status.json", status)
     if result is not None:
         failed = replace(result, state="failed", error=err)
@@ -349,40 +362,24 @@ class _StatusCallback(Callback):
 
 
 class _InterruptCallback(Callback):
-    phase = "checkpoint"
+    phase = "observe"
     name = "RunInterrupt"
 
-    def __init__(self, stop: _StopController, checkpoint: Checkpoint) -> None:
+    def __init__(self, stop: _StopController, checkpoint: Checkpoint | None = None) -> None:
         super().__init__()
         self._stop = stop
         self._checkpoint = checkpoint
 
+    def bind_checkpoint(self, checkpoint: Checkpoint) -> None:
+        self._checkpoint = checkpoint
+
     def on_optimizer_step(self, state: TrainerState, ctx: StepContext) -> None:  # noqa: ARG002
-        if self._stop.requested:
-            self._checkpoint.write_last(state)
-            raise RunInterrupted("stopped by signal")
-
-
-
-
-def _plugin_runner_callbacks(spec: RunSpec) -> list[Callback]:
-    """Optional ``runner_callbacks()`` hook on plugin modules (tests and extensions)."""
-
-    extras: list[Callback] = []
-    for record in spec.plugins:
-        stem = Path(record.path).stem
-        module = sys.modules.get(stem)
-        if module is None:
-            continue
-        factory = getattr(module, "runner_callbacks", None)
-        if not callable(factory):
-            continue
-        produced = factory()
-        if isinstance(produced, Callback):
-            extras.append(produced)
-        else:
-            extras.extend(produced)
-    return extras
+        if not self._stop.requested:
+            return
+        if self._checkpoint is None:
+            raise RuntimeError("RunInterrupt callback is missing its Checkpoint binding")
+        self._checkpoint.write_last(state)
+        raise RunInterrupted("stopped by signal")
 
 def _with_device(train: AudioSSLTrainingConfig, device: torch.device) -> AudioSSLTrainingConfig:
     model = replace(train.model, runtime=replace(train.model.runtime, device=str(device)))
@@ -492,6 +489,7 @@ def execute_run(
     resumed_step: int | None = None
     last_ckpt = run_dir / "checkpoints" / "last.pt"
     try:
+        data_fingerprint = _capture_data_fingerprint(spec)
         try:
             _assert_identity(spec, run_dir)
             action = plan_run(spec, run_dir, lock=lock)
@@ -533,7 +531,13 @@ def execute_run(
             resume_from = last_ckpt
             ckpt = torch.load(last_ckpt, map_location="cpu", weights_only=False)
             resumed_step = int(ckpt.get("optimizer_step", 0))
-            truncate_metrics(run_dir / "metrics.jsonl", resumed_step)
+
+        if training_action:
+            metrics_path = run_dir / "metrics.jsonl"
+            if resume_from is not None and resumed_step is not None:
+                truncate_metrics(metrics_path, resumed_step)
+            else:
+                reset_metrics(metrics_path)
 
         if action == Action.START:
             _write_config(spec, run_dir)
@@ -558,6 +562,7 @@ def execute_run(
             "current_eval": None,
             "error": None,
         }
+        ensure_stdout_log(run_dir)
         write_json_atomic(run_dir / "status.json", status)
 
         if training_action:
@@ -576,7 +581,11 @@ def execute_run(
                 init_checkpoint_sha256=init_ckpt_hash,
             )
 
-            extra_callbacks = [_StatusCallback(run_dir, status)] + _plugin_runner_callbacks(spec)
+            interrupt_cb = _InterruptCallback(stop)
+            extra_callbacks: list[Callback] = [
+                _StatusCallback(run_dir, status),
+                interrupt_cb,
+            ]
             trainer = _build_trainer(
                 spec,
                 train_config,
@@ -588,8 +597,7 @@ def execute_run(
             checkpoint_cb = next((cb for cb in trainer.callbacks if isinstance(cb, Checkpoint)), None)
             if checkpoint_cb is None:
                 raise RuntimeError("run worker expected Checkpoint callback to be attached")
-            interrupt_cb = _InterruptCallback(stop, checkpoint_cb)
-            trainer.callbacks = sort_callbacks(list(trainer.callbacks) + [interrupt_cb])
+            interrupt_cb.bind_checkpoint(checkpoint_cb)
             for callback in trainer.callbacks:
                 callback.attach(trainer._emit_event)
 
@@ -602,6 +610,7 @@ def execute_run(
                 if saved_step is not None:
                     status["optimizer_step"] = saved_step
                 status["updated_at"] = _utc_now()
+                ensure_stdout_log(run_dir)
                 write_json_atomic(run_dir / "status.json", status)
                 return None, 4
 
@@ -673,6 +682,7 @@ def execute_run(
                 if saved_step is not None:
                     status["optimizer_step"] = saved_step
                 status["updated_at"] = _utc_now()
+                ensure_stdout_log(run_dir)
                 write_json_atomic(run_dir / "status.json", status)
             return None, 4
         err = _failure_error(exc)
@@ -692,6 +702,7 @@ def execute_run(
                 spec,
                 train_config,
                 state="failed",
+                data_fingerprint=data_fingerprint,
                 optimizer_steps=int(status.get("optimizer_step") or 0),
                 error=err,
             )

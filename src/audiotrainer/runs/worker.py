@@ -9,42 +9,8 @@ from pathlib import Path
 
 import audiotrainer.synthetic_data  # noqa: F401
 from audiotrainer.runs.execute import execute_run
-from audiotrainer.runs.files import may_write_run_artifacts, write_json_atomic
-from audiotrainer.runs.spec import RunSpecValidationError, load_run_spec, run_identity
-
-_SCHEMA = 1
-
-
-def _write_invalid_run(
-    run_dir: Path,
-    name: str,
-    message: str,
-    *,
-    expected_identity: str | None = None,
-) -> None:
-    if not may_write_run_artifacts(run_dir, expected_identity=expected_identity):
-        return
-    run_dir.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "schema_version": _SCHEMA,
-        "name": name,
-        "state": "failed",
-        "attempt": 0,
-        "devices": 1,
-        "pid": None,
-        "started_at": None,
-        "updated_at": None,
-        "optimizer_step": 0,
-        "total_optimizer_steps": None,
-        "current_eval": None,
-        "error": {
-            "type": "RunSpecValidationError",
-            "message": message,
-            "traceback_tail": "",
-            "log": "stdout.log",
-        },
-    }
-    write_json_atomic(run_dir / "status.json", payload)
+from audiotrainer.runs.files import write_invalid_config_failure
+from audiotrainer.runs.spec import RunSpecValidationError, load_run_spec
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -56,15 +22,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     run_dir = args.run_dir.expanduser().resolve()
-    expected_identity: str | None = None
     try:
         spec = load_run_spec(args.config)
-        expected_identity = run_identity(spec)
     except RunSpecValidationError as exc:
-        _write_invalid_run(run_dir, run_dir.name, "\n".join(exc.messages))
+        write_invalid_config_failure(run_dir, run_dir.name, "\n".join(exc.messages))
         return 2
     except Exception as exc:  # noqa: BLE001
-        _write_invalid_run(run_dir, run_dir.name, str(exc))
+        write_invalid_config_failure(run_dir, run_dir.name, str(exc))
         return 2
 
     try:

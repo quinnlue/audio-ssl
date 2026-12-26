@@ -89,6 +89,24 @@ class RunLock:
         self.release()
 
 
+def ensure_stdout_log(run_dir: Path) -> None:
+    """Create ``stdout.log`` only when absent (do not update mtimes on refused runs)."""
+
+    path = Path(run_dir) / "stdout.log"
+    if path.exists():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch()
+
+
+def reset_metrics(path: Path) -> None:
+    """Remove all prior metric rows (train and step-0 validation) before a fresh training start."""
+
+    path = Path(path)
+    if path.exists():
+        path.unlink()
+
+
 def truncate_metrics(path: Path, optimizer_step: int) -> None:
     """Drop metric rows after ``optimizer_step`` and any partial trailing line."""
 
@@ -203,6 +221,54 @@ def write_attempt_record(
             write_json_atomic(attempts_dir / f"{attempt:04d}.patch.meta.json", patch_meta)
 
 
+
+def write_invalid_config_failure(run_dir: Path, name: str, message: str) -> None:
+    """Write invalid-config ``status.json`` only when the folder is unset or still pending.
+
+    Acquires ``RunLock`` so concurrent workers are not clobbered. Leaves any existing
+    non-pending status (and its attempt field) untouched.
+    """
+
+    run_dir = Path(run_dir)
+    lock = RunLock(run_dir)
+    try:
+        lock.acquire()
+    except RuntimeError:
+        return
+    try:
+        status_path = run_dir / "status.json"
+        if status_path.exists():
+            try:
+                prior = json.loads(status_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                prior = None
+            if prior is not None and prior.get("state") not in {None, "pending"}:
+                return
+        run_dir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "schema_version": 1,
+            "name": name,
+            "state": "failed",
+            "attempt": 0,
+            "devices": 1,
+            "pid": None,
+            "started_at": None,
+            "updated_at": None,
+            "optimizer_step": 0,
+            "total_optimizer_steps": None,
+            "current_eval": None,
+            "error": {
+                "type": "RunSpecValidationError",
+                "message": message,
+                "traceback_tail": "",
+                "log": "stdout.log",
+            },
+        }
+        write_json_atomic(status_path, payload)
+    finally:
+        lock.release()
+
+
 def may_write_run_artifacts(run_dir: Path, *, expected_identity: str | None = None) -> bool:
     """Whether it is safe to create or mutate failure status in ``run_dir``."""
 
@@ -230,7 +296,10 @@ def may_write_run_artifacts(run_dir: Path, *, expected_identity: str | None = No
 
 __all__ = [
     "may_write_run_artifacts",
+    "write_invalid_config_failure",
     "RunLock",
+    "ensure_stdout_log",
+    "reset_metrics",
     "truncate_metrics",
     "write_attempt_record",
     "write_json_atomic",
