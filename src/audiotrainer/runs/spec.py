@@ -175,6 +175,20 @@ def load_run_spec_from_mapping(
     return spec
 
 
+
+def load_run_spec_from_run_folder(run_dir: str | Path) -> RunSpec:
+    """Load ``config.json`` from a run folder, ignoring the stored identity hash."""
+
+    run_dir = Path(run_dir)
+    config_path = run_dir / "config.json"
+    raw, read_error = _read_json_object(config_path)
+    if read_error is not None:
+        raise RunSpecValidationError([read_error]) from None
+    payload = dict(raw)
+    payload.pop("identity", None)
+    return load_run_spec_from_mapping(payload, run_dir, source_label=config_path)
+
+
 def load_run_specs(paths: Sequence[str | Path]) -> list[RunSpec]:
     """Load many JSON files and/or directories of ``*.json`` configs."""
 
@@ -827,6 +841,9 @@ __all__ = [
     "RunSpecValidationError",
     "load_run_spec",
     "load_run_spec_from_mapping",
+    "load_run_spec_from_run_folder",
     "load_run_specs",
     "run_identity",
 ]
+
+import audiotrainer.evals.linear_probe  # noqa: E402,F401 — register built-in evals

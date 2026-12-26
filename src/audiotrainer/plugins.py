@@ -32,14 +32,22 @@ class PluginRecord:
 
 
 class Eval:
-    """Minimal eval plugin base; :meth:`run` is implemented in later issues."""
+    """One eval: dataclass fields plus :meth:`run`.
+
+    The library loads weights, isolates random state, checks the returned
+    metrics, and writes ``evals/<name>.json``. Authors implement fields and
+    :meth:`run` only. ``run`` may train or otherwise mutate ``model``; it
+    always receives its own copy.
+    """
 
     operational_fields: ClassVar[frozenset[str]] = frozenset()
 
     def validate(self) -> None:
         return None
 
-    def run(self, *args, **kwargs):
+    def run(self, model, ctx):
+        """Score ``model`` and return a non-empty metric mapping."""
+
         raise NotImplementedError
 
 
