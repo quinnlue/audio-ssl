@@ -748,3 +748,66 @@ def test_interrupt_resume_two_ranks_matches_uninterrupted(tmp_path: Path) -> Non
     right = torch.load(run_i / "checkpoints" / "last.pt", map_location="cpu", weights_only=False)
     for key, tensor in left["model_state"].items():
         assert torch.allclose(tensor, right["model_state"][key], atol=1e-5, rtol=1e-4), key
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux parent-death signal")
+def test_killing_parent_worker_does_not_leave_ddp_ranks(tmp_path: Path) -> None:
+    from audiotrainer.runs.files import RunLock
+
+    plugin = tmp_path / "rank_lifetime.py"
+    plugin.write_text(
+        "import os, time\n"
+        "from pathlib import Path\n"
+        "from audiotrainer.plugins import register_data\n"
+        "from audiotrainer.synthetic_data import SyntheticDataSource\n"
+        "@register_data('rank_lifetime')\n"
+        "class RankLifetime(SyntheticDataSource):\n"
+        "    def fingerprint(self):\n"
+        "        if 'RANK' in os.environ:\n"
+        "            marker = Path(__file__).with_name('pid-' + os.environ['RANK'])\n"
+        "            marker.write_text(str(os.getpid()))\n"
+        "            deadline = time.monotonic() + 60\n"
+        "            while time.monotonic() < deadline:\n"
+        "                time.sleep(0.05)\n"
+        "        return super().fingerprint()\n",
+        encoding="utf-8",
+    )
+    config = write_config(tmp_path / "config.json", name="rank-lifetime")
+    payload = json.loads(config.read_text())
+    payload["data"]["type"] = "rank_lifetime"
+    payload["plugins"] = [str(plugin)]
+    config.write_text(json.dumps(payload), encoding="utf-8")
+    run_dir = tmp_path / "run"
+    markers = [tmp_path / f"pid-{rank}" for rank in range(2)]
+
+    def is_live(pid: int) -> bool:
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        except FileNotFoundError:
+            return False
+
+    pids = []
+    with subprocess.Popen(_worker_cmd(config, run_dir), env=_env()) as worker:
+        try:
+            deadline = time.monotonic() + SUBPROCESS_TIMEOUT
+            while not all(marker.is_file() and marker.read_text() for marker in markers):
+                assert worker.poll() is None, "worker exited before its ranks were ready"
+                assert time.monotonic() < deadline, "ranks did not become ready"
+                time.sleep(0.02)
+            pids = [int(marker.read_text()) for marker in markers]
+            worker.kill()
+            assert worker.wait(timeout=10) == -signal.SIGKILL
+            deadline = time.monotonic() + 10
+            while any(is_live(pid) for pid in pids):
+                assert time.monotonic() < deadline, "a DDP rank survived its owner"
+                time.sleep(0.02)
+            assert not RunLock.is_held(run_dir)
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+            for pid in pids:
+                if is_live(pid):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
