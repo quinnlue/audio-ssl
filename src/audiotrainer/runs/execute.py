@@ -40,6 +40,7 @@ from audiotrainer.runs.files import (
 from audiotrainer.runs.spec import InitFromCheckpoint, InitFromPretrained, RunSpec, run_identity
 from audiotrainer.state import TrainerState
 from audiotrainer.step import StepContext
+from audiotrainer.trainer import _run_file_logging
 
 
 SCHEMA_VERSION = 1
@@ -200,6 +201,29 @@ def _checkpoint_optimizer_step(path: Path) -> int | None:
         return None
     payload = torch.load(path, map_location="cpu", weights_only=False)
     return int(payload.get("optimizer_step", 0))
+
+
+def _known_optimizer_step(
+    run_dir: Path, last_ckpt: Path, resumed_step: int | None
+) -> int:
+    if resumed_step is not None:
+        return resumed_step
+    result_path = run_dir / "result.json"
+    if result_path.exists():
+        try:
+            data = json.loads(result_path.read_text(encoding="utf-8"))
+            if data.get("optimizer_steps") is not None:
+                return int(data["optimizer_steps"])
+        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            pass
+    loaded = _checkpoint_optimizer_step(last_ckpt)
+    if loaded is not None:
+        return loaded
+    prior = _read_status(run_dir) or {}
+    try:
+        return int(prior.get("optimizer_step") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _capture_data_fingerprint(spec: RunSpec) -> str:
@@ -533,6 +557,7 @@ def execute_run(
     data_fingerprint = ""
     resumed_step: int | None = None
     last_ckpt = run_dir / "checkpoints" / "last.pt"
+    log_cm = None
     try:
         data_fingerprint = _capture_data_fingerprint(spec)
         try:
@@ -561,6 +586,9 @@ def execute_run(
             return RunResult.load(run_dir), 0
         if action == Action.BUSY:
             return None, 0
+
+        log_cm = _run_file_logging(run_dir)
+        log_cm.__enter__()
 
         training_action = action in {Action.START, Action.RESUME}
         evals_only = action == Action.EVALS_ONLY
@@ -603,7 +631,7 @@ def execute_run(
             "pid": os.getpid(),
             "started_at": started_at,
             "updated_at": _utc_now(),
-            "optimizer_step": resumed_step or 0,
+            "optimizer_step": _known_optimizer_step(run_dir, last_ckpt, resumed_step),
             "total_optimizer_steps": total_steps,
             "current_eval": None,
             "error": None,
@@ -696,6 +724,7 @@ def execute_run(
         write_json_atomic(run_dir / "result.json", final.to_json())
         status["state"] = final.state
         status["error"] = None
+        status["optimizer_step"] = final.optimizer_steps
         status["updated_at"] = _utc_now()
         write_json_atomic(run_dir / "status.json", status)
         return final, 0
@@ -720,7 +749,7 @@ def execute_run(
                 "devices": spec.devices,
                 "pid": os.getpid(),
                 "started_at": started_at,
-                "optimizer_step": resumed_step or 0,
+                "optimizer_step": _known_optimizer_step(run_dir, last_ckpt, resumed_step),
                 "total_optimizer_steps": train_config.trainer.loop.max_steps,
                 "current_eval": None,
             }
@@ -740,6 +769,8 @@ def execute_run(
         failed = _persist_failure(run_dir, status, result, err)
         return failed, 1
     finally:
+        if log_cm is not None:
+            log_cm.__exit__(None, None, None)
         stop.restore()
         lock.release()
 

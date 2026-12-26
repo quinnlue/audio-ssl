@@ -85,6 +85,7 @@ def _copy_to_cpu(value: Any) -> Any:
 
 
 _RUN_FILE_HANDLERS: dict[Path, logging.FileHandler] = {}
+_RUN_FILE_HANDLER_COUNTS: dict[Path, int] = {}
 _PACKAGE_LOGGERS = ("audiotrainer", "audiossl")
 
 
@@ -103,12 +104,14 @@ def _attach_run_file_logging(run_dir: Path) -> Path:
     run_path = Path(run_dir)
     run_path.mkdir(parents=True, exist_ok=True)
     if run_path in _RUN_FILE_HANDLERS:
+        _RUN_FILE_HANDLER_COUNTS[run_path] = _RUN_FILE_HANDLER_COUNTS.get(run_path, 1) + 1
         return run_path
     file_handler = logging.FileHandler(run_path / "train.log", encoding="utf-8", mode="a")
     file_handler.setFormatter(
         logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
     )
     _RUN_FILE_HANDLERS[run_path] = file_handler
+    _RUN_FILE_HANDLER_COUNTS[run_path] = 1
     for name in _PACKAGE_LOGGERS:
         log = logging.getLogger(name)
         log.addHandler(file_handler)
@@ -135,6 +138,11 @@ def _teardown_package_logging(run_dir: Path | None) -> None:
     if run_dir is None:
         return
     run_path = Path(run_dir)
+    count = _RUN_FILE_HANDLER_COUNTS.get(run_path, 0)
+    if count > 1:
+        _RUN_FILE_HANDLER_COUNTS[run_path] = count - 1
+        return
+    _RUN_FILE_HANDLER_COUNTS.pop(run_path, None)
     handler = _RUN_FILE_HANDLERS.pop(run_path, None)
     if handler is None:
         return
@@ -734,6 +742,12 @@ class Trainer:
             name = callback.callback_name()
             if name in callback_states:
                 callback.load_state_dict(callback_states[name])
+
+        loaded_step = int(payload["optimizer_step"])
+        for callback in trainer.callbacks:
+            if isinstance(callback, Checkpoint):
+                # last.pt already holds this step; a no-op resume must not rewrite it.
+                callback._last_last_pt_optimizer_step = loaded_step
 
         restore_training_rng(objective, payload["rng"])
         return trainer

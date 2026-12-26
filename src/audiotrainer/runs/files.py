@@ -17,6 +17,31 @@ from audiotrainer.provenance import collect_provenance
 
 _PATCH_SIZE_LIMIT = 5 * 1024 * 1024
 
+# Live run.lock descriptors owned by this process. Forked children inherit the
+# same open file descriptions, so they must close the fds without LOCK_UN.
+_LIVE_LOCK_FDS: set[int] = set()
+_LIVE_LOCK_FILES: dict[int, Any] = {}
+
+
+def _close_inherited_lock_fds_in_child() -> None:
+    """Close inherited ``run.lock`` fds after fork without releasing the parent lock."""
+
+    files = list(_LIVE_LOCK_FILES.items())
+    _LIVE_LOCK_FILES.clear()
+    _LIVE_LOCK_FDS.clear()
+    for fd, fp in files:
+        try:
+            fp.close()
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_close_inherited_lock_fds_in_child)
+
 
 def write_json_atomic(path: Path, payload: Any) -> None:
     """Write JSON via a tempfile, fsync, and ``os.replace``."""
@@ -71,10 +96,21 @@ class RunLock:
             self._fp.close()
             self._fp = None
             raise RuntimeError(f"run lock held: {self._path}") from exc
+        fd = self._fp.fileno()
+        _LIVE_LOCK_FDS.add(fd)
+        _LIVE_LOCK_FILES[fd] = self._fp
 
     def release(self) -> None:
         if self._fp is None:
             return
+        fd: int | None
+        try:
+            fd = self._fp.fileno()
+        except Exception:
+            fd = None
+        if fd is not None:
+            _LIVE_LOCK_FDS.discard(fd)
+            _LIVE_LOCK_FILES.pop(fd, None)
         try:
             fcntl.flock(self._fp.fileno(), fcntl.LOCK_UN)
         finally:
