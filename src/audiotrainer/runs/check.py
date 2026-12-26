@@ -291,6 +291,9 @@ def check_runs(
     jobs: list[ScheduledJob] = []
     job_dirs: dict[str, Path] = {}
     for spec in smoke_specs:
+        report = next(item for item in reports if item.name == spec.name)
+        report.ok = False
+        report.error = "smoke did not run"
         run_dir = temp_root / spec.name
         run_dir.mkdir(parents=True, exist_ok=True)
         job_dirs[spec.name] = run_dir
@@ -320,6 +323,7 @@ def check_runs(
         if outcome.returncode == 0 and smoke_path.exists():
             payload = json.loads(smoke_path.read_text(encoding="utf-8"))
             report.ok = True
+            report.error = None
             report.parameter_count = payload.get("parameter_count")
             report.seconds_per_step = payload.get("seconds_per_step")
             report.peak_gpu_memory_bytes = payload.get("peak_gpu_memory_bytes")
@@ -336,10 +340,25 @@ def check_runs(
         )
         report.smoke_dir = str(job.run_dir)
 
-    run_jobs(jobs, slots, device=device, on_finish=on_finish)
+    outcomes, stop_signum = run_jobs(jobs, slots, device=device, on_finish=on_finish)
+    outcome_by_name = {item.name: item for item in outcomes}
+    for job in jobs:
+        report = next(item for item in reports if item.name == job.name)
+        outcome = outcome_by_name[job.name]
+        if report.ok:
+            continue
+        if not outcome.started:
+            report.ok = False
+            report.error = "smoke did not start"
+            report.smoke_dir = str(job.run_dir)
+        elif report.error in {None, "smoke did not run"}:
+            report.ok = False
+            report.error = "smoke did not finish"
+            report.smoke_dir = str(job.run_dir)
 
     failed = [report for report in reports if report.name in job_dirs and not report.ok]
-    if not failed:
+    incomplete = bool(failed) or stop_signum is not None
+    if not incomplete:
         shutil.rmtree(temp_root, ignore_errors=True)
     else:
         for report in failed:
@@ -349,6 +368,8 @@ def check_runs(
             print(f"kept smoke folder {temp_root}", flush=True)
 
     _print_check(reports, json_output=json_output)
+    if stop_signum is not None:
+        return reports, 128 + int(stop_signum)
     exit_code = 0 if all(report.ok for report in reports) else 1
     return reports, exit_code
 

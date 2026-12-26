@@ -7,6 +7,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -142,6 +143,11 @@ def _running_count(out: Path) -> int:
 def _state_dict(run_dir: Path) -> dict[str, torch.Tensor]:
     ckpt = torch.load(run_dir / "checkpoints" / "last.pt", map_location="cpu", weights_only=False)
     return ckpt["model_state"]
+
+
+def _new_smoke_logs(before: set[Path]) -> list[Path]:
+    now = set(Path(tempfile.gettempdir()).glob("realssl-check-*")) - before
+    return [path for folder in now for path in folder.glob("*/stdout.log")]
 
 
 def test_five_configs_two_cpu_slots_never_exceed_two(tmp_path: Path) -> None:
@@ -437,3 +443,47 @@ def test_status_reports_interrupted_without_writing(tmp_path: Path) -> None:
     }
     assert before == after
     assert not RunLock.is_held(run_dir)
+
+
+def test_sigterm_during_check_does_not_exit_zero(tmp_path: Path) -> None:
+    cfg_dir = tmp_path / "cfgs"
+    cfg_dir.mkdir()
+    write_config(cfg_dir / "a.json", name="chk-a", max_steps=20)
+    write_config(cfg_dir / "b.json", name="chk-b", max_steps=20)
+    before = set(Path(tempfile.gettempdir()).glob("realssl-check-*"))
+    proc = _popen_cli(["check", str(cfg_dir), "--cpu", "--steps", "20"])
+    _wait_until(lambda: bool(_new_smoke_logs(before)), timeout=DEVICE_TIMEOUT, proc=proc)
+    proc.send_signal(signal.SIGTERM)
+    try:
+        stdout, stderr = proc.communicate(timeout=DEVICE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        raise
+    assert proc.returncode != 0, stdout + stderr
+    assert proc.returncode == 143, stdout + stderr
+
+
+def test_unstarted_check_smoke_is_not_reported_ok(tmp_path: Path) -> None:
+    cfg_dir = tmp_path / "cfgs"
+    cfg_dir.mkdir()
+    write_config(cfg_dir / "a.json", name="chk-a", max_steps=20)
+    write_config(cfg_dir / "b.json", name="chk-b", max_steps=20)
+    before = set(Path(tempfile.gettempdir()).glob("realssl-check-*"))
+    proc = _popen_cli(["check", str(cfg_dir), "--cpu", "--steps", "20", "--json"])
+    _wait_until(lambda: bool(_new_smoke_logs(before)), timeout=DEVICE_TIMEOUT, proc=proc)
+    started = {path.parent.name for path in _new_smoke_logs(before)}
+    proc.send_signal(signal.SIGTERM)
+    try:
+        stdout, stderr = proc.communicate(timeout=DEVICE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        raise
+    assert proc.returncode != 0, stdout + stderr
+    reports = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+    by_name = {row["name"]: row for row in reports}
+    assert "chk-b" in by_name
+    unstarted = [name for name in ("chk-a", "chk-b") if name not in started]
+    assert unstarted, stdout + stderr
+    for name in unstarted:
+        assert by_name[name]["ok"] is False, stdout + stderr
+        assert by_name[name]["parameter_count"] is None
