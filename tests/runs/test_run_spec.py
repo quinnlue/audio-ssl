@@ -6,14 +6,16 @@ import json
 import textwrap
 from dataclasses import replace
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
-import audiotrainer.synthetic_data  # noqa: F401 - registers synthetic
-from audiossl.config import RuntimeConfig, TrainingLoopConfig, load_config
-from audiotrainer.plugins import register_data, register_eval, DATA_SOURCES, EVALS, Eval
+from audiossl.config import RuntimeConfig, TrainingLoopConfig
+from audiossl.config.json_loader import _build_value
 from audiotrainer.data import DataSource
+from audiotrainer.plugins import DATA_SOURCES, Eval, PluginRecord, register_data, register_eval
 from audiotrainer.runs.spec import (
+    EvalRequest,
     RunSpecValidationError,
     load_run_spec,
     load_run_spec_from_mapping,
@@ -101,6 +103,21 @@ def test_identity_excludes_evals_and_operational_data_field(tmp_path: Path, mini
         ),
     )
     assert run_identity(lr_changed) != base
+
+    extended = replace(spec.train.trainer.loop, max_steps=spec.train.trainer.loop.max_steps + 1)
+    train = replace(spec.train, trainer=replace(spec.train.trainer, loop=extended))
+    assert run_identity(replace(spec, train=train)) != base
+    assert run_identity(replace(spec, devices=2)) != base
+
+    model = replace(spec.train.model, runtime=replace(spec.train.model.runtime, device="cuda"))
+    operational = replace(
+        spec,
+        train=replace(spec.train, model=model),
+        run={"stdout_logging": False},
+        evals=(EvalRequest(name="example", eval=Eval()),),
+        plugins=(PluginRecord(path="/example.py", sha256=""),),
+    )
+    assert run_identity(operational) == base
 
     @register_data("tmp_data")
     class Tmp(DataSource):
@@ -282,6 +299,17 @@ def test_run_config_accepts_path(tmp_path: Path, minimal_run_json: Path) -> None
     run_dir = tmp_path / "run-a"
     cfg = spec.run_config(run_dir)
     assert cfg.run_dir == str(run_dir)
+
+
+@pytest.mark.parametrize("annotation, value", [(Literal[1, 2], True), (Path, 3), (list, "abc")])
+def test_strict_plugin_fields_reject_mismatched_types(annotation, value) -> None:
+    with pytest.raises((TypeError, ValueError), match="data.field"):
+        _build_value(annotation, value, "data.field", strict_scalars=True)
+
+
+def test_float_normalization_is_opt_in() -> None:
+    assert type(_build_value(float, 1, "data.field")) is int
+    assert type(_build_value(float, 1, "data.field", strict_scalars=True)) is float
 
 
 def test_plugin_missing_on_second_config_in_queue(tmp_path: Path, minimal_run_json: Path) -> None:

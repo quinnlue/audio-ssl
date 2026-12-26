@@ -92,7 +92,10 @@ def _build_value(
 
     if origin is Literal:
         allowed = get_args(annotation)
-        if value not in allowed:
+        matches = value in allowed
+        if strict_scalars:
+            matches = any(type(value) is type(item) and value == item for item in allowed)
+        if not matches:
             raise ValueError(f"{path} must be one of {allowed!r}, got {value!r}")
         return value
 
@@ -107,18 +110,13 @@ def _build_value(
             strict_scalars=strict_scalars,
         )
 
-    if origin is tuple:
-        if strict_scalars and not isinstance(value, list | tuple):
-            raise TypeError(
-                f"{path} must be list, got {type(value).__name__}"
-            )
+    if origin is tuple or (strict_scalars and annotation is tuple):
         return _build_tuple(annotation, value, path, strict_scalars=strict_scalars)
 
-    if origin is list:
+    if origin is list or (strict_scalars and annotation is list):
         (item_type,) = get_args(annotation) or (Any,)
         if not isinstance(value, list):
-            kind = "list" if strict_scalars else "list"
-            raise TypeError(f"{path} must be {kind}, got {type(value).__name__}")
+            raise TypeError(f"{path} must be list, got {type(value).__name__}")
         return [
             _build_value(
                 item_type,
@@ -129,7 +127,7 @@ def _build_value(
             for index, item in enumerate(value)
         ]
 
-    if origin is dict:
+    if origin is dict or (strict_scalars and annotation is dict):
         key_type, value_type = get_args(annotation) or (Any, Any)
         if not isinstance(value, Mapping):
             raise TypeError(f"{path} must be mapping, got {type(value).__name__}")
@@ -148,16 +146,14 @@ def _build_value(
             for key, item in value.items()
         }
 
-    if annotation is float and isinstance(value, int | float) and not isinstance(value, bool):
-        return float(value)
-
     if strict_scalars:
-        if get_origin(annotation) is not None or is_dataclass(annotation) or _is_union(annotation):
-            pass
-        elif get_origin(annotation) is Literal:
-            pass
-        else:
-            _check_strict_scalar(annotation, value, path)
+        _check_strict_scalar(annotation, value, path)
+        if annotation is float:
+            return float(value)
+        if annotation is Path:
+            if isinstance(value, str | Path):
+                return Path(value)
+            raise TypeError(f"{path} must be a path string, got {value!r}")
 
     return value
 
