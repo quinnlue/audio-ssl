@@ -227,7 +227,10 @@ def test_sigterm_queue_interrupts_then_rerun_matches(tmp_path: Path) -> None:
     cfg_dir = tmp_path / "cfgs"
     cfg_dir.mkdir()
     for index in range(3):
-        write_config(cfg_dir / f"r{index}.json", name=f"sig-{index}", max_steps=16)
+        cfg = write_config(cfg_dir / f"r{index}.json", name=f"sig-{index}", max_steps=16)
+        payload = json.loads(cfg.read_text())
+        payload["run"]["loader"] = {"num_workers": 2, "persistent_workers": True}
+        cfg.write_text(json.dumps(payload), encoding="utf-8")
     uninterrupted = tmp_path / "full"
     full = _cli(["run", str(cfg_dir), "--out", str(uninterrupted), "--cpu-slots", "2"])
     assert full.returncode == 0, full.stdout + full.stderr

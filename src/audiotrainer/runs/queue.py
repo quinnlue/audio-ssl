@@ -518,9 +518,14 @@ def _should_launch(action: Action, *, retry_failed: bool) -> bool:
     return False
 
 
-def _signal_group(pid: int, signum: int) -> None:
+def _signal_job(pid: int, signum: int) -> None:
     try:
-        os.killpg(pid, signum)
+        if signum == signal.SIGTERM:
+            # The worker coordinates its checkpoint. Signalling the group here
+            # would kill live DataLoader workers before that checkpoint.
+            os.kill(pid, signum)
+        else:
+            os.killpg(pid, signum)
     except ProcessLookupError:
         try:
             os.kill(pid, signum)
@@ -563,13 +568,13 @@ def run_jobs(
             stop_signum = signum
             state["stop_signum"] = signum
             for _job, proc, _slot, _fp in running.values():
-                _signal_group(proc.pid, signal.SIGTERM)
+                _signal_job(proc.pid, signal.SIGTERM)
             grace_deadline = time.monotonic() + max(float(grace), 0.0)
         else:
             second_signal = True
             state["second_signal"] = True
             for _job, proc, _slot, _fp in running.values():
-                _signal_group(proc.pid, signal.SIGKILL)
+                _signal_job(proc.pid, signal.SIGKILL)
 
     previous = {
         sig: signal.signal(sig, handle) for sig in (signal.SIGINT, signal.SIGTERM)
@@ -600,7 +605,7 @@ def run_jobs(
                     or (grace_deadline is not None and time.monotonic() >= grace_deadline)
                 ):
                     for _job, proc, _slot, _fp in running.values():
-                        _signal_group(proc.pid, signal.SIGKILL)
+                        _signal_job(proc.pid, signal.SIGKILL)
                 if not running:
                     break
             else:
@@ -627,7 +632,7 @@ def run_jobs(
                         on_start(job, slot)
                     if stop_signum is not None:
                         signum = signal.SIGKILL if second_signal else signal.SIGTERM
-                        _signal_group(proc.pid, signum)
+                        _signal_job(proc.pid, signum)
                         break
 
             if not pending and not running:
@@ -638,7 +643,7 @@ def run_jobs(
             signal.signal(sig, handler)
         for _job, proc, _slot, log_fp in running.values():
             if proc.poll() is None:
-                _signal_group(proc.pid, signal.SIGKILL)
+                _signal_job(proc.pid, signal.SIGKILL)
                 proc.wait()
             log_fp.close()
     ordered = [outcomes[job.name] for job in jobs]
