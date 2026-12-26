@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import json
+import os
 import signal
+import sys
 import time
 import traceback
 from dataclasses import dataclass, replace
@@ -29,9 +30,8 @@ from audiotrainer.build import build_trainer
 from audiotrainer.callbacks import Callback, Checkpoint
 from audiotrainer.fingerprint import config_fingerprint
 from audiotrainer.runs.files import (
-    ensure_stdout_log,
-    may_write_run_artifacts,
     RunLock,
+    ensure_stdout_log,
     reset_metrics,
     truncate_metrics,
     write_attempt_record,
@@ -188,8 +188,6 @@ def _training_finalized_in_result(run_dir: Path) -> bool:
         return False
     if data.get("state") not in {"evaluating", "completed", "evals_failed"}:
         return False
-    if int(data.get("optimizer_steps") or 0) <= 0:
-        return False
     return (run_dir / "checkpoints" / "model.safetensors").is_file()
 
 
@@ -275,15 +273,11 @@ def plan_run(spec: RunSpec, run_dir: str | Path, *, lock: RunLock | None = None)
     state = status.get("state", "pending")
     lock_held = RunLock.is_held(run_dir, holder=lock)
 
-    if state == "evaluating":
+    if state in {"running", "evaluating"}:
         if lock_held:
             return Action.BUSY
         if _training_finalized_in_result(run_dir):
             return Action.EVALS_ONLY
-        return Action.RESUME
-    if state == "running":
-        if lock_held:
-            return Action.BUSY
         return Action.RESUME
     if state == "interrupted":
         return Action.RESUME
@@ -341,6 +335,19 @@ class _StatusCallback(Callback):
         self._run_dir = run_dir
         self._status = status
         self._last_write = 0.0
+        self._started: float | None = None
+        self._previous_seconds = 0.0
+
+    @property
+    def training_seconds(self) -> float:
+        current = time.monotonic() - self._started if self._started is not None else 0.0
+        return self._previous_seconds + current
+
+    def state_dict(self) -> dict[str, Any]:
+        return {"training_seconds": self.training_seconds}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self._previous_seconds = float(state.get("training_seconds", 0.0))
 
     def _touch(self, state: TrainerState, *, force: bool = False) -> None:
         now = time.monotonic()
@@ -352,12 +359,15 @@ class _StatusCallback(Callback):
         write_json_atomic(self._run_dir / "status.json", self._status)
 
     def on_train_start(self, state: TrainerState) -> None:
+        self._started = time.monotonic()
         self._touch(state, force=True)
 
     def on_optimizer_step(self, state: TrainerState, ctx: StepContext) -> None:  # noqa: ARG002
         self._touch(state)
 
     def on_train_end(self, state: TrainerState) -> None:
+        self._previous_seconds = self.training_seconds
+        self._started = None
         self._touch(state, force=True)
 
 
@@ -369,11 +379,21 @@ class _InterruptCallback(Callback):
         super().__init__()
         self._stop = stop
         self._checkpoint = checkpoint
+        self._batches_per_epoch = 0
 
-    def bind_checkpoint(self, checkpoint: Checkpoint) -> None:
+    def bind_checkpoint(self, checkpoint: Checkpoint, batches_per_epoch: int) -> None:
         self._checkpoint = checkpoint
+        self._batches_per_epoch = batches_per_epoch
 
     def on_optimizer_step(self, state: TrainerState, ctx: StepContext) -> None:  # noqa: ARG002
+        if self._batches_per_epoch and state.global_step % self._batches_per_epoch == 0:
+            return
+        self._stop_if_requested(state)
+
+    def on_train_epoch_end(self, state: TrainerState) -> None:
+        self._stop_if_requested(state)
+
+    def _stop_if_requested(self, state: TrainerState) -> None:
         if not self._stop.requested:
             return
         if self._checkpoint is None:
@@ -431,12 +451,21 @@ def _write_config(spec: RunSpec, run_dir: Path) -> None:
     write_json_atomic(run_dir / "config.json", payload)
 
 
-def _checkpoint_rel_paths() -> dict[str, str]:
-    return {
+def _checkpoint_rel_paths(run_dir: Path) -> dict[str, str]:
+    filenames = {
         "last": "checkpoints/last.pt",
         "best": "checkpoints/best.pt",
         "model": "checkpoints/model.safetensors",
     }
+    return {name: path for name, path in filenames.items() if (run_dir / path).is_file()}
+
+
+def _export_model(model: AudioModel, path: Path) -> None:
+    temporary = path.with_suffix(".safetensors.tmp")
+    save_file(model.state_dict(), temporary)
+    with temporary.open("rb") as blob:
+        os.fsync(blob.fileno())
+    os.replace(temporary, path)
 
 
 def run_eval_stage(spec: RunSpec, run_dir: Path, result: RunResult) -> RunResult:
@@ -461,7 +490,8 @@ def execute_run(
 
     try:
         action = plan_run(spec, run_dir)
-    except IdentityMismatchError:
+    except IdentityMismatchError as exc:
+        print(exc, file=sys.stderr)
         return None, 2
 
     if action == Action.NEEDS_RETRY_FLAG:
@@ -491,9 +521,9 @@ def execute_run(
     try:
         data_fingerprint = _capture_data_fingerprint(spec)
         try:
-            _assert_identity(spec, run_dir)
             action = plan_run(spec, run_dir, lock=lock)
-        except IdentityMismatchError:
+        except IdentityMismatchError as exc:
+            print(exc, file=sys.stderr)
             return None, 2
 
         if action == Action.NEEDS_RETRY_FLAG:
@@ -534,6 +564,7 @@ def execute_run(
 
         if training_action:
             metrics_path = run_dir / "metrics.jsonl"
+            (run_dir / "result.json").unlink(missing_ok=True)
             if resume_from is not None and resumed_step is not None:
                 truncate_metrics(metrics_path, resumed_step)
             else:
@@ -582,8 +613,9 @@ def execute_run(
             )
 
             interrupt_cb = _InterruptCallback(stop)
+            status_cb = _StatusCallback(run_dir, status)
             extra_callbacks: list[Callback] = [
-                _StatusCallback(run_dir, status),
+                status_cb,
                 interrupt_cb,
             ]
             trainer = _build_trainer(
@@ -597,24 +629,19 @@ def execute_run(
             checkpoint_cb = next((cb for cb in trainer.callbacks if isinstance(cb, Checkpoint)), None)
             if checkpoint_cb is None:
                 raise RuntimeError("run worker expected Checkpoint callback to be attached")
-            interrupt_cb.bind_checkpoint(checkpoint_cb)
-            for callback in trainer.callbacks:
-                callback.attach(trainer._emit_event)
+            interrupt_cb.bind_checkpoint(checkpoint_cb, len(trainer.train_loader))
+            status["total_optimizer_steps"] = trainer._total_optimizer_steps
 
-            train_started = time.monotonic()
             try:
                 trainer.fit()
             except RunInterrupted:
-                saved_step = _checkpoint_optimizer_step(checkpoint_cb.save_dir / "last.pt")
                 status["state"] = "interrupted"
-                if saved_step is not None:
-                    status["optimizer_step"] = saved_step
+                status["optimizer_step"] = trainer.state.optimizer_step
                 status["updated_at"] = _utc_now()
                 ensure_stdout_log(run_dir)
                 write_json_atomic(run_dir / "status.json", status)
                 return None, 4
 
-            train_seconds = time.monotonic() - train_started
             state = trainer.state
             monitor = run_config.checkpoint.monitor
             best = None
@@ -625,6 +652,8 @@ def execute_run(
                     "optimizer_step": state.best_optimizer_step,
                 }
             fp = config_fingerprint(train_config, data_fingerprint=state.data_fingerprint)
+            (run_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
+            _export_model(trainer.model, run_dir / "checkpoints" / "model.safetensors")
             result = RunResult(
                 schema_version=SCHEMA_VERSION,
                 name=spec.name,
@@ -633,21 +662,19 @@ def execute_run(
                 config_fingerprint=fp,
                 data_fingerprint=state.data_fingerprint,
                 optimizer_steps=state.optimizer_step,
-                train_seconds=train_seconds,
+                train_seconds=status_cb.training_seconds,
                 final_train_metrics=dict(state.last_metrics),
                 final_val_metrics=dict(state.last_val_metrics),
                 best=best,
                 evals={},
-                checkpoints=_checkpoint_rel_paths(),
+                checkpoints=_checkpoint_rel_paths(run_dir),
                 error=None,
             )
-            (run_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
-            save_file(trainer.model.state_dict(), run_dir / "checkpoints" / "model.safetensors")
             write_json_atomic(run_dir / "result.json", result.to_json())
             status["state"] = "evaluating"
             status["optimizer_step"] = state.optimizer_step
             write_json_atomic(run_dir / "status.json", status)
-            del trainer
+            del trainer, model, state
         elif evals_only and (run_dir / "result.json").exists():
             result = RunResult.load(run_dir)
 

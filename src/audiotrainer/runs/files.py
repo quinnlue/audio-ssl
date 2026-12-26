@@ -269,33 +269,7 @@ def write_invalid_config_failure(run_dir: Path, name: str, message: str) -> None
         lock.release()
 
 
-def may_write_run_artifacts(run_dir: Path, *, expected_identity: str | None = None) -> bool:
-    """Whether it is safe to create or mutate failure status in ``run_dir``."""
-
-    run_dir = Path(run_dir)
-    if RunLock.is_held(run_dir):
-        return False
-    status = None
-    status_path = run_dir / "status.json"
-    if status_path.exists():
-        try:
-            status = json.loads(status_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            pass
-    if status and status.get("state") == "completed":
-        return False
-    config_path = run_dir / "config.json"
-    if config_path.exists() and expected_identity is not None:
-        try:
-            stored = json.loads(config_path.read_text(encoding="utf-8")).get("identity")
-        except (OSError, json.JSONDecodeError):
-            stored = None
-        if stored is not None and str(stored) != expected_identity:
-            return False
-    return True
-
 __all__ = [
-    "may_write_run_artifacts",
     "write_invalid_config_failure",
     "RunLock",
     "ensure_stdout_log",

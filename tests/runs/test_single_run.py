@@ -118,25 +118,6 @@ def _env_base(run_dir: Path) -> dict[str, str]:
     return {**os.environ, "OMP_NUM_THREADS": "1"}
 
 
-_HARNESS_CHECKPOINT_CALLBACKS = frozenset({"PauseAtOptimizerStep"})
-
-
-def _drop_harness_callback_state(run_dir: Path) -> None:
-    """Remove test-only callback blobs so production worker can resume ``last.pt``."""
-
-    path = run_dir / "checkpoints" / "last.pt"
-    if not path.exists():
-        return
-    payload = torch.load(path, map_location="cpu", weights_only=False)
-    callbacks = dict(payload.get("callbacks") or {})
-    for name in _HARNESS_CHECKPOINT_CALLBACKS:
-        callbacks.pop(name, None)
-    payload["callbacks"] = callbacks
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    torch.save(payload, tmp)
-    os.replace(tmp, path)
-
-
 def _run_worker(config: Path, run_dir: Path) -> int:
     return subprocess.run(
         _worker_cmd(config, run_dir),
@@ -234,7 +215,6 @@ def test_resume_matches_uninterrupted_after_sigterm(tmp_path: Path) -> None:
 
     assert _run_with_rendezvous(cfg_i, run_i, pause_step=4, on_marker=term) == 4
     assert json.loads((run_i / "status.json").read_text(encoding="utf-8"))["state"] == "interrupted"
-    _drop_harness_callback_state(run_i)
     assert _run_worker(cfg_i, run_i) == 0
     assert_state_dicts_equal(_state_dict_from_last(run_u), _state_dict_from_last(run_i))
 
@@ -249,7 +229,6 @@ def test_resume_grad_accum_mae_matches_uninterrupted(tmp_path: Path) -> None:
         proc.send_signal(signal.SIGTERM)
 
     assert _run_with_rendezvous(cfg_i, run_i, pause_step=3, on_marker=term) == 4
-    _drop_harness_callback_state(run_i)
     assert _run_worker(cfg_i, run_i) == 0
     assert_state_dicts_equal(_state_dict_from_last(run_u), _state_dict_from_last(run_i))
 
@@ -262,7 +241,6 @@ def test_metrics_monotonic_and_two_attempts_after_resume(tmp_path: Path) -> None
         proc.send_signal(signal.SIGTERM)
 
     assert _run_with_rendezvous(cfg, run_dir, pause_step=3, on_marker=term) == 4
-    _drop_harness_callback_state(run_dir)
     assert _run_worker(cfg, run_dir) == 0
     steps = [
         int(json.loads(line)["optimizer_step"])
@@ -289,7 +267,6 @@ def test_sigkill_then_resume(tmp_path: Path) -> None:
     status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
     assert status["state"] == "running"
     assert not RunLock.is_held(run_dir)
-    _drop_harness_callback_state(run_dir)
     assert _run_worker(cfg, run_dir) == 0
 
 
@@ -351,14 +328,15 @@ def test_train_log_on_second_inprocess_run(tmp_path: Path) -> None:
     assert (run_b / "train.log").exists()
 
 
-def test_evaluating_crash_finalizes_without_retraining(tmp_path: Path) -> None:
+@pytest.mark.parametrize("state", ["running", "evaluating"])
+def test_finalized_training_recovers_after_crash(tmp_path: Path, state: str) -> None:
     cfg = write_config(tmp_path / "cfg.json", max_steps=6)
     run_dir = tmp_path / "run"
     assert _run_worker(cfg, run_dir) == 0
     metrics_before = (run_dir / "metrics.jsonl").read_text(encoding="utf-8")
     last_mtime = (run_dir / "checkpoints" / "last.pt").stat().st_mtime
     status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
-    status["state"] = "evaluating"
+    status["state"] = state
     (run_dir / "status.json").write_text(json.dumps(status), encoding="utf-8")
     assert plan_run(load_run_spec(cfg), run_dir) == Action.EVALS_ONLY
     assert _run_worker(cfg, run_dir) == 0
