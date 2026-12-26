@@ -1,0 +1,705 @@
+"""Single-run planning and execution (issue #3)."""
+
+from __future__ import annotations
+
+import hashlib
+import sys
+import os
+import json
+import signal
+import time
+import traceback
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+import torch
+from safetensors.torch import save_file
+
+import audiotrainer.synthetic_data  # noqa: F401 — register built-in data
+from audiossl.config import AudioSSLTrainingConfig
+from audiossl.config.run import RunConfig
+from audiossl.modelling.model import AudioModel
+from audiossl.pretrained.download import resolve_checkpoint
+from audiossl.pretrained.registry import get_pretrained_spec
+from audiossl.runtime import configure_runtime
+
+from audiotrainer.build import build_trainer
+from audiotrainer.callbacks import Callback, Checkpoint, sort_callbacks
+from audiotrainer.fingerprint import config_fingerprint
+from audiotrainer.runs.files import (
+    may_write_run_artifacts,
+    RunLock,
+    truncate_metrics,
+    write_attempt_record,
+    write_json_atomic,
+)
+from audiotrainer.runs.spec import InitFromCheckpoint, InitFromPretrained, RunSpec, run_identity
+from audiotrainer.state import TrainerState
+from audiotrainer.step import StepContext
+
+
+SCHEMA_VERSION = 1
+_TRACEBACK_TAIL_LINES = 40
+_STATUS_MIN_INTERVAL_SEC = 10.0
+
+
+class RunInterrupted(BaseException):
+    """Training stopped by SIGINT/SIGTERM after saving a checkpoint."""
+
+
+class IdentityMismatchError(Exception):
+    """Existing run folder belongs to a different experiment identity."""
+
+
+class Action(str, Enum):
+    START = "start"
+    RESUME = "resume"
+    EVALS_ONLY = "evals_only"
+    SKIP = "skip"
+    BUSY = "busy"
+    NEEDS_RETRY_FLAG = "needs_retry_flag"
+
+
+@dataclass
+class RunResult:
+    schema_version: int
+    name: str
+    state: str
+    identity: str
+    config_fingerprint: str
+    data_fingerprint: str
+    optimizer_steps: int
+    train_seconds: float
+    final_train_metrics: dict[str, float]
+    final_val_metrics: dict[str, float]
+    best: dict[str, Any] | None
+    evals: dict[str, Any]
+    checkpoints: dict[str, str]
+    error: dict[str, Any] | None
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "name": self.name,
+            "state": self.state,
+            "identity": self.identity,
+            "config_fingerprint": self.config_fingerprint,
+            "data_fingerprint": self.data_fingerprint,
+            "optimizer_steps": self.optimizer_steps,
+            "train_seconds": self.train_seconds,
+            "final_train_metrics": self.final_train_metrics,
+            "final_val_metrics": self.final_val_metrics,
+            "best": self.best,
+            "evals": self.evals,
+            "checkpoints": self.checkpoints,
+            "error": self.error,
+        }
+
+    @classmethod
+    def load(cls, run_dir: str | Path) -> RunResult:
+        data = json.loads((Path(run_dir) / "result.json").read_text(encoding="utf-8"))
+        return cls(
+            schema_version=int(data["schema_version"]),
+            name=str(data["name"]),
+            state=str(data["state"]),
+            identity=str(data["identity"]),
+            config_fingerprint=str(data["config_fingerprint"]),
+            data_fingerprint=str(data["data_fingerprint"]),
+            optimizer_steps=int(data["optimizer_steps"]),
+            train_seconds=float(data["train_seconds"]),
+            final_train_metrics=dict(data.get("final_train_metrics") or {}),
+            final_val_metrics=dict(data.get("final_val_metrics") or {}),
+            best=data.get("best"),
+            evals=dict(data.get("evals") or {}),
+            checkpoints=dict(data.get("checkpoints") or {}),
+            error=data.get("error"),
+        )
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fp:
+        for chunk in iter(lambda: fp.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _read_status(run_dir: Path) -> dict[str, Any] | None:
+    path = run_dir / "status.json"
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _stored_identity(run_dir: Path) -> str | None:
+    config_path = run_dir / "config.json"
+    if not config_path.exists():
+        return None
+    payload = json.loads(config_path.read_text(encoding="utf-8"))
+    ident = payload.get("identity")
+    return str(ident) if ident is not None else None
+
+
+def _eval_results_missing(spec: RunSpec, run_dir: Path) -> bool:
+    if not spec.evals:
+        return False
+    result_path = run_dir / "result.json"
+    if not result_path.exists():
+        return True
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    evals = result.get("evals") or {}
+    for request in spec.evals:
+        entry = evals.get(request.name)
+        if not entry or entry.get("state") != "completed":
+            return True
+    return False
+
+
+
+
+def _assert_identity(spec: RunSpec, run_dir: Path) -> None:
+    stored = _stored_identity(run_dir)
+    if stored is not None and stored != run_identity(spec):
+        raise IdentityMismatchError(
+            f"run folder {run_dir} has identity {stored!r}, expected {run_identity(spec)!r}"
+        )
+
+
+def _training_finalized_in_result(run_dir: Path) -> bool:
+    result_path = run_dir / "result.json"
+    if not result_path.exists():
+        return False
+    try:
+        data = json.loads(result_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if data.get("state") not in {"evaluating", "completed", "evals_failed"}:
+        return False
+    if int(data.get("optimizer_steps") or 0) <= 0:
+        return False
+    return (run_dir / "checkpoints" / "model.safetensors").is_file()
+
+
+def _applied_runtime_for_train(train_config: AudioSSLTrainingConfig):
+    return configure_runtime(train_config.model.runtime, apply_global=False)
+
+
+def _checkpoint_optimizer_step(path: Path) -> int | None:
+    if not path.is_file():
+        return None
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    return int(payload.get("optimizer_step", 0))
+
+
+def _skeleton_result(
+    spec: RunSpec,
+    train_config: AudioSSLTrainingConfig,
+    *,
+    state: str,
+    optimizer_steps: int = 0,
+    train_seconds: float = 0.0,
+    error: dict[str, Any] | None = None,
+) -> RunResult:
+    data_fp = spec.data.fingerprint()
+    fp = config_fingerprint(train_config, data_fingerprint=data_fp)
+    return RunResult(
+        schema_version=SCHEMA_VERSION,
+        name=spec.name,
+        state=state,
+        identity=run_identity(spec),
+        config_fingerprint=fp,
+        data_fingerprint=data_fp,
+        optimizer_steps=optimizer_steps,
+        train_seconds=train_seconds,
+        final_train_metrics={},
+        final_val_metrics={},
+        best=None,
+        evals={},
+        checkpoints={},
+        error=error,
+    )
+
+
+def _persist_failure(
+    run_dir: Path,
+    status: dict[str, Any],
+    result: RunResult | None,
+    err: dict[str, Any],
+) -> RunResult | None:
+    status = dict(status)
+    status["state"] = "failed"
+    status["error"] = err
+    status["updated_at"] = _utc_now()
+    write_json_atomic(run_dir / "status.json", status)
+    if result is not None:
+        failed = replace(result, state="failed", error=err)
+        write_json_atomic(run_dir / "result.json", failed.to_json())
+        return failed
+    return None
+
+def plan_run(spec: RunSpec, run_dir: str | Path, *, lock: RunLock | None = None) -> Action:
+    """Decide what to do for ``spec`` at ``run_dir`` without side effects."""
+
+    run_dir = Path(run_dir)
+    _assert_identity(spec, run_dir)
+
+    status = _read_status(run_dir)
+    if status is None:
+        return Action.START
+
+    state = status.get("state", "pending")
+    lock_held = RunLock.is_held(run_dir, holder=lock)
+
+    if state == "evaluating":
+        if lock_held:
+            return Action.BUSY
+        if _training_finalized_in_result(run_dir):
+            return Action.EVALS_ONLY
+        return Action.RESUME
+    if state == "running":
+        if lock_held:
+            return Action.BUSY
+        return Action.RESUME
+    if state == "interrupted":
+        return Action.RESUME
+    if state == "pending":
+        return Action.START
+    if state == "failed":
+        return Action.NEEDS_RETRY_FLAG
+    if state == "evals_failed":
+        return Action.NEEDS_RETRY_FLAG
+    if state == "completed":
+        if _eval_results_missing(spec, run_dir):
+            return Action.EVALS_ONLY
+        return Action.SKIP
+    return Action.START
+
+
+def _failure_error(exc: BaseException) -> dict[str, Any]:
+    tb = traceback.format_exception(type(exc), exc, exc.__traceback__)
+    tail = "".join(tb)[-8000:]
+    lines = tail.splitlines()
+    if len(lines) > _TRACEBACK_TAIL_LINES:
+        tail = "\n".join(lines[-_TRACEBACK_TAIL_LINES :])
+    return {
+        "type": type(exc).__name__,
+        "message": str(exc),
+        "traceback_tail": tail,
+        "log": "stdout.log",
+    }
+
+
+class _StopController:
+    def __init__(self) -> None:
+        self.requested = False
+        self._previous: list[tuple[int, Any]] = []
+
+    def install(self) -> None:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            self._previous.append((sig, signal.signal(sig, self._handler)))
+
+    def restore(self) -> None:
+        for sig, handler in self._previous:
+            signal.signal(sig, handler)
+        self._previous.clear()
+
+    def _handler(self, signum: int, frame: object) -> None:  # noqa: ARG002
+        self.requested = True
+
+
+class _StatusCallback(Callback):
+    phase = "log"
+    name = "RunStatus"
+
+    def __init__(self, run_dir: Path, status: dict[str, Any]) -> None:
+        super().__init__()
+        self._run_dir = run_dir
+        self._status = status
+        self._last_write = 0.0
+
+    def _touch(self, state: TrainerState, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last_write < _STATUS_MIN_INTERVAL_SEC:
+            return
+        self._last_write = now
+        self._status["updated_at"] = _utc_now()
+        self._status["optimizer_step"] = state.optimizer_step
+        write_json_atomic(self._run_dir / "status.json", self._status)
+
+    def on_train_start(self, state: TrainerState) -> None:
+        self._touch(state, force=True)
+
+    def on_optimizer_step(self, state: TrainerState, ctx: StepContext) -> None:  # noqa: ARG002
+        self._touch(state)
+
+    def on_train_end(self, state: TrainerState) -> None:
+        self._touch(state, force=True)
+
+
+class _InterruptCallback(Callback):
+    phase = "checkpoint"
+    name = "RunInterrupt"
+
+    def __init__(self, stop: _StopController, checkpoint: Checkpoint) -> None:
+        super().__init__()
+        self._stop = stop
+        self._checkpoint = checkpoint
+
+    def on_optimizer_step(self, state: TrainerState, ctx: StepContext) -> None:  # noqa: ARG002
+        if self._stop.requested:
+            self._checkpoint.write_last(state)
+            raise RunInterrupted("stopped by signal")
+
+
+
+
+def _plugin_runner_callbacks(spec: RunSpec) -> list[Callback]:
+    """Optional ``runner_callbacks()`` hook on plugin modules (tests and extensions)."""
+
+    extras: list[Callback] = []
+    for record in spec.plugins:
+        stem = Path(record.path).stem
+        module = sys.modules.get(stem)
+        if module is None:
+            continue
+        factory = getattr(module, "runner_callbacks", None)
+        if not callable(factory):
+            continue
+        produced = factory()
+        if isinstance(produced, Callback):
+            extras.append(produced)
+        else:
+            extras.extend(produced)
+    return extras
+
+def _with_device(train: AudioSSLTrainingConfig, device: torch.device) -> AudioSSLTrainingConfig:
+    model = replace(train.model, runtime=replace(train.model.runtime, device=str(device)))
+    return replace(train, model=model)
+
+
+def _build_trainer(
+    spec: RunSpec,
+    train_config: AudioSSLTrainingConfig,
+    run_config: RunConfig,
+    *,
+    model: AudioModel | None,
+    resume_from: Path | None,
+    extra_callbacks: list[Callback],
+) -> Trainer:
+    return build_trainer(
+        train_config,
+        spec.data,
+        run_config=run_config,
+        callbacks=extra_callbacks,
+        model=model,
+        resume_from=resume_from,
+        runner_managed=True,
+    )
+
+
+def _apply_init_weights(model: AudioModel, init_from, *, device: torch.device) -> str | None:
+    if init_from is None:
+        return None
+    if isinstance(init_from, InitFromPretrained):
+        pretrained = get_pretrained_spec(init_from.pretrained)
+        ckpt = resolve_checkpoint(pretrained, source=None, cache_dir=None)
+        pretrained.load_fn(ckpt, model, map_location=device)
+        return _sha256_file(ckpt)
+    if isinstance(init_from, InitFromCheckpoint):
+        path = Path(init_from.checkpoint).expanduser()
+        payload = torch.load(path, map_location=device, weights_only=False)
+        state = payload.get("model_state")
+        if state is None:
+            raise ValueError(f"checkpoint missing model_state: {path}")
+        model.load_state_dict(state, strict=True)
+        return _sha256_file(path)
+    raise TypeError(f"unsupported init_from: {type(init_from)!r}")
+
+
+def _write_config(spec: RunSpec, run_dir: Path) -> None:
+    payload = spec.to_json()
+    payload["identity"] = run_identity(spec)
+    write_json_atomic(run_dir / "config.json", payload)
+
+
+def _checkpoint_rel_paths() -> dict[str, str]:
+    return {
+        "last": "checkpoints/last.pt",
+        "best": "checkpoints/best.pt",
+        "model": "checkpoints/model.safetensors",
+    }
+
+
+def run_eval_stage(spec: RunSpec, run_dir: Path, result: RunResult) -> RunResult:
+    if not spec.evals:
+        return replace(result, state="completed")
+    raise NotImplementedError("evals are not implemented yet")
+
+
+def execute_run(
+    spec: RunSpec,
+    run_dir: str | Path,
+    *,
+    device: str | torch.device,
+    retry_failed: bool = False,
+) -> tuple[RunResult | None, int]:
+    run_dir = Path(run_dir)
+    device_obj = torch.device(device)
+    train_config = _with_device(spec.train, device_obj)
+
+    try:
+        action = plan_run(spec, run_dir)
+    except IdentityMismatchError:
+        return None, 2
+
+    if action == Action.NEEDS_RETRY_FLAG:
+        if not retry_failed:
+            status = _read_status(run_dir) or {}
+            state = status.get("state", "failed")
+            result = RunResult.load(run_dir) if (run_dir / "result.json").exists() else None
+            return result, 1 if state == "failed" else 3
+
+    if action == Action.SKIP:
+        return RunResult.load(run_dir), 0
+    if action == Action.BUSY:
+        return None, 0
+
+    lock = RunLock(run_dir)
+    try:
+        lock.acquire()
+    except RuntimeError:
+        return None, 0
+
+    stop = _StopController()
+    stop.install()
+    result: RunResult | None = None
+    status: dict[str, Any] = {}
+    resumed_step: int | None = None
+    last_ckpt = run_dir / "checkpoints" / "last.pt"
+    try:
+        try:
+            _assert_identity(spec, run_dir)
+            action = plan_run(spec, run_dir, lock=lock)
+        except IdentityMismatchError:
+            return None, 2
+
+        if action == Action.NEEDS_RETRY_FLAG:
+            if not retry_failed:
+                prior = _read_status(run_dir) or {}
+                state = prior.get("state", "failed")
+                loaded = RunResult.load(run_dir) if (run_dir / "result.json").exists() else None
+                return loaded, 1 if state == "failed" else 3
+            prior = _read_status(run_dir) or {}
+            if prior.get("state") == "evals_failed":
+                action = Action.EVALS_ONLY
+            elif _training_finalized_in_result(run_dir):
+                action = Action.EVALS_ONLY
+            elif last_ckpt.exists():
+                action = Action.RESUME
+            else:
+                action = Action.START
+
+        if action == Action.SKIP:
+            return RunResult.load(run_dir), 0
+        if action == Action.BUSY:
+            return None, 0
+
+        training_action = action in {Action.START, Action.RESUME}
+        evals_only = action == Action.EVALS_ONLY
+
+        prior = _read_status(run_dir)
+        if training_action:
+            attempt = int((prior or {}).get("attempt", 0)) + 1
+        else:
+            attempt = int((prior or {}).get("attempt", 1))
+
+        resume_from: Path | None = None
+        if training_action and action == Action.RESUME and last_ckpt.exists():
+            resume_from = last_ckpt
+            ckpt = torch.load(last_ckpt, map_location="cpu", weights_only=False)
+            resumed_step = int(ckpt.get("optimizer_step", 0))
+            truncate_metrics(run_dir / "metrics.jsonl", resumed_step)
+
+        if action == Action.START:
+            _write_config(spec, run_dir)
+        elif action == Action.RESUME and not (run_dir / "config.json").exists():
+            _write_config(spec, run_dir)
+
+        run_config = spec.run_config(str(run_dir))
+        train_config = _with_device(spec.train, device_obj)
+        total_steps = train_config.trainer.loop.max_steps
+
+        status = {
+            "schema_version": SCHEMA_VERSION,
+            "name": spec.name,
+            "state": "evaluating" if evals_only else "running",
+            "attempt": attempt,
+            "devices": spec.devices,
+            "pid": os.getpid(),
+            "started_at": _utc_now(),
+            "updated_at": _utc_now(),
+            "optimizer_step": resumed_step or 0,
+            "total_optimizer_steps": total_steps,
+            "current_eval": None,
+            "error": None,
+        }
+        write_json_atomic(run_dir / "status.json", status)
+
+        if training_action:
+            init_ckpt_hash: str | None = None
+            model: AudioModel | None = None
+            if resume_from is None and spec.init_from is not None:
+                model = AudioModel(train_config.model)
+                init_ckpt_hash = _apply_init_weights(model, spec.init_from, device=device_obj)
+
+            write_attempt_record(
+                run_dir,
+                attempt,
+                applied_runtime=_applied_runtime_for_train(train_config),
+                plugins=spec.plugins,
+                resumed_from_step=resumed_step,
+                init_checkpoint_sha256=init_ckpt_hash,
+            )
+
+            extra_callbacks = [_StatusCallback(run_dir, status)] + _plugin_runner_callbacks(spec)
+            trainer = _build_trainer(
+                spec,
+                train_config,
+                run_config,
+                model=model,
+                resume_from=resume_from,
+                extra_callbacks=extra_callbacks,
+            )
+            checkpoint_cb = next((cb for cb in trainer.callbacks if isinstance(cb, Checkpoint)), None)
+            if checkpoint_cb is None:
+                raise RuntimeError("run worker expected Checkpoint callback to be attached")
+            interrupt_cb = _InterruptCallback(stop, checkpoint_cb)
+            trainer.callbacks = sort_callbacks(list(trainer.callbacks) + [interrupt_cb])
+            for callback in trainer.callbacks:
+                callback.attach(trainer._emit_event)
+
+            train_started = time.monotonic()
+            try:
+                trainer.fit()
+            except RunInterrupted:
+                saved_step = _checkpoint_optimizer_step(checkpoint_cb.save_dir / "last.pt")
+                status["state"] = "interrupted"
+                if saved_step is not None:
+                    status["optimizer_step"] = saved_step
+                status["updated_at"] = _utc_now()
+                write_json_atomic(run_dir / "status.json", status)
+                return None, 4
+
+            train_seconds = time.monotonic() - train_started
+            state = trainer.state
+            monitor = run_config.checkpoint.monitor
+            best = None
+            if state.best_metric is not None:
+                best = {
+                    "metric": monitor,
+                    "value": state.best_metric,
+                    "optimizer_step": state.best_optimizer_step,
+                }
+            fp = config_fingerprint(train_config, data_fingerprint=state.data_fingerprint)
+            result = RunResult(
+                schema_version=SCHEMA_VERSION,
+                name=spec.name,
+                state="evaluating",
+                identity=run_identity(spec),
+                config_fingerprint=fp,
+                data_fingerprint=state.data_fingerprint,
+                optimizer_steps=state.optimizer_step,
+                train_seconds=train_seconds,
+                final_train_metrics=dict(state.last_metrics),
+                final_val_metrics=dict(state.last_val_metrics),
+                best=best,
+                evals={},
+                checkpoints=_checkpoint_rel_paths(),
+                error=None,
+            )
+            (run_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
+            save_file(trainer.model.state_dict(), run_dir / "checkpoints" / "model.safetensors")
+            write_json_atomic(run_dir / "result.json", result.to_json())
+            status["state"] = "evaluating"
+            status["optimizer_step"] = state.optimizer_step
+            write_json_atomic(run_dir / "status.json", status)
+            del trainer
+        elif evals_only and (run_dir / "result.json").exists():
+            result = RunResult.load(run_dir)
+
+        if result is None:
+            return None, 1
+
+        try:
+            final = run_eval_stage(spec, run_dir, result)
+        except NotImplementedError as exc:
+            err = _failure_error(exc)
+            if spec.evals:
+                status["state"] = "evals_failed"
+                status["error"] = err
+                failed = replace(result, state="evals_failed", error=err)
+                write_json_atomic(run_dir / "result.json", failed.to_json())
+                write_json_atomic(run_dir / "status.json", status)
+                return failed, 3
+            final = replace(result, state="completed")
+
+        write_json_atomic(run_dir / "result.json", final.to_json())
+        status["state"] = final.state
+        status["error"] = None
+        status["updated_at"] = _utc_now()
+        write_json_atomic(run_dir / "status.json", status)
+        return final, 0
+
+    except BaseException as exc:
+        if isinstance(exc, RunInterrupted):
+            saved_step = _checkpoint_optimizer_step(last_ckpt)
+            if status:
+                status["state"] = "interrupted"
+                if saved_step is not None:
+                    status["optimizer_step"] = saved_step
+                status["updated_at"] = _utc_now()
+                write_json_atomic(run_dir / "status.json", status)
+            return None, 4
+        err = _failure_error(exc)
+        if not status:
+            status = {
+                "schema_version": SCHEMA_VERSION,
+                "name": spec.name,
+                "attempt": 1,
+                "devices": spec.devices,
+                "pid": os.getpid(),
+                "optimizer_step": resumed_step or 0,
+                "total_optimizer_steps": train_config.trainer.loop.max_steps,
+                "current_eval": None,
+            }
+        if result is None:
+            result = _skeleton_result(
+                spec,
+                train_config,
+                state="failed",
+                optimizer_steps=int(status.get("optimizer_step") or 0),
+                error=err,
+            )
+        failed = _persist_failure(run_dir, status, result, err)
+        return failed, 1
+    finally:
+        stop.restore()
+        lock.release()
+
+
+__all__ = [
+    "Action",
+    "IdentityMismatchError",
+    "RunInterrupted",
+    "RunResult",
+    "execute_run",
+    "plan_run",
+    "run_eval_stage",
+]
