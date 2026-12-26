@@ -15,7 +15,12 @@ from .registry import CONFIG_CATEGORIES, resolve_registered_config
 from .validate_config import validate_config
 
 
-def load_config(src: Any, validate: bool = True) -> AudioSSLTrainingConfig:
+def load_config(
+    src: Any,
+    validate: bool = True,
+    *,
+    strict_scalars: bool = False,
+) -> AudioSSLTrainingConfig:
     """Load an :class:`AudioSSLTrainingConfig` from JSON-like input.
 
     ``src`` may be a mapping, a JSON string/bytes payload, a path to a JSON
@@ -26,7 +31,12 @@ def load_config(src: Any, validate: bool = True) -> AudioSSLTrainingConfig:
         config = src
     else:
         data = _load_data(src)
-        config = _build_dataclass(AudioSSLTrainingConfig, data, "AudioSSLTrainingConfig")
+        config = _build_dataclass(
+            AudioSSLTrainingConfig,
+            data,
+            "AudioSSLTrainingConfig",
+            strict_scalars=strict_scalars,
+        )
 
     if validate:
         validate_config(config)
@@ -67,7 +77,13 @@ def _loads(payload: str | bytes) -> Any:
     return json.loads(payload)
 
 
-def _build_value(annotation: Any, value: Any, path: str) -> Any:
+def _build_value(
+    annotation: Any,
+    value: Any,
+    path: str,
+    *,
+    strict_scalars: bool = False,
+) -> Any:
     if annotation is Any:
         return value
 
@@ -80,20 +96,30 @@ def _build_value(annotation: Any, value: Any, path: str) -> Any:
         return value
 
     if _is_union(annotation):
-        return _build_union(annotation, value, path)
+        return _build_union(annotation, value, path, strict_scalars=strict_scalars)
 
     if is_dataclass(annotation):
-        return _build_dataclass(cast(type, annotation), value, path)
+        return _build_dataclass(
+            cast(type, annotation),
+            value,
+            path,
+            strict_scalars=strict_scalars,
+        )
 
     if origin is tuple:
-        return _build_tuple(annotation, value, path)
+        return _build_tuple(annotation, value, path, strict_scalars=strict_scalars)
 
     if origin is list:
         (item_type,) = get_args(annotation) or (Any,)
         if not isinstance(value, list):
             raise TypeError(f"{path} must be list, got {type(value).__name__}")
         return [
-            _build_value(item_type, item, f"{path}[{index}]")
+            _build_value(
+                item_type,
+                item,
+                f"{path}[{index}]",
+                strict_scalars=strict_scalars,
+            )
             for index, item in enumerate(value)
         ]
 
@@ -102,18 +128,59 @@ def _build_value(annotation: Any, value: Any, path: str) -> Any:
         if not isinstance(value, Mapping):
             raise TypeError(f"{path} must be mapping, got {type(value).__name__}")
         return {
-            _build_value(key_type, key, f"{path}.<key>"): _build_value(
+            _build_value(
+                key_type,
+                key,
+                f"{path}.<key>",
+                strict_scalars=strict_scalars,
+            ): _build_value(
                 value_type,
                 item,
                 f"{path}.{key}",
+                strict_scalars=strict_scalars,
             )
             for key, item in value.items()
         }
 
+    if strict_scalars:
+        _check_strict_scalar(annotation, value, path)
+
     return value
 
 
-def _build_dataclass(cls: type, data: Any, path: str) -> Any:
+def _check_strict_scalar(annotation: Any, value: Any, path: str) -> None:
+    """Reject JSON values whose runtime type does not match a plain scalar annotation."""
+
+    if annotation is bool:
+        if not isinstance(value, bool):
+            raise TypeError(
+                f"{path} must be bool, got {type(value).__name__} ({value!r})"
+            )
+        return
+
+    if annotation is int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(
+                f"{path} must be int, got {type(value).__name__} ({value!r})"
+            )
+        return
+
+    if annotation is float:
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise TypeError(
+                f"{path} must be float, got {type(value).__name__} ({value!r})"
+            )
+        return
+
+    if annotation is str:
+        if not isinstance(value, str):
+            raise TypeError(
+                f"{path} must be str, got {type(value).__name__} ({value!r})"
+            )
+        return
+
+
+def _build_dataclass(cls: type, data: Any, path: str, *, strict_scalars: bool = False) -> Any:
     if isinstance(data, cls):
         return data
     if not isinstance(data, Mapping):
@@ -131,11 +198,22 @@ def _build_dataclass(cls: type, data: Any, path: str) -> Any:
         if field.name not in data:
             continue
         field_path = f"{path}.{field.name}"
-        kwargs[field.name] = _build_value(hints[field.name], data[field.name], field_path)
+        kwargs[field.name] = _build_value(
+            hints[field.name],
+            data[field.name],
+            field_path,
+            strict_scalars=strict_scalars,
+        )
     return cls(**kwargs)
 
 
-def _build_union(annotation: Any, value: Any, path: str) -> Any:
+def _build_union(
+    annotation: Any,
+    value: Any,
+    path: str,
+    *,
+    strict_scalars: bool = False,
+) -> Any:
     args = get_args(annotation)
     if value is None and NoneType in args:
         return None
@@ -150,17 +228,32 @@ def _build_union(annotation: Any, value: Any, path: str) -> Any:
         if not isinstance(value, Mapping):
             raise TypeError(f"{path} must be mapping, got {type(value).__name__}")
         if len(dataclass_args) == 1 and not _literal_type_values(dataclass_args[0]):
-            return _build_dataclass(dataclass_args[0], value, path)
+            return _build_dataclass(
+                dataclass_args[0],
+                value,
+                path,
+                strict_scalars=strict_scalars,
+            )
         if "type" not in value:
             candidates = ", ".join(cls.__name__ for cls in dataclass_args)
             raise ValueError(f"{path} requires a 'type' field to choose one of {candidates}")
         discriminator = value["type"]
         for candidate in dataclass_args:
             if discriminator in _literal_type_values(candidate):
-                return _build_dataclass(candidate, value, path)
+                return _build_dataclass(
+                    candidate,
+                    value,
+                    path,
+                    strict_scalars=strict_scalars,
+                )
         registered = resolve_registered_config(dataclass_args, discriminator)
         if registered is not None:
-            return _build_dataclass(registered, value, path)
+            return _build_dataclass(
+                registered,
+                value,
+                path,
+                strict_scalars=strict_scalars,
+            )
         candidates = ", ".join(cls.__name__ for cls in dataclass_args)
         raise ValueError(
             f"{path}.type={discriminator!r} does not match any of {candidates}"
@@ -169,7 +262,12 @@ def _build_union(annotation: Any, value: Any, path: str) -> Any:
     last_error: Exception | None = None
     for candidate in non_none_args:
         try:
-            return _build_value(candidate, value, path)
+            return _build_value(
+                candidate,
+                value,
+                path,
+                strict_scalars=strict_scalars,
+            )
         except (TypeError, ValueError) as exc:
             last_error = exc
     if last_error is not None:
@@ -177,7 +275,13 @@ def _build_union(annotation: Any, value: Any, path: str) -> Any:
     return value
 
 
-def _build_tuple(annotation: Any, value: Any, path: str) -> tuple[Any, ...]:
+def _build_tuple(
+    annotation: Any,
+    value: Any,
+    path: str,
+    *,
+    strict_scalars: bool = False,
+) -> tuple[Any, ...]:
     if not isinstance(value, list | tuple):
         raise TypeError(f"{path} must be list or tuple, got {type(value).__name__}")
 
@@ -188,14 +292,24 @@ def _build_tuple(annotation: Any, value: Any, path: str) -> tuple[Any, ...]:
     if len(args) == 2 and args[1] is Ellipsis:
         item_type = args[0]
         return tuple(
-            _build_value(item_type, item, f"{path}[{index}]")
+            _build_value(
+                item_type,
+                item,
+                f"{path}[{index}]",
+                strict_scalars=strict_scalars,
+            )
             for index, item in enumerate(value)
         )
 
     if len(value) != len(args):
         raise ValueError(f"{path} must contain exactly {len(args)} values")
     return tuple(
-        _build_value(item_type, item, f"{path}[{index}]")
+        _build_value(
+            item_type,
+            item,
+            f"{path}[{index}]",
+            strict_scalars=strict_scalars,
+        )
         for index, (item_type, item) in enumerate(zip(args, value, strict=True))
     )
 

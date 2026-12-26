@@ -1,0 +1,196 @@
+"""RunSpec load/validate/identity tests (issue #2 §4–5)."""
+
+from __future__ import annotations
+
+import json
+import textwrap
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+import audiotrainer.synthetic_data  # noqa: F401 - registers synthetic
+from audiossl.config import RuntimeConfig, TrainingLoopConfig, load_config
+from audiotrainer.plugins import register_data, register_eval, DATA_SOURCES, EVALS, Eval
+from audiotrainer.data import DataSource
+from audiotrainer.runs.spec import (
+    RunSpecValidationError,
+    load_run_spec,
+    load_run_spec_from_mapping,
+    load_run_specs,
+    run_identity,
+)
+from testkit.configs import mae_model, mae_objective, training
+
+
+@pytest.fixture()
+def minimal_run_json(tmp_path: Path) -> Path:
+    train = training(mae_objective(), mae_model())
+    train = replace(
+        train,
+        model=replace(train.model, runtime=RuntimeConfig(seed=0, device="cpu", dtype="float32")),
+        trainer=replace(train.trainer, loop=TrainingLoopConfig(max_steps=2, max_epochs=None)),
+    )
+    payload = {
+        "name": "tiny-run",
+        "train": json.loads(json.dumps(train, default=lambda o: o.__dict__ if hasattr(o, "__dict__") else str(o))),
+    }
+    # build train via to_json round-trip from a spec-like dict manually
+    from audiotrainer.fingerprint import _to_plain
+    from dataclasses import asdict
+
+    payload = {
+        "name": "tiny-run",
+        "train": _to_plain(asdict(train)),
+        "data": {"type": "synthetic", "num_examples": 8, "length": 512, "seed": 0},
+    }
+    path = tmp_path / "run.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def test_examples_load_and_round_trip() -> None:
+    for path in sorted(Path("examples").glob("*.json")):
+        spec = load_run_spec(path)
+        reloaded = load_run_spec_from_mapping(
+            spec.to_json(), path.parent, source_label=path
+        )
+        assert reloaded.name == spec.name
+        assert reloaded.train == spec.train
+        assert reloaded.data == spec.data
+
+
+def test_train_round_trip_preserves_runtime_device(tmp_path: Path, minimal_run_json: Path) -> None:
+    spec = load_run_spec(minimal_run_json)
+    reloaded = load_run_spec_from_mapping(spec.to_json(), tmp_path, source_label="config.json")
+    assert reloaded.train.model.runtime.device == spec.train.model.runtime.device
+
+
+def test_strict_scalar_rejects_wrong_data_field_type(tmp_path: Path, minimal_run_json: Path) -> None:
+    data = json.loads(minimal_run_json.read_text())
+    data["data"]["num_examples"] = "8"
+    with pytest.raises(RunSpecValidationError, match="num_examples"):
+        load_run_spec_from_mapping(data, tmp_path, source_label="bad.json")
+
+
+def test_null_plugins_rejected(tmp_path: Path, minimal_run_json: Path) -> None:
+    data = json.loads(minimal_run_json.read_text())
+    data["plugins"] = None
+    with pytest.raises(RunSpecValidationError, match="plugins"):
+        load_run_spec_from_mapping(data, tmp_path, source_label="bad.json")
+
+
+def test_omitted_plugins_defaults_empty(tmp_path: Path, minimal_run_json: Path) -> None:
+    spec = load_run_spec(minimal_run_json)
+    assert spec.plugin_entries == ()
+    assert spec.to_json()["plugins"] == []
+
+
+def test_identity_excludes_evals_and_operational_data_field(tmp_path: Path, minimal_run_json: Path) -> None:
+    spec = load_run_spec(minimal_run_json)
+    base = run_identity(spec)
+
+    lr_changed = replace(
+        spec,
+        train=replace(
+            spec.train,
+            trainer=replace(
+                spec.train.trainer,
+                optimizer=replace(spec.train.trainer.optimizer, lr=spec.train.trainer.optimizer.lr * 2),
+            ),
+        ),
+    )
+    assert run_identity(lr_changed) != base
+
+    @register_data("tmp_data")
+    class Tmp(DataSource):
+        value: int = 1
+        operational_fields = frozenset({"root"})
+        root: str = "/data"
+
+        def fingerprint(self) -> str:
+            return "x"
+
+        def make_train_loader(self, *a, **k):
+            raise NotImplementedError
+
+        def make_val_loader(self, *a, **k):
+            return None
+
+    base_spec = replace(spec, data=DATA_SOURCES["tmp_data"](value=1, root="/data"))
+    base = run_identity(base_spec)
+    other = replace(base_spec, data=DATA_SOURCES["tmp_data"](value=2, root="/data"))
+    assert run_identity(other) != base
+    same_path = replace(base_spec, data=DATA_SOURCES["tmp_data"](value=1, root="/else"))
+    assert run_identity(same_path) == base
+
+
+def test_two_invalid_files_reported_together(tmp_path: Path) -> None:
+    a = tmp_path / "a.json"
+    b = tmp_path / "b.json"
+    a.write_text('{"name": "x", "train": {}, "data": {}}', encoding="utf-8")
+    b.write_text('{"nme": "y", "train": {}, "data": {}}', encoding="utf-8")
+    with pytest.raises(RunSpecValidationError) as exc:
+        load_run_specs([a, b])
+    msg = "\n".join(exc.value.messages)
+    assert "a.json" in msg and "b.json" in msg
+
+
+def test_plugin_file_path_normalized_in_resolved_json(tmp_path: Path, minimal_run_json: Path) -> None:
+    plugin_dir = tmp_path / "plugins"
+    plugin_dir.mkdir()
+    plugin = plugin_dir / "extra_data.py"
+    plugin.write_text(
+        textwrap.dedent(
+            """
+            from audiotrainer.plugins import register_data
+            from audiotrainer.data import DataSource
+
+            @register_data("extra")
+            class Extra(DataSource):
+                tag: str = "a"
+
+                def fingerprint(self) -> str:
+                    return self.tag
+
+                def make_train_loader(self, *args, **kwargs):
+                    raise NotImplementedError
+
+                def make_val_loader(self, *args, **kwargs):
+                    return None
+            """
+        ),
+        encoding="utf-8",
+    )
+    cfg_dir = tmp_path / "configs"
+    cfg_dir.mkdir()
+    config = json.loads(minimal_run_json.read_text())
+    config["data"]["type"] = "synthetic"
+    config["plugins"] = ["../plugins/extra_data.py"]
+    cfg_path = cfg_dir / "run.json"
+    cfg_path.write_text(json.dumps(config), encoding="utf-8")
+
+    spec = load_run_spec(cfg_path)
+    resolved = spec.to_json()
+    assert resolved["plugins"] == [str(plugin.resolve())]
+
+    other_dir = tmp_path / "run-folder"
+    other_dir.mkdir()
+    reloaded = load_run_spec_from_mapping(resolved, other_dir, source_label="config.json")
+    assert reloaded.plugin_entries == (str(plugin.resolve()),)
+
+
+def test_plugin_module_name_round_trips(tmp_path: Path, minimal_run_json: Path) -> None:
+    # audiotrainer.synthetic_data is already an importable plugin module
+    config = json.loads(minimal_run_json.read_text())
+    config["plugins"] = ["audiotrainer.synthetic_data"]
+    path = tmp_path / "run.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+
+    spec = load_run_spec(path)
+    assert spec.to_json()["plugins"] == ["audiotrainer.synthetic_data"]
+
+    other = tmp_path / "else"
+    other.mkdir()
+    reloaded = load_run_spec_from_mapping(spec.to_json(), other, source_label="config.json")
+    assert reloaded.plugin_entries == ("audiotrainer.synthetic_data",)
