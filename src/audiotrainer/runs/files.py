@@ -50,8 +50,11 @@ class RunLock:
         if holder is not None and holder._fp is not None:
             return False
         path = Path(run_dir) / "run.lock"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "a+", encoding="utf-8") as fp:
+        try:
+            lock_file = path.open("rb")
+        except FileNotFoundError:
+            return False
+        with lock_file as fp:
             try:
                 fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:

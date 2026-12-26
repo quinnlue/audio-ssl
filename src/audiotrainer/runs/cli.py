@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import subprocess
 import sys
 from pathlib import Path
 
 import torch
 
-from audiotrainer.runs.execute import IdentityMismatchError
+from audiotrainer.runs.execute import Action, IdentityMismatchError, plan_run
 from audiotrainer.runs.spec import RunSpecValidationError, load_run_spec
 
 
@@ -44,19 +45,20 @@ def _run_worker(
     if retry_failed:
         cmd.append("--retry-failed")
     with log_path.open("ab") as log_fp:
-        proc = subprocess.run(cmd, stdout=log_fp, stderr=subprocess.STDOUT, check=False)
-    return proc.returncode
+        worker = subprocess.Popen(
+            cmd, stdout=log_fp, stderr=subprocess.STDOUT, start_new_session=True
+        )
 
+        def forward(signum: int, _frame: object) -> None:
+            worker.send_signal(signum)
 
-def _print_human(config: Path, run_dir: Path, exit_code: int) -> None:
-    result_path = run_dir / "result.json"
-    status_path = run_dir / "status.json"
-    state = "unknown"
-    if status_path.exists():
-        state = json.loads(status_path.read_text(encoding="utf-8")).get("state", state)
-    print(f"started {config.name} -> {run_dir.name} ({state})")
-    if result_path.exists():
-        print(f"result {result_path}")
+        signals = (signal.SIGINT, signal.SIGTERM)
+        handlers = {sig: signal.signal(sig, forward) for sig in signals}
+        try:
+            return worker.wait()
+        finally:
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -72,25 +74,28 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 2
 
     run_dir = out / spec.name
-    try:
-        device = _pick_device(args.cpu)
-    except SystemExit as exc:
-        if args.json:
-            print(json.dumps({"ok": False, "error": "no_cuda"}))
-        raise
+    action = plan_run(spec, run_dir)
+    status_path = run_dir / "status.json"
+    if action in {Action.SKIP, Action.BUSY}:
+        exit_code = 0
+    elif action == Action.NEEDS_RETRY_FLAG and not args.retry_failed:
+        prior = json.loads(status_path.read_text(encoding="utf-8"))
+        exit_code = 3 if prior["state"] == "evals_failed" else 1
+    else:
+        try:
+            device = _pick_device(args.cpu)
+        except SystemExit:
+            if args.json:
+                print(json.dumps({"ok": False, "error": "no_cuda"}))
+            raise
+        if not args.json:
+            print(f"starting {spec.name}", flush=True)
+        exit_code = _run_worker(config, run_dir, device=device, retry_failed=args.retry_failed)
 
-    exit_code = _run_worker(
-        config,
-        run_dir,
-        device=device,
-        retry_failed=args.retry_failed,
-    )
-    status = {}
-    if (run_dir / "status.json").exists():
-        status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+    status = json.loads(status_path.read_text(encoding="utf-8")) if status_path.exists() else {}
     result_path = run_dir / "result.json"
     payload = {
-        "ok": exit_code == 0,
+        "ok": exit_code == 0 and status.get("state") == "completed",
         "exit_code": exit_code,
         "run_dir": str(run_dir),
         "state": status.get("state"),
@@ -99,7 +104,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(payload, sort_keys=True))
     else:
-        _print_human(config, run_dir, exit_code)
+        print(f"{spec.name}: {status.get('state', 'unknown')}")
+        if result_path.exists():
+            print(f"result {result_path}")
     return exit_code
 
 
