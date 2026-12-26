@@ -172,7 +172,8 @@ def execute_smoke(
 
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
-    _write_config(spec, run_dir)
+    if is_main():
+        _write_config(spec, run_dir)
     if steps < 1:
         raise ValueError(f"smoke steps must be >= 1, got {steps}")
     device_obj = torch.device(device)

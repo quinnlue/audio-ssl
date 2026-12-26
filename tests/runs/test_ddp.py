@@ -178,6 +178,8 @@ def test_devices_two_realssl_run_layout_and_metrics(tmp_path: Path) -> None:
         "@register_eval('rank_process')\n"
         "class RankProcess(Eval):\n"
         "    def run(self, model, ctx):\n"
+        "        if ctx.smoke:\n"
+        "            assert ctx.max_batches == 2 and not dist.is_initialized()\n"
         "        return {'distributed': float(dist.is_initialized())}\n",
         encoding="utf-8",
     )
@@ -222,6 +224,15 @@ def test_devices_two_realssl_run_layout_and_metrics(tmp_path: Path) -> None:
 
     spec = load_run_spec(cfg)
     assert spec.devices == 2
+    smoke = subprocess.run(
+        [sys.executable, "-m", "audiotrainer.runs.cli", "check", str(cfg),
+         "--cpu", "--steps", "2", "--json"],
+        env=_env(), timeout=SUBPROCESS_TIMEOUT, capture_output=True, text=True,
+    )
+    assert smoke.returncode == 0, smoke.stdout + smoke.stderr
+    report = json.loads(smoke.stdout)
+    assert report["ok"] and report["parameter_count"] > 0
+
 
 
 def _clone_state(module) -> dict[str, torch.Tensor]:
