@@ -1,0 +1,145 @@
+{
+  "name": "run-sft",
+  "train": {
+    "model": {
+      "d_model": 16,
+      "processor": {
+        "n_mels": 8,
+        "type": "melspec",
+        "n_fft": 64,
+        "f_min": 0.0,
+        "f_max": 8000.0,
+        "sr": 16000,
+        "win_length": 64,
+        "hop_length": 16,
+        "pad": 0,
+        "window_fn": "hann",
+        "power": 2.0,
+        "normalized": false,
+        "center": true,
+        "pad_mode": "reflect",
+        "norm": null,
+        "mel_scale": "htk",
+        "log_mel": true,
+        "log_mel_top_db": 120.0,
+        "batch_norm": true,
+        "batch_norm_momentum": 0.01,
+        "batch_norm_eps": 1e-05,
+        "frame_validity": "strict_window"
+      },
+      "tokenizer": {
+        "type": "patchify",
+        "patch_shape": [
+          2,
+          4
+        ],
+        "padding_strategy": "truncate",
+        "stride": null
+      },
+      "embedding": {
+        "positional_encoding": {
+          "type": "learnable_2d",
+          "max_t": 128,
+          "max_f": 2
+        },
+        "type": "linear",
+        "dropout_p": 0.0,
+        "initialization": "xavier_uniform",
+        "subsampling": null,
+        "input_layer_norm": false,
+        "input_layer_norm_eps": 1e-05,
+        "post_pos_layer_norm": false,
+        "post_pos_layer_norm_eps": 1e-05
+      },
+      "encoder": {
+        "mha": {
+          "num_heads": 2,
+          "dropout_p": 0.0,
+          "initialization": "xavier_uniform"
+        },
+        "mlp": {
+          "d_ff": 32,
+          "dropout_p": 0.0,
+          "activation": "silu",
+          "initialization": "xavier_uniform"
+        },
+        "type": "transformer",
+        "num_layers": 2,
+        "pre_norm": true,
+        "residual_dropout_p": 0.0,
+        "pooling": "masked_mean",
+        "positional_encoding": null,
+        "layer_norm_eps": 1e-05,
+        "final_norm": true
+      },
+      "runtime": {
+        "device": "cpu",
+        "seed": 0,
+        "dtype": "float32",
+        "deterministic": false,
+        "allow_tf32": false
+      }
+    },
+    "objective": {
+      "type": "sft",
+      "num_classes": 3,
+      "head": {
+        "depth": 1,
+        "hidden_dim": 32,
+        "activation": "gelu",
+        "dropout_p": 0.0,
+        "initialization": "xavier_uniform"
+      },
+      "freeze_backbone": false,
+      "backbone_lr_scale": 1.0,
+      "label_smoothing": 0.0
+    },
+    "trainer": {
+      "optimizer": {
+        "lr": 0.001,
+        "type": "adamw",
+        "weight_decay": 0.01,
+        "no_weight_decay_1d": true,
+        "no_weight_decay_patterns": [],
+        "betas": [
+          0.9,
+          0.999
+        ],
+        "eps": 1e-08
+      },
+      "scheduler": {
+        "type": "constant"
+      },
+      "batch": {
+        "per_device_batch_size": 2,
+        "gradient_accumulation_steps": 1,
+        "drop_last": true,
+        "shuffle": true
+      },
+      "loop": {
+        "max_epochs": null,
+        "max_steps": 4,
+        "gradient_clip_norm": null,
+        "nonfinite_policy": "raise",
+        "max_consecutive_skipped_steps": 20
+      },
+      "augmentor": {
+        "augmentations": []
+      },
+      "mixed_precision": null
+    }
+  },
+  "data": {
+    "num_examples": 16,
+    "num_val_examples": 0,
+    "length": 896,
+    "num_classes": 3,
+    "seed": 1,
+    "type": "synthetic"
+  },
+  "evals": [],
+  "run": {},
+  "init_from": null,
+  "devices": 1,
+  "plugins": []
+}
