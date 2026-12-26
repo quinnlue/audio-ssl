@@ -158,15 +158,6 @@ def _kill_pids(pids: list[int]) -> None:
             pass
 
 
-def _wait_until(predicate, timeout: float) -> bool:
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        if time.monotonic() > deadline:
-            return False
-        time.sleep(0.02)
-    return True
-
-
 def test_sigkill_with_dataloader_workers_releases_lock(tmp_path: Path) -> None:
     cfg = write_config(
         tmp_path / "cfg.json",
@@ -196,7 +187,7 @@ def test_sigkill_with_dataloader_workers_releases_lock(tmp_path: Path) -> None:
         assert children, "expected DataLoader workers to be alive at the pause"
         proc.kill()
         assert proc.wait(timeout=30) != 0
-        assert _wait_until(lambda: not RunLock.is_held(run_dir), timeout=5.0), (
+        assert not RunLock.is_held(run_dir), (
             "run.lock stayed held after SIGKILL while loader workers may still be alive"
         )
         status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
