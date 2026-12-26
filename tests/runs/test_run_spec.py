@@ -173,6 +173,7 @@ def test_plugin_file_path_normalized_in_resolved_json(tmp_path: Path, minimal_ru
     spec = load_run_spec(cfg_path)
     resolved = spec.to_json()
     assert resolved["plugins"] == [str(plugin.resolve())]
+    assert spec.plugin_entries == (str(plugin.resolve()),)
 
     other_dir = tmp_path / "run-folder"
     other_dir.mkdir()
@@ -241,3 +242,84 @@ def test_load_run_specs_reports_missing_path_with_invalid_file(tmp_path: Path, m
     msg = "\n".join(exc.value.messages)
     assert "missing-dir" in msg
     assert f"{minimal_run_json}: missing required field" in msg
+
+
+def test_registered_eval_round_trips(minimal_run_json: Path, tmp_path: Path) -> None:
+    @register_eval("noop_eval")
+    class NoopEval(Eval):
+        note: str = "probe"
+
+    data = json.loads(minimal_run_json.read_text())
+    data["evals"] = [{"type": "noop_eval", "name": "probe"}]
+    spec = load_run_spec_from_mapping(data, tmp_path, source_label="cfg.json")
+    reloaded = load_run_spec_from_mapping(spec.to_json(), tmp_path / "other", source_label="cfg.json")
+    assert len(reloaded.evals) == 1
+    assert reloaded.evals[0].name == "probe"
+    assert reloaded.evals[0].eval == spec.evals[0].eval
+
+
+def test_synthetic_registered_in_fresh_subprocess() -> None:
+    import subprocess
+    import sys
+
+    code = (
+        "import audiotrainer.runs.spec; "
+        "from audiotrainer.plugins import DATA_SOURCES; "
+        "assert 'synthetic' in DATA_SOURCES"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True, cwd=".")
+
+
+def test_train_must_be_object(tmp_path: Path, minimal_run_json: Path) -> None:
+    data = json.loads(minimal_run_json.read_text())
+    data["train"] = []
+    with pytest.raises(RunSpecValidationError, match=r"train must be a mapping"):
+        load_run_spec_from_mapping(data, tmp_path, source_label="cfg.json")
+
+
+def test_run_config_accepts_path(tmp_path: Path, minimal_run_json: Path) -> None:
+    spec = load_run_spec(minimal_run_json)
+    run_dir = tmp_path / "run-a"
+    cfg = spec.run_config(run_dir)
+    assert cfg.run_dir == str(run_dir)
+
+
+def test_plugin_missing_on_second_config_in_queue(tmp_path: Path, minimal_run_json: Path) -> None:
+    plugin_dir = tmp_path / "plugins"
+    plugin_dir.mkdir()
+    plugin = plugin_dir / "only_a.py"
+    plugin.write_text(
+        textwrap.dedent(
+            """
+            from audiotrainer.plugins import register_data
+            from audiotrainer.data import DataSource
+
+            @register_data("only_a")
+            class OnlyA(DataSource):
+                def fingerprint(self):
+                    return "a"
+                def make_train_loader(self, *a, **k):
+                    raise NotImplementedError
+                def make_val_loader(self, *a, **k):
+                    return None
+            """
+        ),
+        encoding="utf-8",
+    )
+    base = json.loads(minimal_run_json.read_text())
+    cfg_a = dict(base)
+    cfg_a["name"] = "run-a"
+    cfg_a["plugins"] = [str(plugin.resolve())]
+    cfg_a["data"] = {"type": "only_a"}
+    cfg_b = dict(base)
+    cfg_b["name"] = "run-b"
+    cfg_b["data"] = {"type": "only_a"}
+    path_a = tmp_path / "a.json"
+    path_b = tmp_path / "b.json"
+    path_a.write_text(json.dumps(cfg_a))
+    path_b.write_text(json.dumps(cfg_b))
+    with pytest.raises(RunSpecValidationError) as exc:
+        load_run_specs([path_a, path_b])
+    msg = "\n".join(exc.value.messages)
+    assert "run-b" in msg or "b.json" in msg
+    assert "plugins" in msg

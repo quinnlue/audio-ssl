@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, fields, is_dataclass
@@ -18,7 +19,12 @@ from audiossl.pretrained.registry import get_pretrained_spec
 
 from audiotrainer.data import DataSource
 from audiotrainer.fingerprint import _to_plain, experiment_payload
-from audiotrainer.plugins import DATA_SOURCES, EVALS, Eval, PluginRecord, load_plugins
+from audiotrainer.plugins import (
+    DATA_SOURCES, EVALS, Eval, PluginRecord, load_plugins, plugin_is_available,
+)
+
+import audiotrainer.synthetic_data  # noqa: F401
+
 
 _NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _TOP_LEVEL_KEYS = frozenset(
@@ -97,10 +103,10 @@ class RunSpec:
     plugin_entries: tuple[str, ...] = ()
     plugins: tuple[PluginRecord, ...] = ()
 
-    def run_config(self, run_dir: str) -> RunConfig:
+    def run_config(self, run_dir: str | Path) -> RunConfig:
         """Build :class:`RunConfig` with runner-owned paths filled in."""
 
-        return _build_run_config(self.run, run_dir)
+        return _build_run_config(self.run, os.fspath(run_dir))
 
     def to_json(self) -> dict[str, Any]:
         """Resolved config for ``config.json`` (reloadable from another directory).
@@ -117,7 +123,7 @@ class RunSpec:
             "run": _mapping_to_plain(self.run),
             "init_from": _init_from_to_mapping(self.init_from),
             "devices": self.devices,
-            "plugins": _resolved_plugin_entries(self.plugin_entries, self.plugins),
+            "plugins": list(self.plugin_entries),
         }
 
 
@@ -136,7 +142,9 @@ def run_identity(spec: RunSpec) -> str:
     }
     if spec.devices > 1:
         body["devices"] = spec.devices
-    encoded = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    encoded = json.dumps(
+        _json_safe_tree(body), sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -144,10 +152,9 @@ def load_run_spec(path: str | Path) -> RunSpec:
     """Load one run JSON file."""
 
     config_path = Path(path).expanduser().resolve()
-    try:
-        raw = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise RunSpecValidationError([f"{config_path}: {exc}"]) from exc
+    raw, read_error = _read_json_object(config_path)
+    if read_error is not None:
+        raise RunSpecValidationError([read_error]) from None
     return load_run_spec_from_mapping(raw, config_path.parent, source_label=config_path)
 
 
@@ -181,10 +188,9 @@ def load_run_specs(paths: Sequence[str | Path]) -> list[RunSpec]:
     names: dict[str, Path] = {}
 
     for config_path in files:
-        try:
-            raw = json.loads(config_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            errors.append(f"{config_path}: {exc}")
+        raw, read_error = _read_json_object(config_path)
+        if read_error is not None:
+            errors.append(read_error)
             continue
         spec, file_errors = _parse_run_spec(raw, config_path, config_path.parent)
         if file_errors:
@@ -250,33 +256,51 @@ def _parse_run_spec(
     if isinstance(evals_raw, list):
         errors.extend(_validate_evals_json(evals_raw, file_label))
 
-    plugin_entries = (
-        tuple(str(entry) for entry in plugins_raw)
-        if isinstance(plugins_raw, list)
-        else ()
-    )
+    plugin_entries: tuple[str, ...] = ()
+    if isinstance(plugins_raw, list):
+        plugin_entries = _normalize_plugin_entries(
+            plugins_raw, config_dir, file_label, errors
+        )
     plugin_records: tuple[PluginRecord, ...] = ()
-    if plugin_entries and plugins_raw is not _UNSET:
+    if (
+        isinstance(plugins_raw, list)
+        and plugin_entries
+        and len(plugin_entries) == len(plugins_raw)
+    ):
         try:
             plugin_records = tuple(load_plugins(list(plugin_entries), config_dir))
         except Exception as exc:  # noqa: BLE001
-            errors.append(f"{file_label}: {exc}")
+            errors.append(_format_import_error(file_label, exc))
 
     train: AudioSSLTrainingConfig | None = None
     if "train" in raw:
-        try:
-            train = load_config(raw["train"], validate=True, strict_scalars=True)
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"{file_label}: train: {exc}")
+        if not isinstance(raw["train"], Mapping):
+            errors.append(
+                f"{file_label}: train must be a mapping, got {type(raw['train']).__name__}"
+            )
+        else:
+            try:
+                train = load_config(raw["train"], validate=True, strict_scalars=True)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{file_label}: train: {exc}")
 
     data: DataSource | None = None
     if "data" in raw:
-        data = _build_plugin(DATA_SOURCES, raw["data"], file_label, "data", errors)
+        data = _build_plugin(
+            DATA_SOURCES,
+            raw["data"],
+            file_label,
+            "data",
+            errors,
+            plugin_records,
+        )
 
     evals: list[EvalRequest] = []
     if isinstance(evals_raw, list):
         for index, item in enumerate(evals_raw):
-            request = _build_eval_request(item, file_label, f"evals[{index}]", errors)
+            request = _build_eval_request(
+                item, file_label, f"evals[{index}]", errors, plugin_records
+            )
             if request is not None:
                 evals.append(request)
 
@@ -372,6 +396,7 @@ def _section(
 
 
 def _build_run_config(run_raw: Mapping[str, Any], run_dir: str) -> RunConfig:
+    run_dir = os.fspath(run_dir)
     save_dir = f"{run_dir.rstrip('/')}/checkpoints"
     raw_run = dict(run_raw)
     checkpoint_raw = raw_run.pop("checkpoint", None)
@@ -560,6 +585,7 @@ def _build_eval_request(
     file_label: str,
     field_prefix: str,
     errors: list[str],
+    plugin_records: tuple[PluginRecord, ...],
 ) -> EvalRequest | None:
     if not isinstance(item, Mapping):
         errors.append(f"{file_label}: {field_prefix} must be a mapping")
@@ -579,6 +605,7 @@ def _build_eval_request(
         file_label,
         field_prefix,
         errors,
+        plugin_records,
     )
     if eval_instance is None:
         return None
@@ -597,6 +624,7 @@ def _build_plugin(
     file_label: str,
     field_prefix: str,
     errors: list[str],
+    plugin_records: tuple[PluginRecord, ...],
 ) -> Any | None:
     if not isinstance(payload, Mapping):
         errors.append(f"{file_label}: {field_prefix} must be a mapping")
@@ -617,17 +645,21 @@ def _build_plugin(
         )
         return None
 
+    if not plugin_is_available(cls, plugin_records):
+        errors.append(
+            f"{file_label}: {field_prefix}.type={type_name!r} is registered by a plugin "
+            f"source that is not listed in this config's plugins; add that plugin file or "
+            f"module to plugins"
+        )
+        return None
+
     allowed = {field.name for field in fields(cls)}
     for key in sorted(set(payload) - allowed - {"type"}):
         suggestion = _suggest_key(key, allowed)
         hint = f"; did you mean {suggestion!r}?" if suggestion else ""
         errors.append(f"{file_label}: unknown field {field_prefix}.{key}{hint}")
 
-    reserved = (
-        _DATA_CLASS_RESERVED
-        if registry is DATA_SOURCES or _is_data_source_class(cls)
-        else _EVAL_CLASS_RESERVED
-    )
+    reserved = _DATA_CLASS_RESERVED if registry is DATA_SOURCES else _EVAL_CLASS_RESERVED
     for field in fields(cls):
         if field.name in reserved:
             errors.append(
@@ -646,6 +678,66 @@ def _build_plugin(
     except Exception as exc:  # noqa: BLE001
         errors.append(f"{file_label}: {field_prefix}: {exc}")
         return None
+
+
+
+def _read_json_object(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    try:
+        payload = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        return None, f"{path}: {exc}"
+    except OSError as exc:
+        return None, f"{path}: {exc}"
+    try:
+        data = json.loads(payload)
+    except json.JSONDecodeError as exc:
+        return None, f"{path}: {exc}"
+    if not isinstance(data, dict):
+        return None, f"{path}: run config must be a JSON object"
+    return data, None
+
+
+def _format_import_error(file_label: str, exc: BaseException) -> str:
+    message = f"{file_label}: {exc}"
+    cause = exc.__cause__
+    if cause is not None:
+        message = f"{message} (caused by {type(cause).__name__}: {cause})"
+    return message
+
+
+def _normalize_plugin_entries(
+    entries: list[Any],
+    config_dir: Path,
+    file_label: str,
+    errors: list[str],
+) -> tuple[str, ...]:
+    normalized: list[str] = []
+    base = config_dir.resolve()
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, str):
+            errors.append(
+                f"{file_label}: plugins[{index}] must be str, got {type(entry).__name__}"
+            )
+            continue
+        if entry.endswith(".py"):
+            normalized.append(str((base / entry).resolve()))
+        else:
+            normalized.append(entry)
+    return tuple(normalized)
+
+
+def _json_safe_tree(value: Any) -> Any:
+    if isinstance(value, Path):
+        return str(value)
+    if is_dataclass(value):
+        return _json_safe_tree(asdict(value))
+    if isinstance(value, Mapping):
+        return {str(k): _json_safe_tree(v) for k, v in value.items()}
+    if isinstance(value, tuple | list):
+        return [_json_safe_tree(v) for v in value]
+    if isinstance(value, float):
+        return float(value)
+    return value
 
 
 def _collect_json_paths(
@@ -685,7 +777,7 @@ def _data_identity_slice(data: DataSource) -> dict[str, Any]:
     for field in fields(cls):
         if field.name in operational:
             continue
-        slice_data[field.name] = getattr(data, field.name)
+        slice_data[field.name] = _json_safe_tree(getattr(data, field.name))
     return slice_data
 
 
@@ -702,13 +794,13 @@ def _init_from_to_mapping(init_from: InitFrom | None) -> Any:
 
 
 def _train_to_mapping(config: AudioSSLTrainingConfig) -> dict[str, Any]:
-    return _to_plain(asdict(config))
+    return _json_safe_tree(_to_plain(asdict(config)))
 
 
 def _plugin_instance_to_mapping(instance: Any) -> dict[str, Any]:
     if not is_dataclass(instance):
         raise TypeError(f"expected dataclass plugin instance, got {type(instance).__name__}")
-    data = asdict(instance)
+    data = _json_safe_tree(asdict(instance))
     cls = type(instance)
     data["type"] = getattr(cls, "type_name")
     return data
@@ -722,23 +814,6 @@ def _eval_request_to_mapping(request: EvalRequest) -> dict[str, Any]:
     if request.weights != "student":
         mapping["weights"] = request.weights
     return mapping
-
-
-def _resolved_plugin_entries(
-    entries: tuple[str, ...],
-    records: tuple[PluginRecord, ...],
-) -> list[str]:
-    if not entries:
-        return []
-    if len(entries) != len(records):
-        raise ValueError("plugin_entries and PluginRecord counts must match")
-    resolved: list[str] = []
-    for entry, record in zip(entries, records, strict=True):
-        if entry.endswith(".py"):
-            resolved.append(record.path)
-        else:
-            resolved.append(entry)
-    return resolved
 
 
 def _mapping_to_plain(value: Mapping[str, Any]) -> dict[str, Any]:

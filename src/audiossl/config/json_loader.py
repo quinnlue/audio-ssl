@@ -108,12 +108,17 @@ def _build_value(
         )
 
     if origin is tuple:
+        if strict_scalars and not isinstance(value, list | tuple):
+            raise TypeError(
+                f"{path} must be list, got {type(value).__name__}"
+            )
         return _build_tuple(annotation, value, path, strict_scalars=strict_scalars)
 
     if origin is list:
         (item_type,) = get_args(annotation) or (Any,)
         if not isinstance(value, list):
-            raise TypeError(f"{path} must be list, got {type(value).__name__}")
+            kind = "list" if strict_scalars else "list"
+            raise TypeError(f"{path} must be {kind}, got {type(value).__name__}")
         return [
             _build_value(
                 item_type,
@@ -143,8 +148,16 @@ def _build_value(
             for key, item in value.items()
         }
 
+    if annotation is float and isinstance(value, int | float) and not isinstance(value, bool):
+        return float(value)
+
     if strict_scalars:
-        _check_strict_scalar(annotation, value, path)
+        if get_origin(annotation) is not None or is_dataclass(annotation) or _is_union(annotation):
+            pass
+        elif get_origin(annotation) is Literal:
+            pass
+        else:
+            _check_strict_scalar(annotation, value, path)
 
     return value
 
