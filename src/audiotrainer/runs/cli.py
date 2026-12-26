@@ -12,7 +12,6 @@ import torch
 from audiotrainer.runs.check import check_runs, print_status
 from audiotrainer.runs.execute import IdentityMismatchError
 from audiotrainer.runs.queue import (
-    JobOutcome,
     QueueInputError,
     QueueStopped,
     ScheduledJob,
@@ -118,7 +117,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     from audiotrainer.runs.files import RunLock
 
     eval_files = [Path(item).expanduser().resolve() for item in args.eval]
-    run_dirs = [Path(item).expanduser().resolve() for item in args.run_dirs]
+    run_dirs = list(dict.fromkeys(Path(item).expanduser().resolve() for item in args.run_dirs))
     errors: list[str] = []
     requests = []
     for path in eval_files:
@@ -198,7 +197,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     for run_dir in prepared:
         jobs.append(
             ScheduledJob(
-                name=run_dir.name,
+                name=str(run_dir),
                 command=_eval_worker_command(
                     run_dir,
                     eval_files,
@@ -210,26 +209,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
             )
         )
 
-    outcome_by_name: dict[str, JobOutcome] = {}
-
     def on_start(job: ScheduledJob, _slot: str) -> None:
         if not args.json:
             print(f"evaluating {job.name}", flush=True)
 
-    def on_finish(job: ScheduledJob, outcome: JobOutcome) -> None:
-        outcome_by_name[job.name] = outcome
-
-    run_jobs(
-        jobs,
-        slots,
-        device=device,
-        on_start=on_start,
-        on_finish=on_finish,
-    )
-
-    for run_dir in prepared:
-        outcome = outcome_by_name.get(run_dir.name)
-        code = outcome.returncode if outcome is not None else 1
+    outcomes, stop_signum = run_jobs(jobs, slots, device=device, on_start=on_start)
+    for run_dir, outcome in zip(prepared, outcomes, strict=True):
+        code = outcome.returncode if outcome.returncode is not None else 1
         status_path = run_dir / "status.json"
         status = (
             json.loads(status_path.read_text(encoding="utf-8"))
@@ -248,6 +234,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
             elif exit_code == 0:
                 exit_code = int(code)
 
+    if stop_signum is not None:
+        exit_code = 128 + stop_signum
     payload = {"ok": exit_code == 0, "exit_code": exit_code, "runs": results}
     if args.json:
         print(json.dumps(payload, sort_keys=True))

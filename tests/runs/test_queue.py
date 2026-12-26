@@ -508,7 +508,7 @@ def test_realssl_eval_cpu_slots_limits_parallelism(tmp_path: Path) -> None:
     run_dirs: list[Path] = []
     for index in range(3):
         cfg = write_config(tmp_path / f"cfg{index}.json", name=f"run-{index}", max_steps=4)
-        run_dir = tmp_path / "out" / f"run-{index}"
+        run_dir = tmp_path / "out" / str(index) / "same-run-name"
         code = subprocess.run(
             [
                 sys.executable,
