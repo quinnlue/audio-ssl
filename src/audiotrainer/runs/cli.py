@@ -1,126 +1,101 @@
-"""``realssl`` command-line interface (single-run ``run`` and ``eval``)."""
+"""``realssl`` command-line interface: run, check, status, and eval."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import signal
-import subprocess
 import sys
 from pathlib import Path
 
 import torch
 
-from audiotrainer.runs.execute import Action, IdentityMismatchError, plan_run
-from audiotrainer.runs.spec import RunSpecValidationError, load_run_spec
+from audiotrainer.runs.check import check_runs, print_status
+from audiotrainer.runs.execute import IdentityMismatchError
+from audiotrainer.runs.queue import (
+    QueueInputError,
+    QueueStopped,
+    ScheduledJob,
+    queue_exit_code,
+    run_jobs,
+    run_queue,
+    select_slots,
+)
+from audiotrainer.runs.spec import RunSpecValidationError
 
 
 def _pick_device(cpu_flag: bool) -> str:
     if cpu_flag:
         return "cpu"
     if not torch.cuda.is_available():
-        print("No CUDA device available; pass --cpu to train on CPU", file=sys.stderr)
+        print("No CUDA device available; pass --cpu to use CPU", file=sys.stderr)
         raise SystemExit(2)
     return "cuda"
 
 
-def _run_worker(
-    config: Path,
-    run_dir: Path,
-    *,
-    device: str,
-    retry_failed: bool,
-) -> int:
-    log_path = run_dir / "stdout.log"
-    run_dir.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        sys.executable,
-        "-m",
-        "audiotrainer.runs.worker",
-        str(config),
-        str(run_dir),
-        "--device",
-        device,
-    ]
-    if retry_failed:
-        cmd.append("--retry-failed")
-    with log_path.open("ab") as log_fp:
-        worker = subprocess.Popen(
-            cmd, stdout=log_fp, stderr=subprocess.STDOUT, start_new_session=True
-        )
-
-        def forward(signum: int, _frame: object) -> None:
-            worker.send_signal(signum)
-
-        signals = (signal.SIGINT, signal.SIGTERM)
-        handlers = {sig: signal.signal(sig, forward) for sig in signals}
-        try:
-            return worker.wait()
-        finally:
-            for sig, handler in handlers.items():
-                signal.signal(sig, handler)
+def _print_input_errors(messages: list[str] | tuple[str, ...], *, json_output: bool) -> None:
+    if json_output:
+        print(json.dumps({"ok": False, "errors": list(messages)}), flush=True)
+    else:
+        print("\n".join(messages), file=sys.stderr)
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    config = Path(args.config).expanduser().resolve()
-    out = Path(args.out).expanduser().resolve()
     try:
-        spec = load_run_spec(config)
-        if spec.devices != 1:
-            raise RunSpecValidationError([
-                f"{config}: devices={spec.devices} is unsupported by the single-run worker"
-            ])
-    except RunSpecValidationError as exc:
-        if args.json:
-            print(json.dumps({"ok": False, "errors": list(exc.messages)}))
-        else:
-            print("\n".join(exc.messages), file=sys.stderr)
+        results = run_queue(
+            args.configs,
+            out=args.out,
+            gpus=args.gpus,
+            cpu=args.cpu,
+            cpu_slots=args.cpu_slots,
+            retry_failed=args.retry_failed,
+            grace=args.grace,
+            json_output=args.json,
+        )
+    except QueueStopped as exc:
+        return 128 + int(exc.signum)
+    except (QueueInputError, RunSpecValidationError) as exc:
+        messages = list(getattr(exc, "messages", [str(exc)]))
+        _print_input_errors(messages, json_output=args.json)
+        return 2
+    except IdentityMismatchError as exc:
+        _print_input_errors([str(exc)], json_output=args.json)
+        return 2
+    return queue_exit_code(results)
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    try:
+        _reports, code = check_runs(
+            args.configs,
+            smoke=args.smoke,
+            steps=args.steps,
+            cpu=args.cpu,
+            cpu_slots=args.cpu_slots,
+            gpus=args.gpus,
+            json_output=args.json,
+        )
+        return code
+    except (QueueInputError, RunSpecValidationError) as exc:
+        messages = list(getattr(exc, "messages", [str(exc)]))
+        _print_input_errors(messages, json_output=args.json)
         return 2
 
-    run_dir = out / spec.name
-    action = plan_run(spec, run_dir)
-    status_path = run_dir / "status.json"
-    if action in {Action.SKIP, Action.BUSY}:
-        exit_code = 0
-    elif action == Action.NEEDS_RETRY_FLAG and not args.retry_failed:
-        prior = json.loads(status_path.read_text(encoding="utf-8"))
-        exit_code = 3 if prior["state"] == "evals_failed" else 1
-    else:
-        try:
-            device = _pick_device(args.cpu)
-        except SystemExit:
-            if args.json:
-                print(json.dumps({"ok": False, "error": "no_cuda"}))
-            raise
-        if not args.json:
-            print(f"starting {spec.name}", flush=True)
-        exit_code = _run_worker(config, run_dir, device=device, retry_failed=args.retry_failed)
 
-    status = json.loads(status_path.read_text(encoding="utf-8")) if status_path.exists() else {}
-    result_path = run_dir / "result.json"
-    payload = {
-        "ok": exit_code == 0 and status.get("state") == "completed",
-        "exit_code": exit_code,
-        "run_dir": str(run_dir),
-        "state": status.get("state"),
-        "result_json": str(result_path) if result_path.exists() else None,
-    }
-    if args.json:
-        print(json.dumps(payload, sort_keys=True))
-    else:
-        print(f"{spec.name}: {status.get('state', 'unknown')}")
-        if result_path.exists():
-            print(f"result {result_path}")
-    return exit_code
+def cmd_status(args: argparse.Namespace) -> int:
+    try:
+        return print_status(args.out_dir, json_output=args.json)
+    except QueueInputError as exc:
+        _print_input_errors(list(exc.messages), json_output=args.json)
+        return 2
 
 
-def _eval_worker(
+def _eval_worker_command(
     run_dir: Path,
     eval_files: list[Path],
     *,
     device: str,
     checkpoint: str,
-) -> int:
+) -> list[str]:
     cmd = [
         sys.executable,
         "-m",
@@ -133,30 +108,23 @@ def _eval_worker(
     ]
     for path in eval_files:
         cmd.extend(["--eval", str(path)])
-    log_path = run_dir / "stdout.log"
-    run_dir.mkdir(parents=True, exist_ok=True)
-    with log_path.open("ab") as log_fp:
-        worker = subprocess.Popen(
-            cmd, stdout=log_fp, stderr=subprocess.STDOUT, start_new_session=True
-        )
-        return worker.wait()
+    return cmd
 
 
 def cmd_eval(args: argparse.Namespace) -> int:
     from audiotrainer.evals.filespec import load_eval_file
     from audiotrainer.evals.runner import resolve_checkpoint
     from audiotrainer.runs.files import RunLock
-    from audiotrainer.runs.spec import RunSpecValidationError as SpecError
 
     eval_files = [Path(item).expanduser().resolve() for item in args.eval]
-    run_dirs = [Path(item).expanduser().resolve() for item in args.run_dirs]
+    run_dirs = list(dict.fromkeys(Path(item).expanduser().resolve() for item in args.run_dirs))
     errors: list[str] = []
     requests = []
     for path in eval_files:
         try:
             request, _plugins = load_eval_file(path)
             requests.append(request)
-        except SpecError as exc:
+        except RunSpecValidationError as exc:
             errors.extend(exc.messages)
     names = [request.name for request in requests]
     if len(names) != len(set(names)):
@@ -181,7 +149,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 errors.append(f"{run_dir}: run is still training")
                 continue
         if resolve_checkpoint(run_dir, args.checkpoint) is None:
-            skipped.append({"run_dir": str(run_dir), "reason": f"no usable {args.checkpoint} checkpoint"})
+            skipped.append(
+                {
+                    "run_dir": str(run_dir),
+                    "reason": f"no usable {args.checkpoint} checkpoint",
+                }
+            )
             continue
         prepared.append(run_dir)
 
@@ -193,13 +166,19 @@ def cmd_eval(args: argparse.Namespace) -> int:
         return 2
 
     try:
-        device = _pick_device(args.cpu)
-    except SystemExit:
+        device, slots = select_slots(
+            cpu=args.cpu,
+            cpu_slots=args.cpu_slots,
+            gpus=args.gpus,
+        )
+    except QueueInputError as exc:
         if args.json:
-            print(json.dumps({"ok": False, "error": "no_cuda"}))
-        raise
+            print(json.dumps({"ok": False, "errors": list(exc.messages)}))
+        else:
+            print("\n".join(exc.messages), file=sys.stderr)
+        return 2
 
-    results = []
+    results: list[dict] = []
     exit_code = 0
     if skipped:
         exit_code = 3
@@ -208,28 +187,55 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 print(f"{item['run_dir']}: {item['reason']}", file=sys.stderr)
             results.append({**item, "exit_code": 3, "state": None})
 
+    if not prepared:
+        payload = {"ok": exit_code == 0, "exit_code": exit_code, "runs": results}
+        if args.json:
+            print(json.dumps(payload, sort_keys=True))
+        return exit_code
+
+    jobs: list[ScheduledJob] = []
     for run_dir in prepared:
+        jobs.append(
+            ScheduledJob(
+                name=str(run_dir),
+                command=_eval_worker_command(
+                    run_dir,
+                    eval_files,
+                    device=device,
+                    checkpoint=args.checkpoint,
+                ),
+                run_dir=run_dir,
+                log_path=run_dir / "stdout.log",
+            )
+        )
+
+    def on_start(job: ScheduledJob, _slot: str) -> None:
         if not args.json:
-            print(f"evaluating {run_dir.name}", flush=True)
-        code = _eval_worker(
-            run_dir, eval_files, device=device, checkpoint=args.checkpoint
-        )
+            print(f"evaluating {job.name}", flush=True)
+
+    outcomes, stop_signum = run_jobs(jobs, slots, device=device, on_start=on_start)
+    for run_dir, outcome in zip(prepared, outcomes, strict=True):
+        code = outcome.returncode if outcome.returncode is not None else 1
         status_path = run_dir / "status.json"
-        status = json.loads(status_path.read_text(encoding="utf-8")) if status_path.exists() else {}
-        results.append(
-            {
-                "run_dir": str(run_dir),
-                "exit_code": code,
-                "state": status.get("state"),
-            }
+        status = (
+            json.loads(status_path.read_text(encoding="utf-8"))
+            if status_path.exists()
+            else {}
         )
+        row = {
+            "run_dir": str(run_dir),
+            "exit_code": code,
+            "state": status.get("state"),
+        }
+        results.append(row)
         if code != 0:
-            exit_code = code if exit_code == 0 else exit_code
             if code == 3:
                 exit_code = 3
-            elif exit_code != 3:
-                exit_code = code
+            elif exit_code == 0:
+                exit_code = int(code)
 
+    if stop_signum is not None:
+        exit_code = 128 + stop_signum
     payload = {"ok": exit_code == 0, "exit_code": exit_code, "runs": results}
     if args.json:
         print(json.dumps(payload, sort_keys=True))
@@ -240,19 +246,39 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="realssl")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    run = sub.add_parser("run", help="Train one run from a JSON config")
-    run.add_argument("config", type=Path)
+    run = sub.add_parser("run", help="Train one or more runs from JSON configs")
+    run.add_argument("configs", nargs="+", type=Path)
     run.add_argument("--out", type=Path, required=True)
     run.add_argument("--cpu", action="store_true")
+    run.add_argument("--cpu-slots", type=int, default=None)
+    run.add_argument("--gpus", type=str, default=None)
     run.add_argument("--retry-failed", action="store_true")
+    run.add_argument("--grace", type=float, default=120.0)
     run.add_argument("--json", action="store_true")
     run.set_defaults(func=cmd_run)
+
+    check = sub.add_parser("check", help="Validate configs and optionally smoke-run them")
+    check.add_argument("configs", nargs="+", type=Path)
+    check.add_argument("--smoke", choices=("all", "first", "none"), default="all")
+    check.add_argument("--steps", type=int, default=3)
+    check.add_argument("--cpu", action="store_true")
+    check.add_argument("--cpu-slots", type=int, default=None)
+    check.add_argument("--gpus", type=str, default=None)
+    check.add_argument("--json", action="store_true")
+    check.set_defaults(func=cmd_check)
+
+    status = sub.add_parser("status", help="Show state of every run folder")
+    status.add_argument("out_dir", type=Path)
+    status.add_argument("--json", action="store_true")
+    status.set_defaults(func=cmd_status)
 
     ev = sub.add_parser("eval", help="Score existing checkpoints")
     ev.add_argument("run_dirs", nargs="+", type=Path)
     ev.add_argument("--eval", dest="eval", action="append", required=True)
     ev.add_argument("--checkpoint", choices=("last", "best"), default="last")
     ev.add_argument("--cpu", action="store_true")
+    ev.add_argument("--cpu-slots", type=int, default=None)
+    ev.add_argument("--gpus", type=str, default=None)
     ev.add_argument("--json", action="store_true")
     ev.set_defaults(func=cmd_eval)
 
