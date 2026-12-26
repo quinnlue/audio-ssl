@@ -32,10 +32,7 @@ TWO_MODE_ERROR = (
     "or there is exactly one run with devices > 1 (DDP: one run across several GPUs). "
     "A queue cannot mix these modes or run several multi-GPU jobs."
 )
-DDP_UNIMPLEMENTED = (
-    "devices > 1 selects DDP (one run across several GPUs), which is not implemented yet. "
-    + TWO_MODE_ERROR
-)
+
 
 
 class QueueInputError(Exception):
@@ -243,13 +240,13 @@ def collect_config_paths(paths: Sequence[str | Path]) -> list[Path]:
 
 
 def check_gpu_mode(specs: Sequence[RunSpec]) -> None:
-    """Reject mixed swarm/DDP queues. DDP launch itself is issue #6."""
+    """Reject queues that mix swarm jobs with a distributed run."""
 
     multi = [spec for spec in specs if spec.devices != 1]
     if not multi:
         return
-    if len(specs) == 1 and specs[0].devices > 1:
-        raise QueueInputError([DDP_UNIMPLEMENTED])
+    if len(specs) == 1:
+        return
     names = ", ".join(f"{spec.name} (devices={spec.devices})" for spec in specs)
     raise QueueInputError([f"{TWO_MODE_ERROR} Got: {names}"])
 
@@ -286,6 +283,29 @@ def select_slots(
             ["No CUDA device available; pass --cpu or --cpu-slots to use CPU slots"]
         )
     return "cuda", resolve_gpu_slots(None, visible)
+
+
+def select_run_slots(
+    specs: Sequence[RunSpec],
+    *,
+    cpu: bool = False,
+    cpu_slots: int | None = None,
+    gpus: Sequence[int] | str | None = None,
+    physical_count: int | None = None,
+) -> tuple[str, list[str]]:
+    """Allocate a single scheduler slot containing all GPUs for a DDP run."""
+
+    device, slots = select_slots(
+        cpu=cpu, cpu_slots=cpu_slots, gpus=gpus, physical_count=physical_count
+    )
+    if len(specs) != 1 or specs[0].devices == 1:
+        return device, slots
+    if device == "cpu":
+        return device, slots[:1]
+    requested = specs[0].devices
+    if requested > len(slots):
+        raise QueueInputError([f"devices={requested} exceeds selected GPU count {len(slots)}"])
+    return device, [",".join(slots[:requested])]
 
 
 def _utc_now() -> str:
@@ -753,7 +773,8 @@ def run_queue(
         if identity_errors:
             raise QueueInputError(identity_errors)
         check_gpu_mode(specs)
-        device, slots = select_slots(
+        device, slots = select_run_slots(
+            specs,
             cpu=cpu,
             cpu_slots=cpu_slots,
             gpus=gpus,
@@ -887,7 +908,6 @@ def queue_exit_code(results: Sequence[RunResult]) -> int:
 
 
 __all__ = [
-    "DDP_UNIMPLEMENTED",
     "JobOutcome",
     "QueueBusyError",
     "QueueInputError",
@@ -904,6 +924,7 @@ __all__ = [
     "resolve_gpu_slots",
     "run_jobs",
     "run_queue",
+    "select_run_slots",
     "select_slots",
     "visible_cuda_devices",
 ]

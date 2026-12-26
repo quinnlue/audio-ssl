@@ -30,7 +30,7 @@ from audiotrainer.runs.queue import (
     check_gpu_mode,
     collect_config_paths,
     run_jobs,
-    select_slots,
+    select_run_slots,
 )
 from audiotrainer.runs.spec import (
     RunSpec,
@@ -271,17 +271,17 @@ def check_runs(
     except RunSpecValidationError as exc:
         raise QueueInputError(list(exc.messages)) from exc
 
-    reports = [CheckReport(name=spec.name, ok=True) for spec in specs]
-    if smoke == "none":
-        _print_check(reports, json_output=json_output)
-        return reports, 0
-
-    device, slots = select_slots(
+    device, slots = select_run_slots(
+        specs,
         cpu=cpu,
         cpu_slots=cpu_slots,
         gpus=gpus,
         physical_count=physical_count,
     )
+    reports = [CheckReport(name=spec.name, ok=True) for spec in specs]
+    if smoke == "none":
+        _print_check(reports, json_output=json_output)
+        return reports, 0
 
     smoke_specs = specs[:1] if smoke == "first" else list(specs)
     path_by_name: dict[str, Path] = {}
