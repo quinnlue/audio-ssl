@@ -8,6 +8,7 @@ import traceback
 from pathlib import Path
 
 import audiotrainer.synthetic_data  # noqa: F401
+from audiotrainer.runs.check import execute_smoke
 from audiotrainer.runs.execute import execute_run
 from audiotrainer.runs.files import write_invalid_config_failure
 from audiotrainer.runs.spec import RunSpecValidationError, load_run_spec
@@ -19,6 +20,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("run_dir", type=Path)
     parser.add_argument("--device", required=True)
     parser.add_argument("--retry-failed", action="store_true")
+    parser.add_argument(
+        "--smoke-steps",
+        type=int,
+        default=None,
+        help="Miniature train/save/load and smoke evals for realssl check.",
+    )
     args = parser.parse_args(argv)
 
     run_dir = args.run_dir.expanduser().resolve()
@@ -30,6 +37,19 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001
         write_invalid_config_failure(run_dir, run_dir.name, str(exc))
         return 2
+
+    if args.smoke_steps is not None:
+        try:
+            execute_smoke(
+                spec,
+                run_dir,
+                device=args.device,
+                steps=args.smoke_steps,
+            )
+            return 0
+        except Exception:
+            traceback.print_exc()
+            return 1
 
     try:
         _, code = execute_run(
