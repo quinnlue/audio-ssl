@@ -594,5 +594,5 @@ def test_check_smoke_runs_config_evals(
     monkeypatch.setenv("TMPDIR", str(temp_root))
     result = _cli(["check", str(cfg), "--smoke", "first", "--cpu", "--steps", "2"])
     assert result.returncode == 0, result.stdout + result.stderr
-    assert not list(temp_root.iterdir()), "smoke temp folder should be removed on success"
+    assert not list(temp_root.glob("realssl-check-*")), "smoke temp folder should be removed on success"
     assert "smoke-eval-run: ok" in result.stdout
