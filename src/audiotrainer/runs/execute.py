@@ -209,35 +209,45 @@ def _capture_data_fingerprint(spec: RunSpec) -> str:
         return ""
 
 
-def _skeleton_result(
+def _training_result(
     spec: RunSpec,
     train_config: AudioSSLTrainingConfig,
+    run_dir: Path,
     *,
     state: str,
     data_fingerprint: str,
+    progress: TrainerState | None = None,
     optimizer_steps: int = 0,
     train_seconds: float = 0.0,
     error: dict[str, Any] | None = None,
 ) -> RunResult:
-    data_fp = data_fingerprint
-    if data_fp:
-        fp = config_fingerprint(train_config, data_fingerprint=data_fp)
-    else:
-        fp = ""
+    best = None
+    if progress is not None:
+        data_fingerprint = progress.data_fingerprint
+        optimizer_steps = progress.optimizer_step
+        if progress.best_metric is not None:
+            best = {
+                "metric": progress.run_config.checkpoint.monitor,
+                "value": progress.best_metric,
+                "optimizer_step": progress.best_optimizer_step,
+            }
     return RunResult(
         schema_version=SCHEMA_VERSION,
         name=spec.name,
         state=state,
         identity=run_identity(spec),
-        config_fingerprint=fp,
-        data_fingerprint=data_fp,
+        config_fingerprint=(
+            config_fingerprint(train_config, data_fingerprint=data_fingerprint)
+            if data_fingerprint else ""
+        ),
+        data_fingerprint=data_fingerprint,
         optimizer_steps=optimizer_steps,
         train_seconds=train_seconds,
-        final_train_metrics={},
-        final_val_metrics={},
-        best=None,
+        final_train_metrics=dict(progress.last_metrics) if progress is not None else {},
+        final_val_metrics=dict(progress.last_val_metrics) if progress is not None else {},
+        best=best,
         evals={},
-        checkpoints={},
+        checkpoints=_checkpoint_rel_paths(run_dir),
         error=error,
     )
 
@@ -470,7 +480,7 @@ def _export_model(model: AudioModel, path: Path) -> None:
 
 def run_eval_stage(spec: RunSpec, run_dir: Path, result: RunResult) -> RunResult:
     if not spec.evals:
-        return replace(result, state="completed")
+        return replace(result, state="completed", error=None)
     raise NotImplementedError("evals are not implemented yet")
 
 
@@ -516,6 +526,11 @@ def execute_run(
     stop.install()
     result: RunResult | None = None
     status: dict[str, Any] = {}
+    status_cb: _StatusCallback | None = None
+    trainer = None
+    attempt = 1
+    started_at = _utc_now()
+    data_fingerprint = ""
     resumed_step: int | None = None
     last_ckpt = run_dir / "checkpoints" / "last.pt"
     try:
@@ -586,7 +601,7 @@ def execute_run(
             "attempt": attempt,
             "devices": spec.devices,
             "pid": os.getpid(),
-            "started_at": _utc_now(),
+            "started_at": started_at,
             "updated_at": _utc_now(),
             "optimizer_step": resumed_step or 0,
             "total_optimizer_steps": total_steps,
@@ -599,33 +614,33 @@ def execute_run(
         if training_action:
             init_ckpt_hash: str | None = None
             model: AudioModel | None = None
-            if resume_from is None and spec.init_from is not None:
-                model = AudioModel(train_config.model)
-                init_ckpt_hash = _apply_init_weights(model, spec.init_from, device=device_obj)
-
-            write_attempt_record(
-                run_dir,
-                attempt,
-                applied_runtime=_applied_runtime_for_train(train_config),
-                plugins=spec.plugins,
-                resumed_from_step=resumed_step,
-                init_checkpoint_sha256=init_ckpt_hash,
-            )
-
             interrupt_cb = _InterruptCallback(stop)
             status_cb = _StatusCallback(run_dir, status)
-            extra_callbacks: list[Callback] = [
-                status_cb,
-                interrupt_cb,
-            ]
-            trainer = _build_trainer(
-                spec,
-                train_config,
-                run_config,
-                model=model,
-                resume_from=resume_from,
-                extra_callbacks=extra_callbacks,
-            )
+            try:
+                if resume_from is None and spec.init_from is not None:
+                    model = AudioModel(train_config.model)
+                    init_ckpt_hash = _apply_init_weights(model, spec.init_from, device=device_obj)
+                trainer = _build_trainer(
+                    spec,
+                    train_config,
+                    run_config,
+                    model=model,
+                    resume_from=resume_from,
+                    extra_callbacks=[status_cb, interrupt_cb],
+                )
+            finally:
+                runtime = (
+                    trainer.state.applied_runtime if trainer is not None
+                    else _applied_runtime_for_train(train_config)
+                )
+                write_attempt_record(
+                    run_dir,
+                    attempt,
+                    applied_runtime=runtime,
+                    plugins=spec.plugins,
+                    resumed_from_step=resumed_step,
+                    init_checkpoint_sha256=init_ckpt_hash,
+                )
             checkpoint_cb = next((cb for cb in trainer.callbacks if isinstance(cb, Checkpoint)), None)
             if checkpoint_cb is None:
                 raise RuntimeError("run worker expected Checkpoint callback to be attached")
@@ -642,39 +657,23 @@ def execute_run(
                 write_json_atomic(run_dir / "status.json", status)
                 return None, 4
 
-            state = trainer.state
-            monitor = run_config.checkpoint.monitor
-            best = None
-            if state.best_metric is not None:
-                best = {
-                    "metric": monitor,
-                    "value": state.best_metric,
-                    "optimizer_step": state.best_optimizer_step,
-                }
-            fp = config_fingerprint(train_config, data_fingerprint=state.data_fingerprint)
             (run_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
             _export_model(trainer.model, run_dir / "checkpoints" / "model.safetensors")
-            result = RunResult(
-                schema_version=SCHEMA_VERSION,
-                name=spec.name,
+            result = _training_result(
+                spec,
+                train_config,
+                run_dir,
                 state="evaluating",
-                identity=run_identity(spec),
-                config_fingerprint=fp,
-                data_fingerprint=state.data_fingerprint,
-                optimizer_steps=state.optimizer_step,
+                data_fingerprint=data_fingerprint,
+                progress=trainer.state,
                 train_seconds=status_cb.training_seconds,
-                final_train_metrics=dict(state.last_metrics),
-                final_val_metrics=dict(state.last_val_metrics),
-                best=best,
-                evals={},
-                checkpoints=_checkpoint_rel_paths(run_dir),
-                error=None,
             )
             write_json_atomic(run_dir / "result.json", result.to_json())
             status["state"] = "evaluating"
-            status["optimizer_step"] = state.optimizer_step
+            status["optimizer_step"] = trainer.state.optimizer_step
             write_json_atomic(run_dir / "status.json", status)
-            del trainer, model, state
+            trainer = None
+            del model
         elif evals_only and (run_dir / "result.json").exists():
             result = RunResult.load(run_dir)
 
@@ -692,7 +691,7 @@ def execute_run(
                 write_json_atomic(run_dir / "result.json", failed.to_json())
                 write_json_atomic(run_dir / "status.json", status)
                 return failed, 3
-            final = replace(result, state="completed")
+            final = replace(result, state="completed", error=None)
 
         write_json_atomic(run_dir / "result.json", final.to_json())
         status["state"] = final.state
@@ -717,22 +716,27 @@ def execute_run(
             status = {
                 "schema_version": SCHEMA_VERSION,
                 "name": spec.name,
-                "attempt": 1,
+                "attempt": attempt,
                 "devices": spec.devices,
                 "pid": os.getpid(),
+                "started_at": started_at,
                 "optimizer_step": resumed_step or 0,
                 "total_optimizer_steps": train_config.trainer.loop.max_steps,
                 "current_eval": None,
             }
         if result is None:
-            result = _skeleton_result(
+            result = _training_result(
                 spec,
                 train_config,
+                run_dir,
                 state="failed",
                 data_fingerprint=data_fingerprint,
+                progress=trainer.state if trainer is not None else None,
                 optimizer_steps=int(status.get("optimizer_step") or 0),
+                train_seconds=status_cb.training_seconds if status_cb is not None else 0.0,
                 error=err,
             )
+        status["optimizer_step"] = result.optimizer_steps
         failed = _persist_failure(run_dir, status, result, err)
         return failed, 1
     finally:
