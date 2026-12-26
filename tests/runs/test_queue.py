@@ -565,7 +565,9 @@ def test_realssl_eval_cpu_slots_limits_parallelism(tmp_path: Path) -> None:
         assert (run_dir / "evals" / "score.json").is_file()
 
 
-def test_check_smoke_runs_config_evals(tmp_path: Path) -> None:
+def test_check_smoke_runs_config_evals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     plugin = tmp_path / "smoke_eval.py"
     plugin.write_text(
         "from audiotrainer.evals import Eval, EvalContext, register_eval\n"
@@ -574,6 +576,7 @@ def test_check_smoke_runs_config_evals(tmp_path: Path) -> None:
         "    def run(self, model, ctx: EvalContext):\n"
         "        assert ctx.smoke is True\n"
         "        assert ctx.max_batches == 2\n"
+        "        assert (ctx.run_dir / 'config.json').is_file()\n"
         "        return {'ok': 1.0}\n",
         encoding="utf-8",
     )
@@ -586,9 +589,10 @@ def test_check_smoke_runs_config_evals(tmp_path: Path) -> None:
             "plugins": [str(plugin)],
         },
     )
-    before = set(Path(tempfile.gettempdir()).glob("realssl-check-*"))
+    temp_root = tmp_path / "check-tmp"
+    temp_root.mkdir()
+    monkeypatch.setenv("TMPDIR", str(temp_root))
     result = _cli(["check", str(cfg), "--smoke", "first", "--cpu", "--steps", "2"])
     assert result.returncode == 0, result.stdout + result.stderr
-    created = list(set(Path(tempfile.gettempdir()).glob("realssl-check-*")) - before)
-    assert not created, "smoke temp folder should be removed on success"
-    assert "smoke-eval-run:" in result.stdout and ": ok" in result.stdout.split("smoke-eval-run:")[1]
+    assert not list(temp_root.iterdir()), "smoke temp folder should be removed on success"
+    assert "smoke-eval-run: ok" in result.stdout
