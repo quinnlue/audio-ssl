@@ -168,7 +168,7 @@ class WandBLogger(Callback):
         )
 
     def on_validation_end(self, state: TrainerState) -> None:
-        produced = state.last_produced_val_metrics or state.last_val_metrics
+        produced = state.last_produced_val_metrics
         if self._run is not None and produced:
             self._log(dict(produced), state.optimizer_step)
 

@@ -215,7 +215,7 @@ def run_one_eval(
         record["state"] = "completed"
         record["metrics"] = metrics
         record["error"] = None
-    except Exception as exc:  # noqa: BLE001 — failing evals must not stop the rest
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 — failing evals must not stop the rest
         logger.exception("eval %s failed", request.name)
         record["state"] = "failed"
         record["metrics"] = {}

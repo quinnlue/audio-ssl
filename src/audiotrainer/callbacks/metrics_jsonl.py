@@ -41,7 +41,7 @@ class MetricsJsonlLogger(Callback):
         self._fp.flush()
 
     def on_validation_end(self, state: TrainerState) -> None:
-        produced = state.last_produced_val_metrics or state.last_val_metrics
+        produced = state.last_produced_val_metrics
         if self._fp is None or not produced:
             return
         payload = {

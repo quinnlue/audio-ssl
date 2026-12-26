@@ -155,6 +155,15 @@ def _stored_identity(run_dir: Path) -> str | None:
     return ident
 
 
+def _completed_eval_result_exists(run_dir: Path, name: str) -> bool:
+    path = run_dir / "evals" / f"{name}.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return payload.get("state") == "completed"
+
+
 def _eval_results_missing(spec: RunSpec, run_dir: Path) -> bool:
     if not spec.evals:
         return False
@@ -168,11 +177,15 @@ def _eval_results_missing(spec: RunSpec, run_dir: Path) -> bool:
 
     ckpt = resolve_checkpoint(run_dir, "last")
     if ckpt is None:
-        return True
+        return any(
+            not _completed_eval_result_exists(run_dir, request.name) for request in spec.evals
+        )
     try:
         payload = load_checkpoint_payload(ckpt)
     except Exception:
-        return True
+        return any(
+            not _completed_eval_result_exists(run_dir, request.name) for request in spec.evals
+        )
     checkpoint_meta = {
         "path": "checkpoints/last.pt" if (run_dir / "checkpoints" / "last.pt").is_file()
         else "checkpoints/model.safetensors",
@@ -525,6 +538,42 @@ def _export_model(model: AudioModel, path: Path) -> None:
     os.replace(temporary, path)
 
 
+def _sync_eval_step_logs(run_dir: Path, resumed_step: int | None) -> None:
+    """Keep in-training eval step logs aligned with metrics.jsonl on start/resume."""
+
+    evals_dir = run_dir / "evals"
+    if not evals_dir.is_dir():
+        return
+    for path in evals_dir.glob("*.steps.jsonl"):
+        if resumed_step is None:
+            reset_metrics(path)
+        else:
+            truncate_metrics(path, resumed_step)
+
+
+def _release_trainer_for_evals(
+    trainer: Any,
+    *,
+    interrupt_cb: _InterruptCallback | None,
+    checkpoint_cb: Checkpoint | None,
+) -> None:
+    """Drop trainer/optimizer references held by run callbacks before evals."""
+
+    if interrupt_cb is not None:
+        interrupt_cb._checkpoint = None
+    if checkpoint_cb is not None:
+        checkpoint_cb._callback_states_provider = None
+        checkpoint_cb._scaler_state_provider = None
+    if trainer is None:
+        return
+    for callback in list(trainer.callbacks):
+        callback._emit = None
+        if isinstance(callback, Checkpoint):
+            callback._callback_states_provider = None
+            callback._scaler_state_provider = None
+    trainer.callbacks.clear()
+
+
 def _in_training_eval_callbacks(spec, run_dir, train_config, device):
     if not spec.evals:
         return []
@@ -614,7 +663,10 @@ def execute_run(
     result: RunResult | None = None
     status: dict[str, Any] = {}
     status_cb: _StatusCallback | None = None
+    interrupt_cb: _InterruptCallback | None = None
+    checkpoint_cb: Checkpoint | None = None
     trainer = None
+    model: AudioModel | None = None
     attempt = 1
     started_at = _utc_now()
     data_fingerprint = ""
@@ -673,8 +725,10 @@ def execute_run(
             (run_dir / "result.json").unlink(missing_ok=True)
             if resume_from is not None and resumed_step is not None:
                 truncate_metrics(metrics_path, resumed_step)
+                _sync_eval_step_logs(run_dir, resumed_step)
             else:
                 reset_metrics(metrics_path)
+                _sync_eval_step_logs(run_dir, None)
 
         if action == Action.START:
             _write_config(spec, run_dir)
@@ -704,9 +758,9 @@ def execute_run(
 
         if training_action:
             init_ckpt_hash: str | None = None
-            model: AudioModel | None = None
             interrupt_cb = _InterruptCallback(stop)
             status_cb = _StatusCallback(run_dir, status)
+            model = None
             try:
                 if resume_from is None and spec.init_from is not None:
                     model = AudioModel(train_config.model)
@@ -769,8 +823,14 @@ def execute_run(
             status["state"] = "evaluating"
             status["optimizer_step"] = trainer.state.optimizer_step
             write_json_atomic(run_dir / "status.json", status)
+            _release_trainer_for_evals(
+                trainer, interrupt_cb=interrupt_cb, checkpoint_cb=checkpoint_cb
+            )
+            interrupt_cb = None
+            status_cb = None
+            checkpoint_cb = None
             trainer = None
-            del model
+            model = None
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -779,6 +839,24 @@ def execute_run(
 
         if result is None:
             return None, 1
+
+        if spec.evals:
+            from audiotrainer.evals.runner import resolve_checkpoint as resolve_eval_checkpoint
+
+            if resolve_eval_checkpoint(run_dir, "last") is None:
+                print(f"{run_dir}: no usable last checkpoint for evals", file=sys.stderr)
+                keep_state = result.state
+                if keep_state in {"completed", "evals_failed", "evaluating"}:
+                    status["state"] = keep_state
+                    status["error"] = result.error
+                    status["current_eval"] = None
+                    status["updated_at"] = _utc_now()
+                    write_json_atomic(run_dir / "status.json", status)
+                    write_json_atomic(run_dir / "result.json", result.to_json())
+                    if keep_state == "completed" and not _eval_results_missing(spec, run_dir):
+                        return result, 0
+                    return result, 3
+                return result, 3
 
         final = run_eval_stage(spec, run_dir, result, device=device_obj)
         write_json_atomic(run_dir / "result.json", final.to_json())
@@ -801,6 +879,21 @@ def execute_run(
                 ensure_stdout_log(run_dir)
                 write_json_atomic(run_dir / "status.json", status)
             return None, 4
+        if (
+            result is not None
+            and result.state in {"evaluating", "completed", "evals_failed"}
+            and isinstance(exc, FileNotFoundError)
+        ):
+            print(exc, file=sys.stderr)
+            if status:
+                status["state"] = result.state
+                status["error"] = result.error
+                status["current_eval"] = None
+                status["updated_at"] = _utc_now()
+                ensure_stdout_log(run_dir)
+                write_json_atomic(run_dir / "status.json", status)
+            write_json_atomic(run_dir / "result.json", result.to_json())
+            return result, 3
         err = _failure_error(exc)
         if not status:
             status = {

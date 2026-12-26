@@ -60,20 +60,23 @@ def execute_eval(
             evals = dict(result.evals)
             evals.update(summaries)
             new_state = result.state
-            if result.state == "evals_failed":
-                config_names = [item.name for item in spec.evals]
-                pending = [
-                    name
-                    for name in config_names
-                    if (evals.get(name) or {}).get("state") != "completed"
-                ]
-                any_failed = any(
-                    (entry or {}).get("state") == "failed" for entry in evals.values()
-                )
-                if not pending and not any_failed and not evals_failed(evals, requests):
+            if result.state in {"completed", "evaluating", "evals_failed"}:
+                if result.state == "evals_failed":
+                    config_names = [item.name for item in spec.evals]
+                    pending = [
+                        name
+                        for name in config_names
+                        if (evals.get(name) or {}).get("state") != "completed"
+                    ]
+                    any_failed = any(
+                        (entry or {}).get("state") == "failed" for entry in evals.values()
+                    )
+                    if not pending and not any_failed and not evals_failed(evals, requests):
+                        new_state = "completed"
+                elif evals_failed(summaries, requests):
+                    new_state = "evals_failed"
+                elif result.state == "evaluating":
                     new_state = "completed"
-            elif evals_failed(summaries, requests):
-                new_state = "evals_failed"
             updated = result.to_json()
             updated["evals"] = evals
             updated["state"] = new_state

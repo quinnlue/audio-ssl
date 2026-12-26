@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import os
+import shutil
 import subprocess
 import sys
+import weakref
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 import torch
 
+from audiotrainer.callbacks.checkpoint import Checkpoint
 from audiotrainer.fingerprint import experiment_payload
+from audiotrainer.runs import execute as execute_mod
 from audiotrainer.runs.execute import execute_run
 from audiotrainer.runs.spec import load_run_spec
 from testkit import configs as c
@@ -504,3 +509,261 @@ def test_adding_eval_to_completed_run_runs_only_that_eval(tmp_path: Path) -> Non
     assert (run_dir / "evals" / "first.json").stat().st_mtime == first_mtime
     second = json.loads((run_dir / "evals" / "second.json").read_text(encoding="utf-8"))
     assert second["metrics"]["score"] == 2.0
+
+
+def test_trainer_and_optimizer_released_before_eval_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugin = tmp_path / "release_score.py"
+    plugin.write_text(
+        "from audiotrainer.evals import Eval, register_eval\n"
+        "@register_eval('release_score')\n"
+        "class Score(Eval):\n"
+        "    def run(self, model, ctx):\n"
+        "        return {'score': 1.0}\n",
+        encoding="utf-8",
+    )
+    cfg = write_run_config(
+        tmp_path / "cfg.json",
+        name="release-run",
+        augmentor=None,
+        max_steps=2,
+        plugins=[str(plugin)],
+        evals=[{"type": "release_score", "name": "score"}],
+    )
+    refs: dict[str, weakref.ReferenceType] = {}
+    orig_build = execute_mod._build_trainer
+    orig_stage = execute_mod.run_eval_stage
+
+    def wrapped_build(*args, **kwargs):
+        trainer = orig_build(*args, **kwargs)
+        refs["trainer"] = weakref.ref(trainer)
+        refs["optimizer"] = weakref.ref(trainer.optimizer)
+        return trainer
+
+    def wrapped_stage(*args, **kwargs):
+        gc.collect()
+        assert refs["trainer"]() is None
+        assert refs["optimizer"]() is None
+        return orig_stage(*args, **kwargs)
+
+    monkeypatch.setattr(execute_mod, "_build_trainer", wrapped_build)
+    monkeypatch.setattr(execute_mod, "run_eval_stage", wrapped_stage)
+    result, code = execute_run(load_run_spec(cfg), tmp_path / "run", device=DEVICE)
+    assert code == 0
+    assert result is not None
+    assert result.state == "completed"
+
+
+def test_failed_in_training_eval_does_not_relog_old_validation_metrics(tmp_path: Path) -> None:
+    plugin = tmp_path / "raise_eval.py"
+    plugin.write_text(
+        "from audiotrainer.evals import Eval, register_eval\n"
+        "@register_eval('raise_eval')\n"
+        "class RaiseEval(Eval):\n"
+        "    def run(self, model, ctx):\n"
+        "        raise RuntimeError('eval boom')\n",
+        encoding="utf-8",
+    )
+    cfg = write_run_config(
+        tmp_path / "cfg.json",
+        name="relog-run",
+        augmentor=None,
+        max_steps=4,
+        plugins=[str(plugin)],
+        evaluation={"every_n_steps": 2, "at_train_end": True},
+        evals=[{"type": "raise_eval", "name": "boom", "every_n_steps": 3}],
+    )
+    run_dir = tmp_path / "run"
+    spec = load_run_spec(cfg)
+    _result, code = execute_run(spec, run_dir, device=DEVICE)
+    assert code == 3
+    rows = [
+        json.loads(line)
+        for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    val_loss_steps = [
+        int(row["optimizer_step"])
+        for row in rows
+        if row.get("event") == "validation" and "val/loss" in row
+    ]
+    assert val_loss_steps == [2, 4]
+
+
+def test_realssl_eval_leaves_failed_training_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugin = tmp_path / "fail_eval.py"
+    plugin.write_text(
+        "from audiotrainer.evals import Eval, register_eval\n"
+        "@register_eval('fail_eval')\n"
+        "class FailEval(Eval):\n"
+        "    def run(self, model, ctx):\n"
+        "        raise RuntimeError('eval boom')\n",
+        encoding="utf-8",
+    )
+    cfg = write_run_config(
+        tmp_path / "cfg.json",
+        name="failed-train",
+        augmentor=None,
+        max_steps=4,
+    )
+    run_dir = tmp_path / "run"
+    orig = Checkpoint.on_optimizer_step
+
+    def fail_after_checkpoint(self, state, ctx):
+        orig(self, state, ctx)
+        if state.optimizer_step >= 2:
+            raise RuntimeError("forced training failure")
+
+    monkeypatch.setattr(Checkpoint, "on_optimizer_step", fail_after_checkpoint)
+    _result, code = execute_run(load_run_spec(cfg), run_dir, device=DEVICE)
+    monkeypatch.undo()
+    assert code == 1
+    status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+    result = json.loads((run_dir / "result.json").read_text(encoding="utf-8"))
+    assert status["state"] == "failed"
+    assert result["state"] == "failed"
+    assert (run_dir / "checkpoints" / "last.pt").is_file()
+    assert not (run_dir / "checkpoints" / "model.safetensors").is_file()
+
+    eval_file = tmp_path / "eval.json"
+    eval_file.write_text(
+        json.dumps({"type": "fail_eval", "name": "probe", "plugins": [str(plugin)]}),
+        encoding="utf-8",
+    )
+    assert _cli_eval(run_dir, eval_file) == 3
+    status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+    result = json.loads((run_dir / "result.json").read_text(encoding="utf-8"))
+    assert status["state"] == "failed"
+    assert result["state"] == "failed"
+
+    assert _worker(cfg, run_dir, retry=True) == 0
+    recovered = json.loads((run_dir / "result.json").read_text(encoding="utf-8"))
+    assert recovered["state"] == "completed"
+    assert recovered["optimizer_steps"] == 4
+    assert (run_dir / "checkpoints" / "model.safetensors").is_file()
+
+
+def test_rerun_completed_run_without_checkpoints_keeps_completed(tmp_path: Path) -> None:
+    plugin = tmp_path / "keep_score.py"
+    plugin.write_text(
+        "from audiotrainer.evals import Eval, register_eval\n"
+        "@register_eval('keep_score')\n"
+        "class Score(Eval):\n"
+        "    def run(self, model, ctx):\n"
+        "        return {'score': 1.0}\n",
+        encoding="utf-8",
+    )
+    cfg = write_run_config(
+        tmp_path / "cfg.json",
+        name="keep-run",
+        augmentor=None,
+        max_steps=2,
+        plugins=[str(plugin)],
+        evals=[{"type": "keep_score", "name": "score"}],
+    )
+    run_dir = tmp_path / "run"
+    assert _worker(cfg, run_dir) == 0
+    shutil.rmtree(run_dir / "checkpoints")
+    assert _worker(cfg, run_dir) == 0
+    status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+    result = json.loads((run_dir / "result.json").read_text(encoding="utf-8"))
+    assert status["state"] == "completed"
+    assert result["state"] == "completed"
+    stored = json.loads((run_dir / "evals" / "score.json").read_text(encoding="utf-8"))
+    assert stored["state"] == "completed"
+    assert stored["metrics"]["score"] == 1.0
+
+    payload = json.loads(cfg.read_text(encoding="utf-8"))
+    payload["evals"].append({"type": "keep_score", "name": "extra"})
+    cfg.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    assert _worker(cfg, run_dir) == 3
+    status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+    result = json.loads((run_dir / "result.json").read_text(encoding="utf-8"))
+    assert status["state"] == "completed"
+    assert result["state"] == "completed"
+
+
+def test_sys_exit_in_eval_fails_the_eval_not_training(tmp_path: Path) -> None:
+    plugin = tmp_path / "exit_eval.py"
+    plugin.write_text(
+        "import sys\n"
+        "from audiotrainer.evals import Eval, register_eval\n"
+        "@register_eval('exit_eval')\n"
+        "class ExitEval(Eval):\n"
+        "    def run(self, model, ctx):\n"
+        "        sys.exit(7)\n",
+        encoding="utf-8",
+    )
+    cfg = write_run_config(
+        tmp_path / "cfg.json",
+        name="exit-run",
+        augmentor=None,
+        max_steps=2,
+        plugins=[str(plugin)],
+        evals=[{"type": "exit_eval", "name": "exit", "every_n_steps": 1}],
+    )
+    run_dir = tmp_path / "run"
+    assert _worker(cfg, run_dir) == 3
+    status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+    result = json.loads((run_dir / "result.json").read_text(encoding="utf-8"))
+    assert status["state"] == "evals_failed"
+    assert result["state"] == "evals_failed"
+    assert (run_dir / "checkpoints" / "model.safetensors").is_file()
+    payload = json.loads((run_dir / "evals" / "exit.json").read_text(encoding="utf-8"))
+    assert payload["state"] == "failed"
+    assert payload["error"]["type"] == "SystemExit"
+
+
+def test_resume_truncates_in_training_eval_step_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugin = tmp_path / "steps_score.py"
+    plugin.write_text(
+        "from audiotrainer.evals import Eval, register_eval\n"
+        "@register_eval('steps_score')\n"
+        "class Score(Eval):\n"
+        "    def run(self, model, ctx):\n"
+        "        return {'score': 1.0}\n",
+        encoding="utf-8",
+    )
+    cfg = write_run_config(
+        tmp_path / "cfg.json",
+        name="steps-run",
+        augmentor=None,
+        max_steps=4,
+        plugins=[str(plugin)],
+        evals=[{"type": "steps_score", "name": "score", "every_n_steps": 1}],
+    )
+    run_dir = tmp_path / "run"
+    orig = Checkpoint.on_optimizer_step
+
+    def fail_after_checkpoint(self, state, ctx):
+        orig(self, state, ctx)
+        if state.optimizer_step >= 2:
+            raise RuntimeError("forced training failure")
+
+    monkeypatch.setattr(Checkpoint, "on_optimizer_step", fail_after_checkpoint)
+    _result, code = execute_run(load_run_spec(cfg), run_dir, device=DEVICE)
+    monkeypatch.undo()
+    assert code == 1
+    steps_path = run_dir / "evals" / "score.steps.jsonl"
+    assert steps_path.is_file()
+    with steps_path.open("a", encoding="utf-8") as fp:
+        fp.write(
+            json.dumps(
+                {"optimizer_step": 99, "metrics": {"score": 0.0}, "state": "completed"}
+            )
+            + "\n"
+        )
+    assert _worker(cfg, run_dir, retry=True) == 0
+    steps = [
+        json.loads(line)["optimizer_step"]
+        for line in steps_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert 99 not in steps
+    assert max(steps) <= 4
+

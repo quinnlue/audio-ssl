@@ -101,7 +101,7 @@ class InTrainingEvalCallback(Callback):
                 f"val/{self.request.name}/{key}": value
                 for key, value in produced.items()
             }
-        except Exception as exc:  # noqa: BLE001 — training must continue
+        except (Exception, SystemExit) as exc:  # noqa: BLE001 — training must continue
             logger.exception("in-training eval %s failed", self.request.name)
             error = {"type": type(exc).__name__, "message": str(exc)}
         finally:
