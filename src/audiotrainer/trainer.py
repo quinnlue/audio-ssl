@@ -28,7 +28,6 @@ from audiossl.distributed import (
     all_reduce_any,
     all_reduce_mean,
     all_reduce_sum,
-    broadcast_object,
     gather_objects,
     is_main,
     rank as dist_rank,
@@ -1280,17 +1279,27 @@ class Trainer:
 
 
 def _broadcast_training_error(exc: BaseException) -> None:
-    """Best-effort notice so other ranks fail instead of waiting on a collective."""
+    """Unblock other ranks after a training failure.
+
+    A broadcast from rank 0 deadlocks when another rank fails first: that rank
+    waits for rank 0, and rank 0 is still inside a training collective. Skip
+    collectives here. The failing rank re-raises and exits, which drops the
+    process-group connection so peers fail their next collective within seconds.
+    NCCL does not always surface a peer exit, so abort that backend when present.
+    """
+    del exc
     if dist_world_size() <= 1:
         return
     try:
-        broadcast_object(
-            {
-                "rank": dist_rank(),
-                "type": type(exc).__name__,
-                "message": str(exc),
-            }
-        )
+        import torch.distributed as dist
+
+        if not (dist.is_available() and dist.is_initialized()):
+            return
+        if dist.get_backend() != "nccl":
+            return
+        abort = getattr(dist.distributed_c10d, "_abort_process_group", None)
+        if callable(abort):
+            abort()
     except Exception:
         return
 

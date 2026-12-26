@@ -20,6 +20,7 @@ from audiossl.config.run import CheckpointConfig, LoaderConfig, RunConfig
 from audiossl.distributed import (
     all_reduce_any,
     all_reduce_mean,
+    all_reduce_sum,
     barrier,
     broadcast_object,
     gather_objects,
@@ -49,6 +50,8 @@ def test_distributed_helpers_noop_without_process_group() -> None:
     barrier()
     tensor = torch.tensor([1.0, 3.0])
     assert torch.equal(all_reduce_mean(tensor), torch.tensor([1.0, 3.0]))
+    summed = torch.tensor([1.0, 3.0])
+    assert torch.equal(all_reduce_sum(summed), torch.tensor([1.0, 3.0]))
     assert all_reduce_any(False) is False
     assert all_reduce_any(True) is True
     assert gather_objects("x") == ["x"]
@@ -640,6 +643,35 @@ def test_error_on_rank1_fails_quickly(tmp_path: Path) -> None:
     started = time.monotonic()
     with pytest.raises(RuntimeError, match="DDP ranks exited"):
         run_ranks(_rank_error, out_dir=tmp_path / "boom", timeout=30)
+    assert time.monotonic() - started < 30
+
+
+def _rank_error_during_fit(rank: int, world_size: int):
+    del world_size
+    train = c.training(c.mae_objective(), c.mae_model())
+    train = replace(
+        train,
+        trainer=replace(
+            train.trainer,
+            augmentor=None,
+            loop=replace(train.trainer.loop, max_steps=2, max_epochs=None),
+        ),
+    )
+    data = SyntheticDataSource(num_examples=8, length=640, seed=1)
+    trainer = build_trainer(train, data, run_config=RunConfig(stdout_logging=False))
+    if rank == 1:
+        def boom() -> None:
+            raise RuntimeError("rank 1 boom during fit")
+
+        trainer._train_epoch = boom  # type: ignore[method-assign]
+    trainer.fit()
+    return {"rank": rank}
+
+
+def test_error_on_rank1_during_fit_fails_quickly(tmp_path: Path) -> None:
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="DDP ranks exited"):
+        run_ranks(_rank_error_during_fit, out_dir=tmp_path / "boom-fit", timeout=30)
     assert time.monotonic() - started < 30
 
 

@@ -42,11 +42,21 @@ def barrier() -> None:
     dist.barrier()
 
 
+def _all_reduce_sum_inplace(tensor: torch.Tensor) -> None:
+    """SUM-reduce ``tensor`` in place, moving CPU tensors to CUDA for NCCL."""
+    if dist.get_backend() == "nccl" and tensor.device.type != "cuda" and torch.cuda.is_available():
+        work = tensor.to(device=torch.device("cuda", torch.cuda.current_device()))
+        dist.all_reduce(work, op=dist.ReduceOp.SUM)
+        tensor.copy_(work.to(device=tensor.device))
+        return
+    dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+
+
 def all_reduce_mean(tensor: torch.Tensor) -> torch.Tensor:
     """Average ``tensor`` across ranks in place and return it."""
     if not _initialized():
         return tensor
-    dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+    _all_reduce_sum_inplace(tensor)
     tensor.div_(world_size())
     return tensor
 
@@ -55,7 +65,7 @@ def all_reduce_sum(tensor: torch.Tensor) -> torch.Tensor:
     """Sum ``tensor`` across ranks in place and return it."""
     if not _initialized():
         return tensor
-    dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+    _all_reduce_sum_inplace(tensor)
     return tensor
 
 
