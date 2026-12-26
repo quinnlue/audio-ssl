@@ -8,13 +8,35 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 import torch
-from audiossl.config import CheckpointConfig, TrainingLoopConfig
-from audiossl.config.run import RunConfig
-from torch.utils.data import DataLoader
+from audiossl.config import BatchConfig, CheckpointConfig, TrainingLoopConfig
+from audiossl.config.run import LoaderConfig, RunConfig
+from torch.utils.data import DataLoader, TensorDataset
 
 from audiotrainer import Callback, Checkpoint, Trainer, build_trainer, build_trainer_components, collate_fn
+from audiotrainer.data import make_loader
 
 from harness import DEFAULT_CASE, waveform_loader
+
+
+def test_persistent_workers_reconstruct_the_same_epoch_order() -> None:
+    dataset = TensorDataset(torch.arange(18))
+    batch = BatchConfig(per_device_batch_size=2, shuffle=True)
+    settings = LoaderConfig(num_workers=1, persistent_workers=True)
+
+    def loader(seed: int) -> DataLoader:
+        return make_loader(
+            dataset, batch, settings, generator=torch.Generator().manual_seed(seed),
+            collate_fn=None,
+        )
+
+    def order(source: DataLoader, seed: int) -> torch.Tensor:
+        source.generator.manual_seed(seed)
+        source.sampler.seed_epoch(seed)
+        return torch.cat([indices for (indices,) in source])
+
+    persistent = loader(1)
+    order(persistent, 1)
+    assert torch.equal(order(persistent, 2), order(loader(2), 2))
 
 
 def test_last_checkpoint_written_at_final_step_when_save_cadence_misses(tmp_path: Path) -> None:

@@ -37,6 +37,7 @@ from .callbacks import (
     build_checkpoint_payload,
     sort_callbacks,
 )
+from .data import ResumableSampler
 from .fingerprint import config_fingerprint, resume_compatible_payload
 from .optim import build_optimizer, build_scheduler
 from .provenance import assert_clean_git, collect_provenance
@@ -849,6 +850,9 @@ class Trainer:
         skip = self._resume_batch_index
         batch_start = 1
         sampler = getattr(self.train_loader, "sampler", None)
+        if isinstance(sampler, ResumableSampler) and self.train_loader.persistent_workers:
+            # A reconstructed loader draws a new worker seed even when a reused loader does not.
+            sampler.seed_epoch(data_seed)
         skip_fn = getattr(sampler, "skip_next_batches", None)
         if skip > 0 and sampler is not None and callable(skip_fn):
             skip_fn(skip)
