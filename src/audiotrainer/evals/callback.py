@@ -20,6 +20,7 @@ from audiotrainer.callbacks.callback import Callback
 from audiotrainer.evals.context import EvalContext
 from audiotrainer.evals.metrics import normalize_eval_metrics
 from audiotrainer.evals.rng import isolate_random_state
+from audiotrainer.evals.weights import load_eval_weights
 from audiotrainer.runs.spec import EvalRequest
 from audiotrainer.state import TrainerState
 
@@ -85,16 +86,23 @@ class InTrainingEvalCallback(Callback):
         error: dict[str, Any] | None = None
         model_copy = None
         try:
-            model_copy = copy.deepcopy(state.model)
-            ctx = EvalContext(
-                device=self.device,
-                seed=seed,
-                out_dir=self.run_dir / "evals" / self.request.name,
-                run_dir=self.run_dir,
-                optimizer_step=state.optimizer_step,
-                train_config=self.train_config,
-            )
             with isolate_random_state(seed=seed):
+                model_copy = copy.deepcopy(state.model)
+                objective_state = state.objective.state_dict()
+                if self.request.weights == "teacher":
+                    load_eval_weights(
+                        model_copy, {"objective_state": objective_state},
+                        weights="teacher", checkpoint_path=self.run_dir,
+                    )
+                ctx = EvalContext(
+                    device=self.device,
+                    seed=seed,
+                    out_dir=self.run_dir / "evals" / self.request.name,
+                    run_dir=self.run_dir,
+                    optimizer_step=state.optimizer_step,
+                    train_config=self.train_config,
+                    objective_state=objective_state,
+                )
                 raw = self.request.eval.run(model_copy, ctx)
             produced = normalize_eval_metrics(raw)
             metrics = {

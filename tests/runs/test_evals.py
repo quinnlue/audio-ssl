@@ -400,6 +400,10 @@ def test_teacher_weights_load_for_ema_and_fail_for_mae(tmp_path: Path) -> None:
         "@register_eval('read_first')\n"
         "class ReadFirst(Eval):\n"
         "    def run(self, model, ctx):\n"
+        "        import torch\n"
+        "        objective = ctx.load_objective()\n"
+        "        teacher = objective.state_dict()['teacher_model.module.' + next(iter(model.state_dict()))]\n"
+        "        assert torch.equal(next(iter(model.state_dict().values())), teacher)\n"
         "        value = next(model.parameters()).detach().reshape(-1)[0].item()\n"
         "        return {'first': float(value)}\n",
         encoding="utf-8",
@@ -409,7 +413,7 @@ def test_teacher_weights_load_for_ema_and_fail_for_mae(tmp_path: Path) -> None:
         name="dino-run",
         objective=c.dino_objective(),
         plugins=[str(plugin)],
-        evals=[{"type": "read_first", "name": "teacher", "weights": "teacher"}],
+        evals=[{"type": "read_first", "name": "teacher", "weights": "teacher", "every_n_steps": 1}],
         max_steps=2,
     )
     dino_dir = tmp_path / "dino"
@@ -417,13 +421,15 @@ def test_teacher_weights_load_for_ema_and_fail_for_mae(tmp_path: Path) -> None:
     result, code = execute_run(spec, dino_dir, device=DEVICE)
     assert code == 0
     assert result.evals["teacher"]["state"] == "completed"
+    rows = (dino_dir / "evals" / "teacher.steps.jsonl").read_text().splitlines()
+    assert [json.loads(row)["state"] for row in rows] == ["completed", "completed"]
 
     mae = write_run_config(
         tmp_path / "mae.json",
         name="mae-run",
         augmentor=None,
         plugins=[str(plugin)],
-        evals=[{"type": "read_first", "name": "teacher", "weights": "teacher"}],
+        evals=[{"type": "read_first", "name": "teacher", "weights": "teacher", "every_n_steps": 1}],
         max_steps=2,
     )
     mae_dir = tmp_path / "mae"
