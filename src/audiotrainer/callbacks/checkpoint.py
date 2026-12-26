@@ -32,6 +32,7 @@ def build_checkpoint_payload(
     state: TrainerState,
     *,
     callback_states: dict[str, dict[str, Any]] | None = None,
+    scaler_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the on-disk checkpoint payload. Exposed for testing and tooling."""
 
@@ -66,6 +67,7 @@ def build_checkpoint_payload(
         "train_config": _to_plain(asdict(state.train_config)),
         "provenance": dict(state.provenance),
         "callbacks": callback_states or {},
+        "scaler_state": scaler_state,
     }
 
 
@@ -80,7 +82,9 @@ class Checkpoint(Callback):
         self.config = config
         self.save_dir = Path(config.save_dir)
         self._last_step_checkpoint: int | None = None
+        self._last_last_pt_optimizer_step: int | None = None
         self._callback_states_provider: Any = None
+        self._scaler_state_provider: Any = None
 
     def on_optimizer_step(self, state: TrainerState, ctx) -> None:
         del ctx
@@ -105,6 +109,10 @@ class Checkpoint(Callback):
         if self.config.save_best and self.config.monitor.startswith("train/"):
             self._maybe_write_best(state)
 
+    def on_train_end(self, state: TrainerState) -> None:
+        if state.optimizer_step != self._last_last_pt_optimizer_step:
+            self._write_last(state)
+
     def on_validation_end(self, state: TrainerState) -> None:
         if self.config.save_best and self.config.monitor.startswith("val/"):
             self._maybe_write_best(state)
@@ -114,12 +122,42 @@ class Checkpoint(Callback):
             return self._callback_states_provider()
         return {}
 
-    def _write_checkpoint(self, state: TrainerState, snapshot_name: str) -> None:
-        payload = build_checkpoint_payload(
-            state, callback_states=self._callback_states(state)
+    def _scaler_state(self) -> dict[str, Any] | None:
+        if self._scaler_state_provider is not None:
+            return self._scaler_state_provider()
+        return None
+
+    def _payload(self, state: TrainerState) -> dict[str, Any]:
+        return build_checkpoint_payload(
+            state,
+            callback_states=self._callback_states(state),
+            scaler_state=self._scaler_state(),
         )
+
+    def _write_last(self, state: TrainerState) -> None:
+        last_path = self.save_dir / "last.pt"
+        _atomic_save(self._payload(state), last_path)
+        self._last_last_pt_optimizer_step = state.optimizer_step
+        self.emit("checkpoint_written", path=last_path)
+
+    def write_last(self, state: TrainerState, *, path: Path | None = None) -> Path:
+        """Atomically write ``last.pt`` (for cooperative shutdown without ``on_train_end``)."""
+        if path is None:
+            self._write_last(state)
+            return self.save_dir / "last.pt"
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_save(self._payload(state), path)
+        if path.name == "last.pt" and path.parent == self.save_dir:
+            self._last_last_pt_optimizer_step = state.optimizer_step
+        self.emit("checkpoint_written", path=path)
+        return path
+
+    def _write_checkpoint(self, state: TrainerState, snapshot_name: str) -> None:
+        payload = self._payload(state)
         last_path = self.save_dir / "last.pt"
         _atomic_save(payload, last_path)
+        self._last_last_pt_optimizer_step = state.optimizer_step
         self.emit("checkpoint_written", path=last_path)
         snapshot_path = self.save_dir / snapshot_name
         _atomic_save(payload, snapshot_path)
@@ -134,12 +172,7 @@ class Checkpoint(Callback):
             state.best_metric = metric
             state.best_optimizer_step = state.optimizer_step
             best_path = self.save_dir / "best.pt"
-            _atomic_save(
-                build_checkpoint_payload(
-                    state, callback_states=self._callback_states(state)
-                ),
-                best_path,
-            )
+            _atomic_save(self._payload(state), best_path)
             self.emit("checkpoint_written", path=best_path)
 
     def _prune_rotated(self, prefix: str) -> None:

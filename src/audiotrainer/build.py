@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
 
 import torch
+from torch.utils.data import DataLoader
 
 from audiossl.config import AudioSSLTrainingConfig, WandBConfig, validate_config
 from audiossl.config.run import RunConfig
 from audiossl.modelling.model import AudioModel
 from audiossl.modelling.objectives import build_objective
+from audiossl.modelling.objectives._base import Objective
 from audiossl.rng import new_manual_seed_generator
 from audiossl.runtime import derive_seed
 
@@ -28,15 +32,26 @@ def _worker_init_fn(worker_id: int) -> None:
     torch.manual_seed(worker_seed + worker_id)
 
 
-def build_trainer(
+@dataclass(frozen=True)
+class TrainerBuildComponents:
+    """Shared wiring for fresh starts, resumes, and runner-owned run folders."""
+
+    model: AudioModel
+    objective: Objective
+    train_loader: DataLoader
+    data_fingerprint: str
+    callbacks: tuple[Callback, ...]
+
+
+def build_trainer_components(
     train_config: AudioSSLTrainingConfig,
     data: DataModule,
     *,
     run_config: RunConfig | None = None,
     callbacks: Sequence[Callback] = (),
     model: AudioModel | None = None,
-) -> Trainer:
-    """Build model, objective, loaders, evaluator, and trainer from config + data."""
+) -> TrainerBuildComponents:
+    """Build model, objective, loaders, and user callbacks from config + data."""
 
     validate_config(train_config)
     run_config = run_config or RunConfig()
@@ -134,15 +149,67 @@ def build_trainer(
                 "register a factory or pass an explicit Callback"
             )
 
-    return Trainer(
-        model,
-        objective,
-        train_loader,
-        train_config,
-        run_config=run_config,
+    return TrainerBuildComponents(
+        model=model,
+        objective=objective,
+        train_loader=train_loader,
         data_fingerprint=data.fingerprint(),
-        callbacks=user_callbacks,
+        callbacks=tuple(user_callbacks),
     )
 
 
-__all__ = ["build_trainer"]
+def build_trainer(
+    train_config: AudioSSLTrainingConfig,
+    data: DataModule,
+    *,
+    run_config: RunConfig | None = None,
+    callbacks: Sequence[Callback] = (),
+    model: AudioModel | None = None,
+    resume_from: Path | str | None = None,
+    runner_managed: bool = False,
+) -> Trainer:
+    """Build model, objective, loaders, evaluator, and trainer from config + data.
+
+    When ``resume_from`` is set, builds the same components as a fresh run and
+    restores training state via :meth:`Trainer.from_checkpoint`.
+
+    When ``runner_managed`` is true, the caller owns ``config.json`` and
+    ``provenance.json``; the trainer still attaches metrics, checkpointing, and
+    logging callbacks according to ``run_config``.
+    """
+
+    built = build_trainer_components(
+        train_config,
+        data,
+        run_config=run_config,
+        callbacks=callbacks,
+        model=model,
+    )
+    run_config = run_config or RunConfig()
+
+    if resume_from is not None:
+        return Trainer.from_checkpoint(
+            resume_from,
+            model=built.model,
+            objective=built.objective,
+            train_loader=built.train_loader,
+            train_config=train_config,
+            run_config=run_config,
+            data_fingerprint=built.data_fingerprint,
+            callbacks=built.callbacks,
+            runner_managed=runner_managed,
+        )
+
+    return Trainer(
+        built.model,
+        built.objective,
+        built.train_loader,
+        train_config,
+        run_config=run_config,
+        data_fingerprint=built.data_fingerprint,
+        callbacks=built.callbacks,
+        runner_managed=runner_managed,
+    )
+
+
+__all__ = ["TrainerBuildComponents", "build_trainer", "build_trainer_components"]

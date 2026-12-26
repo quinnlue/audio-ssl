@@ -71,7 +71,7 @@ def test_epoch_snapshot_cadence(tmp_path: Path) -> None:
     ).trainer().fit()
 
     assert sorted(p.name for p in tmp_path.glob("epoch_*.pt")) == ["epoch_0002.pt", "epoch_0004.pt"]
-    assert _load(tmp_path / "last.pt")["epoch"] == 3
+    assert _load(tmp_path / "last.pt")["epoch"] == 4
 
 
 def test_step_snapshots_cadence_and_rotation(tmp_path: Path) -> None:
