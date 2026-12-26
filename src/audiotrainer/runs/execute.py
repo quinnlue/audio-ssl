@@ -140,11 +140,16 @@ def _read_status(run_dir: Path) -> dict[str, Any] | None:
 
 def _stored_identity(run_dir: Path) -> str | None:
     config_path = run_dir / "config.json"
-    if not config_path.exists():
+    try:
+        payload = json.loads(config_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return None
-    payload = json.loads(config_path.read_text(encoding="utf-8"))
-    ident = payload.get("identity")
-    return str(ident) if ident is not None else None
+    except (OSError, ValueError) as exc:
+        raise IdentityMismatchError(f"Cannot read run identity from {config_path}: {exc}") from exc
+    ident = payload.get("identity") if isinstance(payload, dict) else None
+    if not isinstance(ident, str) or not ident:
+        raise IdentityMismatchError(f"Existing run config {config_path} has no run identity")
+    return ident
 
 
 def _eval_results_missing(spec: RunSpec, run_dir: Path) -> bool:
@@ -452,6 +457,9 @@ def execute_run(
 ) -> tuple[RunResult | None, int]:
     run_dir = Path(run_dir)
     device_obj = torch.device(device)
+    if spec.devices != 1:
+        print(f"devices={spec.devices} is unsupported by the single-run worker", file=sys.stderr)
+        return None, 2
     train_config = _with_device(spec.train, device_obj)
 
     try:

@@ -66,6 +66,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     out = Path(args.out).expanduser().resolve()
     try:
         spec = load_run_spec(config)
+        if spec.devices != 1:
+            raise RunSpecValidationError([
+                f"{config}: devices={spec.devices} is unsupported by the single-run worker"
+            ])
     except RunSpecValidationError as exc:
         if args.json:
             print(json.dumps({"ok": False, "errors": list(exc.messages)}))
