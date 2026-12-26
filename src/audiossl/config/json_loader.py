@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 import typing
 from collections.abc import Mapping
-from difflib import get_close_matches
 from dataclasses import fields, is_dataclass
+from difflib import get_close_matches
 from pathlib import Path
 from types import NoneType, UnionType
 from typing import Any, Literal, cast, get_args, get_origin, get_type_hints

@@ -7,7 +7,7 @@ import importlib
 import importlib.util
 import sys
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import ClassVar, Iterator
 
@@ -20,6 +20,7 @@ EVALS: ComponentRegistry = ComponentRegistry("eval")
 
 # Maps load key -> source record fingerprinted at successful import time.
 _LOADED_RECORDS: dict[str, PluginRecord] = {}
+_PLUGIN_REGISTRATIONS: dict[type, str] = {}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -52,9 +53,11 @@ def register_data(name: str, *, overwrite: bool = False):
             raise TypeError(
                 f"register_data expected a DataSource subclass, got {cls!r}"
             )
-        from dataclasses import dataclass as _dataclass
-
-        wrapped = _dataclass(kw_only=True)(cls)
+        wrapped = dataclass(kw_only=True)(cls)
+        options = _check_option_fields(wrapped, {"type"})
+        unknown = wrapped.operational_fields - options
+        if unknown:
+            raise ValueError(f"{cls.__name__}.operational_fields has unknown fields {sorted(unknown)}")
         wrapped.type_name = name
         DATA_SOURCES.register(name, wrapped, overwrite=overwrite)
         return wrapped
@@ -70,9 +73,8 @@ def register_eval(name: str, *, overwrite: bool = False):
             raise ValueError("register_eval name must be a non-empty string")
         if not isinstance(cls, type) or not issubclass(cls, Eval):
             raise TypeError(f"register_eval expected an Eval subclass, got {cls!r}")
-        from dataclasses import dataclass as _dataclass
-
-        wrapped = _dataclass(kw_only=True)(cls)
+        wrapped = dataclass(kw_only=True)(cls)
+        _check_option_fields(wrapped, {"type", "name", "every_n_steps", "weights"})
         wrapped.type_name = name
         EVALS.register(name, wrapped, overwrite=overwrite)
         return wrapped
@@ -80,27 +82,43 @@ def register_eval(name: str, *, overwrite: bool = False):
     return decorator
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    digest.update(path.read_bytes())
-    return digest.hexdigest()
+def _check_option_fields(cls: type, reserved: set[str]) -> set[str]:
+    options = {field.name for field in fields(cls)}
+    invalid = options & reserved
+    if invalid:
+        raise ValueError(f"{cls.__name__} uses reserved plugin fields {sorted(invalid)}")
+    return options
 
 
 def _record_for_path(path: Path) -> PluginRecord:
     resolved = path.resolve()
-    return PluginRecord(path=str(resolved), sha256=_sha256_file(resolved))
+    return PluginRecord(path=str(resolved), sha256=hashlib.sha256(resolved.read_bytes()).hexdigest())
 
 
 @contextmanager
-def _rollback_registries_on_failure() -> Iterator[None]:
-    ds_state = DATA_SOURCES.snapshot()
-    ev_state = EVALS.snapshot()
+def _track_registrations() -> Iterator[set[type]]:
+    registries = (DATA_SOURCES, EVALS)
+    snapshots = [registry.snapshot() for registry in registries]
+    previous = {component for registry in registries for component in registry.values()}
+    registered: set[type] = set()
     try:
-        yield
+        yield registered
     except Exception:
-        DATA_SOURCES.restore(ds_state)
-        EVALS.restore(ev_state)
+        for registry, snapshot in zip(registries, snapshots, strict=True):
+            registry.restore(snapshot)
         raise
+    registered.update(
+        component
+        for registry in registries
+        for component in registry.values()
+        if component not in previous
+    )
+
+
+def plugin_is_available(cls: type, records: tuple[PluginRecord, ...]) -> bool:
+    """Check that a config declared the plugin that registered this class."""
+    source = _PLUGIN_REGISTRATIONS.get(cls)
+    return source is None or any(record.path == source for record in records)
 
 
 def _spec_origin_path(spec: importlib.machinery.ModuleSpec) -> Path | None:
@@ -147,6 +165,8 @@ def _import_plugin_file(path: Path) -> PluginRecord:
         return cached
 
     module_name = path.stem
+    if "." in module_name:
+        raise ImportError(f"Cannot load plugin {path}: rename it to remove dots from its module name")
     existing_path = _module_path(module_name)
     if existing_path is not None:
         if existing_path == resolved:
@@ -164,22 +184,21 @@ def _import_plugin_file(path: Path) -> PluginRecord:
 
     _ensure_plugin_file_origin(resolved, module_name)
 
-    with _rollback_registries_on_failure():
+    with _track_registrations() as registered:
         try:
             importlib.import_module(module_name)
         except Exception as exc:
             sys.modules.pop(module_name, None)
             raise ImportError(f"Failed to import plugin file {path}") from exc
-
-    loaded_path = _module_path(module_name)
-    if loaded_path is None or loaded_path != resolved:
-        sys.modules.pop(module_name, None)
-        raise ImportError(
-            f"Plugin file {path} did not import as module {module_name!r} "
-            f"(loaded from {loaded_path})."
-        )
-
-    record = _record_for_path(loaded_path)
+        loaded_path = _module_path(module_name)
+        if loaded_path != resolved:
+            sys.modules.pop(module_name, None)
+            raise ImportError(
+                f"Plugin file {path} did not import as module {module_name!r} "
+                f"(loaded from {loaded_path})."
+            )
+        record = _record_for_path(resolved)
+    _PLUGIN_REGISTRATIONS.update(dict.fromkeys(registered, record.path))
     _LOADED_RECORDS[key] = record
     return record
 
@@ -191,7 +210,7 @@ def _import_plugin_module(module_name: str) -> PluginRecord:
         return cached
 
     had_module = module_name in sys.modules
-    with _rollback_registries_on_failure():
+    with _track_registrations() as registered:
         try:
             importlib.import_module(module_name)
         except Exception as exc:
@@ -199,13 +218,13 @@ def _import_plugin_module(module_name: str) -> PluginRecord:
                 sys.modules.pop(module_name, None)
             raise ImportError(f"Failed to import plugin module {module_name!r}") from exc
 
-    loaded_path = _module_path(module_name)
-    if loaded_path is None:
-        raise ImportError(
-            f"Plugin module {module_name!r} has no filesystem source to fingerprint."
-        )
-
-    record = _record_for_path(loaded_path)
+        loaded_path = _module_path(module_name)
+        if loaded_path is None:
+            raise ImportError(
+                f"Plugin module {module_name!r} has no filesystem source to fingerprint."
+            )
+        record = _record_for_path(loaded_path)
+    _PLUGIN_REGISTRATIONS.update(dict.fromkeys(registered, record.path))
     _LOADED_RECORDS[key] = record
     return record
 
@@ -240,6 +259,7 @@ __all__ = [
     "Eval",
     "PluginRecord",
     "load_plugins",
+    "plugin_is_available",
     "register_data",
     "register_eval",
 ]

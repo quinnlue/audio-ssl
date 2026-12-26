@@ -133,7 +133,7 @@
     "num_examples": 16,
     "num_val_examples": 0,
     "length": 896,
-    "num_classes": 0,
+    "num_classes": 3,
     "seed": 1,
     "type": "synthetic"
   },

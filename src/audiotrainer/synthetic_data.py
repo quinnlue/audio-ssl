@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import torch
 from torch.utils.data import Dataset
@@ -126,7 +127,7 @@ class SyntheticDataSource(DataSource):
         )
         return make_loader(
             dataset,
-            batch,
+            replace(batch, shuffle=False, drop_last=False),
             loader,
             generator=generator,
             collate_fn=self._collate,

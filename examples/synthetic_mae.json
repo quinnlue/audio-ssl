@@ -147,9 +147,7 @@
         "nonfinite_policy": "raise",
         "max_consecutive_skipped_steps": 20
       },
-      "augmentor": {
-        "augmentations": []
-      },
+      "augmentor": null,
       "mixed_precision": null
     }
   },

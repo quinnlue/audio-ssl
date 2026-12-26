@@ -198,6 +198,7 @@ def test_plugin_module_name_round_trips(tmp_path: Path, minimal_run_json: Path) 
     reloaded = load_run_spec_from_mapping(spec.to_json(), other, source_label="config.json")
     assert reloaded.plugin_entries == ("audiotrainer.synthetic_data",)
 
+
 @pytest.mark.parametrize(
     "mutation,match",
     [
@@ -234,9 +235,9 @@ def test_train_typo_suggests_close_field(tmp_path: Path, minimal_run_json: Path)
 
 def test_load_run_specs_reports_missing_path_with_invalid_file(tmp_path: Path, minimal_run_json: Path) -> None:
     missing = tmp_path / "missing-dir"
+    minimal_run_json.write_text("{}", encoding="utf-8")
     with pytest.raises(RunSpecValidationError) as exc:
         load_run_specs([minimal_run_json, missing])
     msg = "\n".join(exc.value.messages)
     assert "missing-dir" in msg
-    assert str(minimal_run_json) not in msg or "missing-dir" in msg
-
+    assert f"{minimal_run_json}: missing required field" in msg

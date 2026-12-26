@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import multiprocessing as mp
-import subprocess
-import sys
 import textwrap
 from pathlib import Path
 
@@ -31,11 +29,14 @@ def _restore_plugin_registries():
     ds_state = DATA_SOURCES.snapshot()
     ev_state = EVALS.snapshot()
     loaded_sources = dict(plugins_mod._LOADED_RECORDS)
+    registered_sources = dict(plugins_mod._PLUGIN_REGISTRATIONS)
     yield
     DATA_SOURCES.restore(ds_state)
     EVALS.restore(ev_state)
     plugins_mod._LOADED_RECORDS.clear()
     plugins_mod._LOADED_RECORDS.update(loaded_sources)
+    plugins_mod._PLUGIN_REGISTRATIONS.clear()
+    plugins_mod._PLUGIN_REGISTRATIONS.update(registered_sources)
 
 
 def test_synthetic_registers_on_import():
@@ -127,6 +128,41 @@ def test_register_eval_sets_type_name():
 
     assert NoopEval.type_name == "noop_eval"
     assert EVALS["noop_eval"] is NoopEval
+
+
+def test_plugin_registration_rejects_reserved_and_unknown_fields():
+    with pytest.raises(ValueError, match="reserved.*type"):
+
+        @register_data("reserved_data")
+        class ReservedData(DataSource):
+            type: str
+
+    with pytest.raises(ValueError, match="reserved.*weights"):
+
+        @register_eval("reserved_eval")
+        class ReservedEval(Eval):
+            weights: str
+
+    with pytest.raises(ValueError, match="operational_fields.*rot"):
+
+        @register_data("misspelled_root")
+        class MisspelledRoot(DataSource):
+            root: str
+            operational_fields = frozenset({"rot"})
+
+
+def test_synthetic_validation_keeps_partial_batches():
+    from audiotrainer.synthetic_data import SyntheticDataSource
+
+    source = SyntheticDataSource(num_val_examples=3, num_classes=2)
+    loader = source.make_val_loader(
+        BatchConfig(per_device_batch_size=4, drop_last=True, shuffle=True),
+        LoaderConfig(),
+        generator=torch.Generator().manual_seed(0),
+    )
+
+    assert len(loader) == 1
+    assert next(iter(loader)).labels.tolist() == [0, 1, 0]
 
 
 def _plugin_source() -> str:
@@ -221,7 +257,7 @@ def test_reload_returns_import_time_sha_not_post_edit_disk(tmp_path: Path):
     assert second.path == first.path
 
 
-def _worker_smoke(plugin_dir: str, plugin_file: str) -> None:
+def _worker_smoke(plugin_dir: str, plugin_file: str, start_method: str) -> None:
     import audiotrainer.plugins as plugins_mod
     from audiotrainer.plugins import DATA_SOURCES
 
@@ -233,6 +269,7 @@ def _worker_smoke(plugin_dir: str, plugin_file: str) -> None:
         LoaderConfig(num_workers=2),
         generator=torch.Generator().manual_seed(7),
     )
+    loader.multiprocessing_context = start_method
     seen = 0
     for batch in loader:
         seen += batch.x.shape[0]
@@ -245,9 +282,13 @@ def test_plugin_train_loader_with_workers(tmp_path: Path, start_method: str):
     plugin = tmp_path / plugin_file
     plugin.write_text(_plugin_source())
     ctx = mp.get_context(start_method)
-    proc = ctx.Process(target=_worker_smoke, args=(str(tmp_path), plugin_file))
+    proc = ctx.Process(target=_worker_smoke, args=(str(tmp_path), plugin_file, start_method))
     proc.start()
     proc.join(timeout=120)
+    if proc.is_alive():
+        proc.kill()
+        proc.join()
+        pytest.fail(f"{start_method} DataLoader workers timed out")
     assert proc.exitcode == 0, f"worker process failed with {proc.exitcode}"
 
 
@@ -270,11 +311,10 @@ def _shard_lengths(length: int, world_size: int, *, drop_last: bool) -> list[int
 
 @pytest.mark.parametrize("world_size", [1, 2, 3])
 def test_resumable_sampler_shards_equal_length(world_size: int):
-  lengths = _shard_lengths(17, world_size, drop_last=False)
-  assert len(set(lengths)) == 1
-  assert lengths[0] == pytest.approx(int(lengths[0]))
-  lengths_drop = _shard_lengths(17, world_size, drop_last=True)
-  assert len(set(lengths_drop)) == 1
+    assert _shard_lengths(17, world_size, drop_last=False) == [
+        (17 + world_size - 1) // world_size
+    ] * world_size
+    assert _shard_lengths(17, world_size, drop_last=True) == [17 // world_size] * world_size
 
 
 def _collect_indices(
@@ -322,7 +362,7 @@ def test_resumable_sampler_covers_indices_with_padding():
     assert len({len(s) for s in shards}) == 1
     flat = [i for shard in shards for i in shard]
     assert len(flat) >= length
-    assert set(flat) <= set(range(length))
+    assert set(flat) == set(range(length))
 
 
 def _batch_index_lists(sampler: ResumableSampler, batch_size: int) -> list[list[int]]:

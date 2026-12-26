@@ -518,8 +518,6 @@ def _validate_devices(value: Any, file_label: str) -> list[str]:
     return []
 
 
-
-
 def _validate_evals_json(evals: list[Any], file_label: str) -> list[str]:
     errors: list[str] = []
     names: set[str] = set()
@@ -555,7 +553,6 @@ def _validate_evals_json(evals: list[Any], file_label: str) -> list[str]:
                     f"{file_label}: {prefix}.every_n_steps must be >= 1, got {every}"
                 )
     return errors
-
 
 
 def _build_eval_request(
@@ -725,8 +722,6 @@ def _eval_request_to_mapping(request: EvalRequest) -> dict[str, Any]:
     if request.weights != "student":
         mapping["weights"] = request.weights
     return mapping
-
-
 
 
 def _resolved_plugin_entries(
