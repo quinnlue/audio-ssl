@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, ClassVar
 
 from ..evaluation import Evaluator
+from ..evals.rng import isolate_random_state
 from ..state import TrainerState
 from .callback import Callback
 
@@ -57,11 +58,16 @@ class ValidationCallback(Callback):
 
     def _run_validation(self, state: TrainerState) -> None:
         self.emit("validation_start")
-        metrics = self.evaluator.evaluate(state.model, state)
-        state.last_val_metrics = {
+        with isolate_random_state():
+            metrics = self.evaluator.evaluate(state.model, state)
+        produced = {
             key if key.startswith("val/") else f"val/{key}": float(value)
             for key, value in metrics.items()
         }
+        state.last_produced_val_metrics = produced
+        merged = dict(state.last_val_metrics)
+        merged.update(produced)
+        state.last_val_metrics = merged
         self._last_val_step = state.optimizer_step
         self.emit("validation_end")
 

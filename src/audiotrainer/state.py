@@ -53,8 +53,9 @@ class TrainerState:
     last_throughput_audio_seconds_per_sec: float | None = None
     last_metrics: dict[str, float] = field(default_factory=dict)
 
-    # --- validation telemetry (owned by ValidationCallback) -------------
+    # --- validation telemetry (owned by ValidationCallback / in-training evals)
     last_val_metrics: dict[str, float] = field(default_factory=dict)
+    last_produced_val_metrics: dict[str, float] = field(default_factory=dict)
 
     # --- save_best tracking (owned by Checkpoint callback) --------------
     best_metric: float | None = None
