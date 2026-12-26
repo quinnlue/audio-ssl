@@ -46,8 +46,10 @@ class _LabeledWaveformModule:
         loader: LoaderConfig,
         *,
         generator: torch.Generator,
+        rank: int = 0,
+        world_size: int = 1,
     ) -> DataLoader:
-        del generator, loader
+        del generator, loader, rank, world_size
         return self._loader(batch.per_device_batch_size)
 
     def make_val_loader(
