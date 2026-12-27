@@ -208,7 +208,8 @@ class InTrainingEvals(Callback):
                 (request.name, rows[request.name]["metrics"], request.name in already_logged)
                 for request in requests if request.name in rows
             ],
-            "stopped": not done,
+            # After the last step there is nothing left to stop, only evals to finish.
+            "stopped": not done or (not final and should_stop()),
         }
 
     def _finished_row(
