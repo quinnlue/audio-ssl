@@ -210,7 +210,10 @@ class Schedule:
             taken += np.bincount(piece["source"], minlength=len(self._walks))
         return taken.tolist()
 
-    def write(self, path: str | Path, length: int, *, chunk: int = _CHUNK) -> list[int]:
+    def write(
+        self, path: str | Path, length: int, *, chunk: int = _CHUNK,
+        data_fingerprint: str | None = None,
+    ) -> list[int]:
         """Save the first ``length`` positions as ``.npy`` and return the count per source.
 
         The file is replaced in one step, so a reader that has an older one
@@ -218,6 +221,10 @@ class Schedule:
         """
         if length < 1:
             raise ValueError(f"length={length}, expected at least one position")
+        # A field title is stored in the NPY header and leaves the records unchanged.
+        dtype = INDEX_DTYPE if data_fingerprint is None else np.dtype(
+            [((data_fingerprint, "source"), "<i4"), ("row", "<i8")]
+        )
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -225,7 +232,7 @@ class Schedule:
         try:
             with temporary.open("wb") as stream:
                 np.lib.format.write_array_header_2_0(stream, {
-                    "descr": np.lib.format.dtype_to_descr(INDEX_DTYPE),
+                    "descr": np.lib.format.dtype_to_descr(dtype),
                     "fortran_order": False,
                     "shape": (length,),
                 })

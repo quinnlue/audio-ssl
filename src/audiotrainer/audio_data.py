@@ -274,7 +274,7 @@ class MixtureDataSource(LocalAudioSource):
 
     def __post_init__(self) -> None:
         self._splits: list[FilteredSplit] | None = None
-        self._run: tuple[Path, int] | None = None
+        self._index: np.ndarray | None = None
 
     def resolve(self, config_dir: Path) -> None:
         self.resolved_val = _resolve_path("val", self.val, self.resolved_val, config_dir)
@@ -438,14 +438,34 @@ class MixtureDataSource(LocalAudioSource):
             raise ValueError("data.type='mixture' requires train.trainer.loop.max_steps")
         self._splits = None
         self._refuse_changed_data(run_dir, resume=resume)
-        taken = self._schedule().write(run_dir / INDEX_FILE, num_positions)
+        fingerprint = self.fingerprint()
+        taken = self._schedule().write(
+            run_dir / INDEX_FILE, num_positions, data_fingerprint=fingerprint,
+        )
+        self._index = self._open_index(run_dir, num_positions, self.fingerprint())
         _write_summary(run_dir, self.summary(num_positions, taken=taken))
-        self._run = (run_dir, num_positions)
 
     def use_run(self, run_dir: Path, *, num_positions: int | None) -> None:
         """Read the index that :meth:`prepare_run` wrote, in another process."""
         self._splits = None
-        self._run = (run_dir, num_positions)
+        self._index = None
+        if num_positions is None:
+            raise ValueError("data.type='mixture' requires train.trainer.loop.max_steps")
+        self._index = self._open_index(run_dir, num_positions, self.fingerprint())
+
+    def _open_index(self, run_dir: Path, num_positions: int, fingerprint: str) -> np.ndarray:
+        path = run_dir / INDEX_FILE
+        index = np.load(path, mmap_mode="r")
+        source = (index.dtype.fields or {}).get("source", ())
+        recorded = source[2] if len(source) == 3 else None
+        if recorded != fingerprint:
+            raise ValueError(
+                f"{path}: data_fingerprint={recorded!r}, expected {fingerprint!r}; "
+                "prepare the index again using the current mixture recipe"
+            )
+        if len(index) < num_positions:
+            raise ValueError(f"{path}: {len(index)} positions, expected {num_positions}")
+        return index[:num_positions]
 
     def _datasets(self, crop_seed: int) -> MixtureDataset:
         splits = self._load()
@@ -471,18 +491,13 @@ class MixtureDataSource(LocalAudioSource):
     ):
         # Read before the trainer re-seeds the generator for each epoch.
         dataset = self._datasets(generator.initial_seed())
-        if self._run is None:
+        if self._index is None:
             return make_loader(
                 dataset, batch, loader, generator=generator, collate_fn=collate_audio,
                 rank=rank, world_size=world_size, carry_epoch=True,
             )
-        run_dir, num_positions = self._run
-        path = run_dir / INDEX_FILE
-        index = np.load(path, mmap_mode="r")
-        if len(index) < num_positions:
-            raise ValueError(f"{path}: {len(index)} positions, expected {num_positions}")
         sampler = ScheduleSampler(
-            index[:num_positions],
+            self._index,
             batch_size=batch.per_device_batch_size,
             rank=rank,
             world_size=world_size,

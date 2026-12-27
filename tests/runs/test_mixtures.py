@@ -575,3 +575,20 @@ def test_a_filter_error_fails_the_run_before_any_rank_starts(root: Path) -> None
     error = json.loads((root / "runs" / "mix" / "result.json").read_text())["error"]
     assert "a.jsonl: 19 key(s) of" in error["message"] and "'a/001'" in error["message"]
     assert not (root / "runs" / "mix" / "data" / "index.npy").exists()
+
+
+@pytest.mark.parametrize("change", ["filter", "index"])
+def test_use_run_refuses_an_index_of_another_recipe(root: Path, change: str) -> None:
+    config = _write(root / "configs" / "run.json", _mixture(weight_unit="examples"))
+    run_dir = root / "run"
+    load_run_spec(config).data.prepare_run(run_dir, num_positions=12)
+    if change == "filter":
+        _filter(root / "filters" / "a.jsonl", "a", 20, (1, 2))
+    else:
+        # Simulate a crash after writing a new index but before replacing the summary.
+        other = load_run_spec(_write(root / "configs" / "other.json", _mixture(seed=1))).data
+        other.prepare_run(root / "other", num_positions=12)
+        shutil.copyfile(root / "other/data/index.npy", run_dir / "data/index.npy")
+
+    with pytest.raises(ValueError, match=r"index.npy: data_fingerprint=.*expected"):
+        load_run_spec(config).data.use_run(run_dir, num_positions=12)
