@@ -235,6 +235,66 @@ audio-mae: completed
 "accuracy": ...
 ```
 
+## From a folder of WAV files and a CSV
+
+You have `clips/*.wav` and a `labels.csv` with the columns `file,label`. This makes such a
+folder to try it on:
+
+<!-- file: make_csv.py -->
+```python
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+
+Path("clips").mkdir(exist_ok=True)
+lines = ["file,label"]
+for i in range(10):
+    label, hz = ("dog", 220) if i % 2 else ("cat", 880)
+    sf.write(f"clips/{i}.wav", 0.5 * np.sin(2 * np.pi * hz * np.arange(16_000) / 16_000), 16_000)
+    lines.append(f"{i}.wav,{label}")
+Path("labels.csv").write_text("\n".join(lines) + "\n")
+```
+
+Turn it into a train and a validation split:
+
+<!-- file: split_csv.py -->
+```python
+import csv
+import random
+from pathlib import Path
+
+from audiossl.data import write_dataset
+
+HERE = Path(__file__).resolve().parent
+with open(HERE / "labels.csv", newline="") as f:
+    table = list(csv.DictReader(f))
+names = sorted({row["label"] for row in table})  # label 0 is names[0]
+rows = [{"key": f"clips/{row['file']}", "audio": HERE / "clips" / row["file"],
+         "label": names.index(row["label"])} for row in table]
+
+random.Random(0).shuffle(rows)
+cut = len(rows) // 5  # 20% for validation
+for split, part in (("val", rows[:cut]), ("train", rows[cut:])):
+    write_dataset(part, HERE / "data" / "clips" / split, label_names=names)
+```
+
+<!-- run -->
+```bash
+python make_csv.py
+python split_csv.py
+realssl data check data/clips/train data/clips/val
+```
+
+<!-- output -->
+```text
+data/clips/train ok — 8 examples, 8.000 s, 8 decoded
+data/clips/val ok — 2 examples, 2.000 s, 2 decoded
+```
+
+Then use `"train": "data/clips/train", "val": "data/clips/val"` in `data`. If several clips come
+from one recording or speaker, put them all on the same side of the split.
+
 ## Common errors
 
 <!-- file: broken.py -->
@@ -254,7 +314,7 @@ realssl check rate.json --smoke none --cpu
 
 <!-- output -->
 ```text
-...data: data.sample_rate=8000, expected train.model.processor.sr=16000
+...rate.json: data.sample_rate=8000, expected train.model.processor.sr=16000
 ```
 
 <!-- run: exit=2 -->

@@ -1,33 +1,247 @@
-# Requesting a stop
+# Watch runs from outside
 
-An external monitor can request a stop for one or more existing run folders.
+Everything about a run is in files, so a script or an agent can follow it without talking to
+the training process. This page lists those files and their fields. How to start runs is in
+[run.md](run.md).
 
-```bash
-realssl stop runs/mae-seed0 runs/mae-seed1 --reason "Monitor threshold reached"
+Read them any time: the JSON files are replaced in one step, so you never see half a file.
+`metrics.jsonl` is appended to, so skip a last line that does not parse.
+
+## Example
+
+Train a tiny run, then read its files.
+
+<!-- file: mae.json -->
+```json
+{
+  "name": "tiny-mae",
+  "train": {
+    "model": {
+      "d_model": 32,
+      "processor": {"type": "melspec", "n_mels": 16, "n_fft": 512, "win_length": 400,
+                    "hop_length": 160, "log_mel": true},
+      "tokenizer": {"type": "patchify", "patch_shape": [4, 4], "padding_strategy": "truncate"},
+      "embedding": {"type": "linear",
+                    "positional_encoding": {"type": "learnable_2d", "max_t": 64, "max_f": 4}},
+      "encoder": {"type": "transformer", "num_layers": 2, "final_norm": true,
+                  "mha": {"num_heads": 4}, "mlp": {"d_ff": 64}}
+    },
+    "objective": {
+      "type": "mae",
+      "decoder_d_model": 32,
+      "decoder": {"type": "transformer", "num_layers": 1, "final_norm": true,
+                  "mha": {"num_heads": 4}, "mlp": {"d_ff": 64}},
+      "decoder_positional_encoding": {"type": "learnable_2d", "max_t": 64, "max_f": 4}
+    },
+    "trainer": {
+      "optimizer": {"type": "adamw", "lr": 0.001},
+      "scheduler": {"type": "constant"},
+      "batch": {"per_device_batch_size": 4},
+      "loop": {"max_steps": 8}
+    }
+  },
+  "data": {"type": "synthetic", "num_examples": 16, "num_val_examples": 8, "length": 16000},
+  "run": {"evaluation": {"every_n_steps": 4}, "checkpoint": {"save_best": true}}
+}
 ```
 
-A run folder has a `status.json` or a `config.json`. Any other path is reported
-as an error and left untouched, the other folders are still handled, and the
-command exits nonzero.
+<!-- file: watch.py -->
+```python
+import json
+from pathlib import Path
 
-The command atomically writes `stop_requested.json` to each run folder. The
-optional reason is copied to `status.json` and shown by `realssl status` after
-the runner reaches `stopped`. The command returns when the request is written.
-Read `status.json` to see when the worker has handled it.
+run = Path("runs/tiny-mae")
+status = json.loads((run / "status.json").read_text())
+print("state", status["state"], status["optimizer_step"], "of", status["total_optimizer_steps"])
 
-- A queued run with a stop request stops before training. If startup is already
-  in progress, the worker checks again before fitting. A stop before the first
-  update leaves any previous checkpoint available.
-- During training, the worker checks at every optimizer step. It finishes
-  validation already in progress and writes `checkpoints/last.pt` before
-  recording the stop. All distributed ranks stop together. A request seen at
-  an epoch boundary lets the epoch hooks finish before the checkpoint is saved.
-- During an eval, in training or after it, the eval gets 2 seconds to finish and
-  is then ended. Results it already has are kept. The other evals wait until the
-  run is explicitly resumed.
-- A run that already ended as `completed`, `failed` or `evals_failed` keeps its
-  state, error and exit code: there is nothing to stop. The request stays in the
-  folder. It applies if the run is later queued with work to do, such as a
-  `--retry-failed` retry or an eval that is still missing.
+result = json.loads((run / "result.json").read_text())
+print("steps", result["optimizer_steps"], "best", result["best"]["metric"])
+print("model at", run / result["checkpoints"]["model"])
 
-Resume a stopped run with `realssl run CONFIG --out runs --resume-stopped`.
+rows = [json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()]
+steps = [row for row in rows if row.get("event") != "validation"]
+validations = [row for row in rows if row.get("event") == "validation"]
+print("first and last loss", steps[0]["train/loss"], steps[-1]["train/loss"])
+print("validations at steps", [row["optimizer_step"] for row in validations])
+```
+
+## Check it
+
+<!-- run -->
+```bash
+realssl run mae.json --cpu --out runs
+python watch.py
+realssl status runs --json
+```
+
+## What success looks like
+
+<!-- output -->
+```text
+tiny-mae: completed
+state completed 8 of 8
+steps 8 best val/loss
+model at runs/tiny-mae/checkpoints/model.safetensors
+first and last loss ... ...
+validations at steps [4, 8]
+{"error": null, "name": "tiny-mae", "optimizer_step": 8, "seconds_since_update": ..., "state": "completed", "total_optimizer_steps": 8}
+```
+
+## Requesting a stop
+
+A monitor can stop runs without signalling any process:
+`realssl stop RUN_DIR... --reason "text"`. It writes `stop_requested.json` into each run
+folder and returns at once; read `status.json` to see when the run has stopped.
+
+<!-- file: long.py -->
+```python
+import json
+
+config = json.load(open("mae.json"))
+config["name"] = "long-mae"
+config["run"] = {}
+config["train"]["trainer"]["loop"]["max_steps"] = 1000
+json.dump(config, open("long.json", "w"), indent=2)
+```
+
+<!-- run -->
+```bash
+python long.py
+realssl run long.json --cpu --out runs > queue.log 2>&1 &
+queue=$!
+until [ -s runs/long-mae/metrics.jsonl ] || ! kill -0 $queue; do sleep 0.2; done
+realssl stop runs/long-mae --reason "loss is flat"
+wait $queue
+cat queue.log
+realssl status runs
+realssl run long.json --cpu --out runs
+realssl run long.json --cpu --out runs --resume-stopped
+```
+
+<!-- output -->
+```text
+runs/long-mae: stop requested
+long-mae: stopped
+0 completed, 0 failed, 1 stopped, 0 other
+long-mae: stopped  step .../1000  updated ... ago  reason: loss is flat
+1 runs: 0 to start, 0 to resume, 0 done, 1 stopped
+long-mae: completed
+```
+
+- Training stops after the current optimizer step, saves `checkpoints/last.pt` and records
+  the state. Validation already running finishes first. All devices of a run stop together.
+- A queued run stops before training. A running eval gets 2 seconds to finish and is then
+  ended; finished results are kept.
+- A run that already ended (`completed`, `failed`, `evals_failed`) keeps its state.
+- A normal rerun skips a `stopped` run, and stopped runs do not make the exit code fail.
+  `--resume-stopped` continues it. `realssl eval` can score it if it has a checkpoint.
+
+## status.json
+
+The current state of a run.
+
+| Field | Meaning |
+|---|---|
+| `schema_version` | 1 |
+| `name` | Run name |
+| `state` | `pending`, `running`, `evaluating`, `completed`, `interrupted`, `failed`, `evals_failed` or `stopped` ([what they mean](run.md#states)) |
+| `attempt` | 0 while queued, 1 on the first start, +1 each time training starts again |
+| `devices` | GPUs of this run |
+| `pid` | Process working on the run (null while queued) |
+| `started_at`, `updated_at` | UTC times. `started_at` is null while queued |
+| `optimizer_step`, `total_optimizer_steps` | Progress |
+| `current_eval` | Name of the eval running after training, else null |
+| `error` | null, or `type`, `message`, `traceback_tail`, `log` (file name in the run folder) |
+| `stop_reason` | Only when `stopped`: the `--reason` text, or null |
+
+During training, `status.json` is rewritten at most every 10 seconds, and not while one eval
+runs. An old `updated_at` alone does not mean the process died. `realssl status` checks that:
+it shows `interrupted` for a `running` or `evaluating` run whose process is gone.
+
+`realssl status OUT_DIR --json` prints one line per run with `name`, `state`,
+`optimizer_step`, `total_optimizer_steps`, `seconds_since_update` and `error` (the message).
+
+## result.json
+
+Written when training ends, then updated after the evals. It is removed when training starts
+again. A failed run has one too.
+
+| Field | Meaning |
+|---|---|
+| `schema_version`, `name` | As above |
+| `state` | `evaluating`, `completed`, `evals_failed`, `failed` or `stopped` |
+| `identity` | Hash of `train`, `data`, `init_from`, `devices` |
+| `config_fingerprint`, `data_fingerprint` | Hashes of the training config and data. Can be empty on a failed run |
+| `optimizer_steps`, `train_seconds` | Weight updates done, time spent training |
+| `final_train_metrics` | The last training row's `train/...` values |
+| `final_val_metrics` | The last `val/...` values, `{}` without validation |
+| `best` | null, or `metric`, `value`, `optimizer_step` (needs `save_best`) |
+| `evals` | Per eval name: `state`, `path`, and `metrics` or `error` |
+| `checkpoints` | Paths, relative to the run folder, under `last`, `best`, `model` (only those that exist) |
+| `error` | As in `status.json` |
+
+Paths are relative to the run folder, so you can copy a run folder elsewhere.
+
+## metrics.jsonl
+
+One JSON object per line.
+
+Follow `train/loss` (and `val/loss` when there is validation). The `train/<objective type>/...`
+values are that method's diagnostics, such as the variance of predictions and targets, to help
+explain a loss that behaves oddly.
+For `mae`, `target_var` is of the raw target features, while `per_patch_loss_mean` and `_std`
+compare the prediction with that raw target. With `norm_pix_loss` on (the default) the model
+predicts a normalized target, so those two are not on `train/loss`'s scale: ignore them.
+
+- **Step rows**, one per optimizer step: `optimizer_step` (weight updates), `global_step`
+  (batches, larger with gradient accumulation), `epoch`, `train/loss`, `train/lr` (the rate
+  for the next step), `train/grad_norm`, `train/input_seconds`
+  (seconds of audio in the step, padding excluded; on several devices, the first one's share),
+  `train/throughput_audio_seconds_per_sec` (from the second step), and the objective's own
+  `train/<objective type>/...` values. After a validation they also repeat the latest
+  `val/...` values.
+- **Validation rows** have `"event": "validation"`, `optimizer_step`, `epoch` and the
+  `val/...` values produced then: `val/loss`, `val/accuracy` for `sft`, and
+  `val/<eval name>/<metric>` for evals that run during training.
+
+When a run resumes, rows after the checkpoint's step are removed.
+
+## Exit codes and events
+
+`realssl run` exits 0 (every run `completed` or `stopped`), 1 (any other state), 2 (bad
+input, nothing started) or 128 + the signal number (the queue got a signal). With `--json` it prints one JSON
+object per line, with `event` set to:
+
+| `event` | Other fields |
+|---|---|
+| `summary_plan` | `line` |
+| `start` | `name`, `slot` |
+| `state` | `name`, `state`, and usually `error`, `log` |
+| `final` | `completed`, `failed`, `stopped`, `stale`, `total`, `line` |
+
+Bad input gives a single `{"ok": false, "errors": [...]}` object instead.
+
+`queue.json` in the output folder lists `name`, `state`, `gpu` (the slot, or null if the run
+was not started this time) and `run_dir` for the runs of the last command. A refused run has
+`state` `stale` (or `failed`) and an `error`; a stale one also lists `changes`, for example
+`"plugin scaled_mae:scaled_mae.py"`, `"data fingerprint"` or `"init_from.checkpoint"`. Its
+`status.json` is left as it was.
+
+## Common errors
+
+<!-- run: exit=2 -->
+```bash
+realssl status no-such-folder
+```
+
+<!-- output -->
+```text
+.../no-such-folder: not a directory
+```
+
+| Problem | Fix |
+|---|---|
+| `no runs` | Point `status` at the `--out` folder, not at one run folder |
+| `result.json` is missing | The run has not finished training. Read `status.json` |
+| `best` is null | Set `run.checkpoint.save_best` and `run.evaluation` |
+| `updated_at` is old | Use `realssl status`, which checks whether a process still holds the run |
