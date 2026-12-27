@@ -23,7 +23,7 @@ from audiotrainer.hub.publish import publish
 from audiotrainer.runs.spec import load_run_spec, run_identity
 from audiossl.config.run import HubConfig
 from testkit import configs
-from tests.runs.fake_hub import FakeHub
+from tests.runs.fake_hub import FakeHub, prohibit_network
 from tests.runs.test_evals import write_run_config
 from tests.runs.test_run_recovery import write_config
 
@@ -68,6 +68,7 @@ def fake(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("FAKE_HUB_ROOT", str(root))
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    prohibit_network(monkeypatch.setattr)
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     workspace = Path(__file__).resolve().parents[2]
     monkeypatch.setenv(
@@ -295,6 +296,10 @@ def test_hub_eval_matches_local_student_and_teacher(tmp_path, fake, monkeypatch)
     assert all(name in denied.stderr for name in bundled)
     assert not outputs.exists()
     _cmd("eval", run, *local, *slot)
+    helper.resolve().unlink()
+    plugin.unlink()
+    shutil.rmtree(other)
+    shutil.rmtree(pkg)
     result = _cmd("eval", URL, *remote, "--out", outputs, "--trust-code", "--json", *slot)
     hub_run = Path(json.loads(result.stdout)["runs"][0]["run_dir"])
     commit = hub_run.parent.name
@@ -307,7 +312,7 @@ def test_hub_eval_matches_local_student_and_teacher(tmp_path, fake, monkeypatch)
         assert a["checkpoint"]["optimizer_step"] == b["checkpoint"]["optimizer_step"] == 2
 
 
-def test_config_traversal_is_rejected_before_plugin_download(tmp_path, fake):
+def test_config_traversal_is_rejected_before_plugin_download(tmp_path, fake, monkeypatch):
     run = tmp_path / "run"
     run.mkdir()
     entry = "plugins/file-0000/evil.py"
@@ -336,6 +341,23 @@ def test_config_traversal_is_rejected_before_plugin_download(tmp_path, fake):
     with pytest.raises(HubError, match=r"evals\[0\].data.train"):
         download_step(fake, URL, tmp_path / "out", trust_code=True)
     assert not any(row[0] == "download" and row[2].endswith(".py") for row in _calls(fake))
+
+    original_files = fake.files
+    monkeypatch.setattr(fake, "files", lambda *args: original_files(*args) | {
+        "step_00000002/plugins/file-0000/../../escape.py",
+    })
+    with pytest.raises(HubError, match="unsafe file paths"):
+        download_step(fake, URL, tmp_path / "out", trust_code=True)
+    assert not (tmp_path / "out").exists()
+
+    source.write_text(f"LOCAL_FILE = {str(tmp_path / 'private-data')!r}\n")
+    record = json_object(run / "attempts" / "0001.json")
+    record["plugins"][0]["sha256"] = sha256(source)
+    _write(run / "attempts" / "0001.json", record)
+    with pytest.raises(HubError, match="local identifying information|absolute path"):
+        build_bundle(
+            run, {"objective_state": {"model.a": torch.zeros(1)}, "optimizer_step": 2}, bundle,
+        )
 
 
 def test_sigterm_cancels_upload_and_keeps_checkpoint(tmp_path, fake):

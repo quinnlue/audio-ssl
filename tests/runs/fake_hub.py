@@ -14,17 +14,25 @@ from pathlib import Path
 from audiotrainer.hub.transport import Revision
 
 
-def prohibit_network() -> None:
+def prohibit_network(set_attribute=setattr) -> None:
+    def refuse():
+        Path(os.environ["FAKE_HUB_ROOT"], "network-attempt").touch()
+        raise AssertionError("network access is forbidden in Hub tests")
+
     for method in ("connect", "connect_ex"):
         original = getattr(socket.socket, method)
 
         def guarded(self, address, original=original):
             if self.family in {socket.AF_INET, socket.AF_INET6}:
-                Path(os.environ["FAKE_HUB_ROOT"], "network-attempt").touch()
-                raise AssertionError("network access is forbidden in Hub tests")
+                refuse()
             return original(self, address)
 
-        setattr(socket.socket, method, guarded)
+        set_attribute(socket.socket, method, guarded)
+
+    def no_dns(*args, **kwargs):
+        refuse()
+
+    set_attribute(socket, "getaddrinfo", no_dns)
 
 
 class FakeHub:
