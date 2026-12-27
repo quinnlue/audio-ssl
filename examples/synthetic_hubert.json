@@ -1,0 +1,29 @@
+{
+  "name": "run-hubert",
+  "train": {
+    "model": {
+      "d_model": 16,
+      "processor": {
+        "type": "wav2vec2_feature_extractor",
+        "conv_dim": [16, 16, 16, 16, 16, 16, 16],
+        "group_norm_num_groups": 16
+      },
+      "tokenizer": {"type": "none", "_output_dim": 16},
+      "embedding": {"type": "linear", "positional_encoding": {"type": "none"}},
+      "encoder": {"type": "transformer", "mha": {"num_heads": 2}, "mlp": {"d_ff": 32}}
+    },
+    "objective": {
+      "type": "hubert",
+      "teacher": {"encoder_revision": "dba3bb02fda4248b6e082697eee756de8fe8aa8a"},
+      "time_masking": {"mask_prob": 0.5, "mask_length": 2},
+      "final_dim": 16
+    },
+    "trainer": {
+      "optimizer": {"type": "adamw", "lr": 0.001},
+      "scheduler": {"type": "constant"},
+      "batch": {"per_device_batch_size": 2},
+      "loop": {"max_steps": 3}
+    }
+  },
+  "data": {"type": "synthetic", "num_examples": 16, "length": 4800}
+}
