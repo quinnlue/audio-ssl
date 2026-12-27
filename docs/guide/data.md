@@ -254,7 +254,7 @@ realssl check rate.json --smoke none --cpu
 
 <!-- output -->
 ```text
-...data: data.sample_rate=8000, expected train.model.processor.sr=16000
+...rate.json: data.sample_rate=8000, expected train.model.processor.sr=16000
 ```
 
 <!-- run: exit=2 -->

@@ -475,7 +475,7 @@ type='wav_folder' is not registered; available: ...synthetic
 | Message | Fix |
 |---|---|
 | `...type='x' is not registered; available: ...` | List the plugin file in this config's `plugins` |
-| `objective.type='x' does not match any of ...` | The same, for an objective or model part |
+| `train.objective.type='x' must be one of [...]` | The same, for an objective or model part |
 | `Failed to import plugin file ...` | Read the traceback below the message |
 | `module name 'x' is already provided by ...` | Rename your plugin file |
 | `unknown field data.x` | The class has no such annotated field |
