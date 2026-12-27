@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from audiossl.config.run import LoaderConfig
 from audiotrainer.fingerprint import experiment_payload
 from audiotrainer.runs.spec import (
     RunSpecValidationError,
@@ -114,8 +115,85 @@ def test_paths_follow_the_config_and_identity_keeps_them_as_written(root: Path, 
     saved = spec.to_json()
     saved["data"]["train"] = "../data/other"
     (run_dir / "config.json").write_text(json.dumps(saved), encoding="utf-8")
-    with pytest.raises(RunSpecValidationError, match="Delete data.resolved_train"):
+    with pytest.raises(RunSpecValidationError, match="delete data.resolved_train"):
         load_run_spec_from_run_folder(run_dir)
+
+
+def test_scoring_a_run_after_its_data_moved(root: Path) -> None:
+    """The steps in docs/guide/data.md, under "When data moves", as written."""
+    config = _write(root / "configs" / "run.json", max_steps=2)
+    run_dir = root / "runs" / "audio-run"
+    subprocess.run(
+        [sys.executable, "-m", "audiotrainer.runs.worker", str(config), str(run_dir),
+         "--device", "cpu"],
+        env=_env(), timeout=TIMEOUT, check=True,
+    )
+    # Neither new path ends in the path as written.
+    moved = root / "disk2"
+    moved.mkdir()
+    (root / "data" / "train").rename(moved / "tr")
+    (root / "data" / "val").rename(moved / "va")
+
+    def score(name: str, **probe: object) -> tuple[int, dict]:
+        path = root / f"{name}.json"
+        path.write_text(
+            json.dumps({"type": "linear_probe", "name": name, "batch_size": 4, **probe}),
+            encoding="utf-8",
+        )
+        done = _realssl("eval", run_dir, "--eval", path, "--cpu", cwd=root)
+        record = run_dir / "evals" / f"{name}.json"
+        return done.returncode, json.loads(record.read_text(encoding="utf-8"))
+
+    # An eval that names its own data does not need the run's.
+    code, record = score(
+        "own",
+        data={"type": "audio", "train": "disk2/va", "val": "disk2/va",
+              "sample_rate": 16_000, "crop_seconds": 0.05},
+    )
+    assert code == 0, record
+
+    # One that uses the run's data says what is wrong and how to fix it.
+    code, record = score("probe")
+    assert code == 3
+    message = record["error"]["message"]
+    assert "data.train='../data/train'" in message, message
+    assert "set data.train to the new folder and delete data.resolved_train" in message
+
+    saved = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+    # Changing only the written path must not fall back to the old resolved one.
+    stale = json.loads(json.dumps(saved))
+    stale["data"]["train"] = str(moved / "tr")
+    (run_dir / "config.json").write_text(json.dumps(stale), encoding="utf-8")
+    with pytest.raises(RunSpecValidationError, match="delete data.resolved_train"):
+        load_run_spec_from_run_folder(run_dir)
+
+    for split, folder in (("train", "tr"), ("val", "va")):
+        saved["data"][split] = str(moved / folder)
+        del saved["data"][f"resolved_{split}"]
+    (run_dir / "config.json").write_text(json.dumps(saved), encoding="utf-8")
+    code, record = score("probe")
+    assert code == 0, record
+    assert 0.0 <= record["metrics"]["accuracy"] <= 1.0
+
+
+def test_run_folder_loads_without_its_splits_but_a_config_does_not(root: Path) -> None:
+    own = {"type": "linear_probe", "data": {"type": "audio", "train": "../data/val",
+                                            "val": "../data/val", "sample_rate": 16_000,
+                                            "crop_seconds": 0.05}}
+    config = _write(root / "configs" / "run.json", evals=[own])
+    run_dir = root / "runs" / "audio-run"
+    run_dir.mkdir(parents=True)
+    (run_dir / "config.json").write_text(
+        json.dumps(load_run_spec(config).to_json()), encoding="utf-8"
+    )
+    shutil.rmtree(root / "data")
+
+    spec = load_run_spec_from_run_folder(run_dir)
+    with pytest.raises(RunSpecValidationError, match="audiodata.json"):
+        load_run_spec(config)
+    for make, split in ((spec.data.make_train_loader, "train"), (spec.data.make_val_loader, "val")):
+        with pytest.raises(ValueError, match=rf"data.{split}='../data/{split}'.*audiodata.json"):
+            make(spec.train.trainer.batch, LoaderConfig(num_workers=0), generator=torch.Generator())
 
 
 def test_home_paths_are_expanded_where_they_are_used(root: Path, monkeypatch) -> None:
@@ -151,6 +229,18 @@ def test_fingerprint_reads_manifests_not_audio(root: Path) -> None:
             {"crop_seconds": 1.0},
             {"model": c.model(processor=c.kaldi_fbank()), "objective": c.sft_objective(num_classes=2)},
             "data.crop_seconds=1.0 yields 98 Kaldi frames",
+        ),
+        (
+            {"sample_rate": 8_000},
+            {"model": c.wav2vec2_model(), "objective": c.hubert_objective()},
+            "data.sample_rate=8000, expected train.model.processor.sr=16000",
+        ),
+        (
+            {},
+            {"model": c.wav2vec2_model(), "objective": c.hubert_objective(
+                teacher=replace(c.hubert_objective().teacher, target_sample_rate=8_000)
+            )},
+            "data.sample_rate=16000, expected train.objective.teacher.target_sample_rate=8000",
         ),
     ],
 )

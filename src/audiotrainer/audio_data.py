@@ -77,6 +77,22 @@ class LocalAudioSource(DataSource):
         except ValueError as exc:
             raise ValueError(f"{field}={written!r}: {exc}") from exc
 
+    def _open(self, field: str, written: str, path: Path, resolved_field: str) -> Path:
+        """Check a split that is about to be read. A run folder loads without it, so it may be gone."""
+        try:
+            self._check_split(field, written, path)
+        except ValueError as exc:
+            raise ValueError(
+                f"{exc}. If the data moved, set {field} to the new folder and delete {resolved_field}."
+            ) from exc
+        return path
+
+    def _open_split(self, split: str) -> Path | None:
+        path = self._path(split)
+        if path is None:
+            return None
+        return self._open(f"data.{split}", getattr(self, split), path, f"data.resolved_{split}")
+
     def _check_filters(self, field: str, paths: Sequence[Path]) -> None:
         for path in paths:
             try:
@@ -87,7 +103,7 @@ class LocalAudioSource(DataSource):
     def make_val_loader(
         self, batch: BatchConfig, loader: LoaderConfig, *, generator: torch.Generator
     ):
-        path = self._path("val")
+        path = self._open_split("val")
         if path is None:
             return None
         dataset = AudioDataset(path, sample_rate=self.sample_rate, crop_seconds=self.crop_seconds)
@@ -177,7 +193,7 @@ class AudioDataSource(LocalAudioSource):
         rank: int = 0,
         world_size: int = 1,
     ):
-        path = self._path("train")
+        path = self._open_split("train")
         dataset = AudioDataset(
             path,
             sample_rate=self.sample_rate,
@@ -361,8 +377,14 @@ class MixtureDataSource(LocalAudioSource):
         """Read every source and its filters, once per process."""
         if self._splits is None:
             splits = [
-                load_split(self._source_path(i), self._source_filters(i))
-                for i in range(len(self.sources))
+                load_split(
+                    self._open(
+                        f"data.sources[{i}].path", source.path, self._source_path(i),
+                        "data.resolved_sources",
+                    ),
+                    self._source_filters(i),
+                )
+                for i, source in enumerate(self.sources)
             ]
             check_distinct_keys(splits)
             self._splits = splits
@@ -560,7 +582,8 @@ def _resolve_path(
             # Name the top-level field: that is the one to delete.
             raise ValueError(
                 f"data.{resolved_field}={resolved!r} is not an absolute path matching "
-                f"data.{field}={written!r}. Delete data.{resolved_field.partition('[')[0]}."
+                f"data.{field}={written!r}. To use another path, set data.{field} to it "
+                f"and delete data.{resolved_field.partition('[')[0]}."
             )
         return resolved
     if written.startswith("~"):
@@ -569,7 +592,13 @@ def _resolve_path(
     return None if absolute == written else absolute
 
 
-def resolve_eval_data(eval_obj: object, config_dir: Path, processor: object | None = None) -> None:
+def resolve_eval_data(
+    eval_obj: object,
+    config_dir: Path,
+    processor: object | None = None,
+    *,
+    must_exist: bool = True,
+) -> None:
     """Treat an ``audio`` source inside a ``linear_probe`` like the run's own data."""
     from audiotrainer.evals.linear_probe import LinearProbe
 
@@ -584,6 +613,7 @@ def resolve_eval_data(eval_obj: object, config_dir: Path, processor: object | No
     fields = {key: value for key, value in payload.items() if key != "type"}
     source = _build_dataclass(cls, fields, "data", strict_scalars=True)
     source.prepare(config_dir, processor)
-    source.validate()
+    if must_exist:
+        source.validate()
     resolved = {name: getattr(source, name) for name in sorted(cls.operational_fields)}
     eval_obj.data = {**payload, **{key: path for key, path in resolved.items() if path}}

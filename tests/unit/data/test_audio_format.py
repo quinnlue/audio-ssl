@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import struct
 import subprocess
@@ -11,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import soundfile as sf
 from datasets import Audio, Dataset, DatasetInfo, Features, Value, load_from_disk
 
 from audiossl.data import write_dataset
@@ -173,6 +175,87 @@ def test_killed_writer_leaves_no_split(tmp_path: Path) -> None:
     assert not list(tmp_path.glob("*/audiodata.json"))
 
 
+# ------------------------------------------------------------ damaged files
+
+_VBR = {"bitrate_mode": "VARIABLE", "compression_level": 0.5}
+
+
+def _with_id3(payload: bytes, size: int = 300) -> bytes:
+    syncsafe = bytes((size >> shift) & 0x7F for shift in (21, 14, 7, 0))
+    return b"ID3\x03\x00\x00" + syncsafe + bytes(size) + payload
+
+
+def _without_first_frame(payload: bytes) -> bytes:
+    """Drop the Xing/Info frame: the file then states no length at all."""
+    return payload[payload.index(payload[:2], 4) :]
+
+
+def _set_sizes(wav: bytes, *, riff: int | None = None, data: int) -> bytes:
+    out = bytearray(wav)
+    if riff is not None:
+        out[4:8] = riff.to_bytes(4, "little")
+    at = wav.index(b"data") + 4
+    out[at : at + 4] = data.to_bytes(4, "little")
+    return bytes(out)
+
+
+@pytest.mark.parametrize(
+    "fmt, subtype, options, keep",
+    [
+        ("WAV", "PCM_16", {}, 0.5),
+        ("WAV", "PCM_16", {}, 0.999),
+        ("WAV", "IMA_ADPCM", {}, 0.5),
+        ("WAV", "MS_ADPCM", {}, 0.95),
+        ("WAV", "GSM610", {}, 0.5),
+        ("RF64", "PCM_16", {}, 0.5),
+        ("FLAC", "PCM_16", {}, 0.5),
+        ("MP3", None, {}, 0.5),
+        ("MP3", None, {}, 0.95),
+        ("MP3", None, _VBR, 0.5),
+    ],
+)
+def test_a_cut_off_file_is_refused(
+    tmp_path: Path, fmt: str, subtype: str | None, options: dict, keep: float
+) -> None:
+    rate = 8_000 if subtype == "GSM610" else RATE
+    payload = encode(noise(2 * rate), rate, fmt, subtype, **options)
+    write_dataset([{"key": "a/whole", "audio": payload}], tmp_path / "whole")
+    cut = payload[: int(len(payload) * keep)]
+    for name, damaged in [("plain", cut), ("tagged", _with_id3(cut) if fmt == "MP3" else cut)]:
+        with pytest.raises(ValueError, match=r"key 'a/cut': audio must hold"):
+            write_dataset([{"key": "a/cut", "audio": damaged}], tmp_path / name)
+        assert not (tmp_path / name).exists()
+
+
+@pytest.mark.parametrize("rate", [8_000, 16_000, 44_100])
+@pytest.mark.parametrize("options", [{}, _VBR], ids=["cbr", "vbr"])
+def test_complete_mp3_files_are_accepted(tmp_path: Path, rate: int, options: dict) -> None:
+    """Including ones whose frame count libsndfile can only estimate."""
+    long = encode(noise(2 * rate, seed=1), rate, "MP3", **options)
+    short = encode(noise(rate // 20), rate, "MP3", **options)
+    files = [long, short, _with_id3(long), _without_first_frame(long), long + bytes(100)]
+    write_dataset(
+        [{"key": f"a/{i}", "audio": payload} for i, payload in enumerate(files)],
+        tmp_path / "split",
+    )
+    assert check_dataset(tmp_path / "split")["num_examples"] == len(files)
+
+
+def test_wav_sizes_that_lose_no_audio_are_accepted(tmp_path: Path) -> None:
+    wav = encode(noise(1_000), RATE, subtype="PCM_16")
+    files = [
+        _set_sizes(wav, riff=0xFFFFFFFF, data=0xFFFFFFFF),  # written to a pipe
+        _set_sizes(wav, riff=8, data=0),  # never closed
+        _set_sizes(wav, data=2_001),  # one byte more than there is, no whole sample
+        wav + b"LIST\x40\x00\x00\x00cut",  # only trailing metadata is cut
+    ]
+    write_dataset(
+        [{"key": f"a/{i}", "audio": payload} for i, payload in enumerate(files)],
+        tmp_path / "split",
+    )
+    assert check_dataset(tmp_path / "split")["total_seconds"] == pytest.approx(4_000 / RATE)
+
+
 # ------------------------------------------------------------ data check
 
 
@@ -257,6 +340,20 @@ def test_check_names_the_key_and_column(tmp_path: Path, column: str, value, mess
     columns[column][1] = value
     _save(tmp_path / "bad", columns, manifest)
     with pytest.raises(ValueError, match=message):
+        check_dataset(tmp_path / "bad")
+
+
+@pytest.mark.parametrize("fmt", ["WAV", "MP3"])
+def test_check_finds_a_cut_off_clip_stored_with_its_short_length(tmp_path: Path, fmt: str) -> None:
+    columns, manifest = _good(tmp_path)
+    payload = encode(noise(2 * RATE), RATE, fmt)
+    cut = payload[: len(payload) // 2]
+    with sf.SoundFile(io.BytesIO(cut)) as clip:
+        decoded = len(clip.read(clip.frames))
+    columns["audio"][1] = {"bytes": cut, "path": None}
+    columns["duration"][1] = decoded / RATE
+    _save(tmp_path / "bad", columns, manifest)
+    with pytest.raises(ValueError, match=r"key 's/1': audio must hold .*cut off"):
         check_dataset(tmp_path / "bad")
 
 

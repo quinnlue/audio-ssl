@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from audiossl.config import KaldiFbankProcessorConfig, MelSpectrogramProcessorConfig
+from audiossl.config import KaldiFbankProcessorConfig
 from audiossl.modelling.processors.kaldi_fbank import kaldi_frame_parameters
 from audiossl.runtime import derive_seed
 
@@ -37,11 +37,9 @@ def crop_sample_count(sample_rate: int, crop_seconds: float) -> int:
 def validate_audio_processor(processor: object, sample_rate: int, crop_seconds: float) -> None:
     """Check the waveform rate and the uncapped number of Kaldi frames."""
     samples = crop_sample_count(sample_rate, crop_seconds)
-    if isinstance(processor, (MelSpectrogramProcessorConfig, KaldiFbankProcessorConfig)):
-        if sample_rate != processor.sr:
-            raise ValueError(
-                f"data.sample_rate={sample_rate}, expected train.model.processor.sr={processor.sr}"
-            )
+    sr = getattr(processor, "sr", None)
+    if sr is not None and sample_rate != sr:
+        raise ValueError(f"data.sample_rate={sample_rate}, expected train.model.processor.sr={sr}")
     if isinstance(processor, KaldiFbankProcessorConfig):
         window, shift = kaldi_frame_parameters(processor)
         if window <= 0 or shift <= 0:
@@ -55,6 +53,16 @@ def validate_audio_processor(processor: object, sample_rate: int, crop_seconds: 
                 f"data.crop_seconds={crop_seconds!r} yields {frames} Kaldi frames, expected "
                 f"1 to train.model.processor.target_length={processor.target_length}"
             )
+
+
+def validate_audio_teacher(objective: object, sample_rate: int) -> None:
+    """A teacher gets the waveforms as loaded, so a rate it states must be the data's."""
+    rate = getattr(getattr(objective, "teacher", None), "target_sample_rate", None)
+    if rate is not None and rate != sample_rate:
+        raise ValueError(
+            f"data.sample_rate={sample_rate}, "
+            f"expected train.objective.teacher.target_sample_rate={rate}"
+        )
 
 
 def crop_generator(seed: int, epoch: int, index: int) -> torch.Generator:

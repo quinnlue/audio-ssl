@@ -210,7 +210,7 @@ def test_mixture_fingerprint_leaves_out_length_devices_and_paths(root: Path, mon
     saved = spec.to_json()
     saved["data"]["sources"][1]["path"] = "../data/val"
     (run_dir / "config.json").write_text(json.dumps(saved), encoding="utf-8")
-    with pytest.raises(RunSpecValidationError, match="Delete data.resolved_sources"):
+    with pytest.raises(RunSpecValidationError, match="delete data.resolved_sources"):
         load_run_spec_from_run_folder(run_dir)
 
 

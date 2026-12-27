@@ -46,8 +46,11 @@ from `audiossl.data`.
   if you like, `label` and extra columns. It is read once, a few clips at a time.
 - The first row decides the columns. Give `label` to every row or to none, and no extra
   column may be `None` in the first row.
-- `duration`, `sampling_rate` and the hash are computed for you. Every clip is decoded, so
-  a broken file fails here.
+- `duration`, `sampling_rate` and the hash are computed for you. Every clip is decoded, and
+  one that cannot be, or a WAV, FLAC or MP3 that holds less than its header says, fails here
+  and in `data check`. Not every cut-off file can be told apart from a short one: a damaged
+  OGG reports the shorter length itself, and an MP3 without a Xing or Info header or a WAV
+  written to a pipe states no length.
 - With `label_names`, every label must be an index into it.
 - It never writes into a non-empty folder. The split appears only when it is complete; a
   killed write can leave a hidden `.<name>-partial-*` folder beside it, which you can delete.
@@ -86,13 +89,12 @@ write_dataset([row], Path(__file__).parent / "data" / "pcm", decoder="pcm_s16le"
 |---|---|---|
 | `train` | yes | Folder of the training split |
 | `val` | no | Folder of the validation split |
-| `sample_rate` | yes | Rate the model hears. A `melspec` or `kaldi_fbank` processor's `sr` must equal it |
+| `sample_rate` | yes | Rate the model hears. The processor's `sr`, if it has one, must equal it, and so must a HuBERT teacher's `target_sample_rate` |
 | `crop_seconds` | yes | Longest stretch of a clip used at once |
 
 - Relative paths are read from the config file's folder, in eval files too. For those,
   `config.json` in a run folder also records the absolute path as `resolved_train` and
-  `resolved_val`. If the data moves and you want to score that run again, put the new absolute
-  path there.
+  `resolved_val`.
 - Each clip is decoded, mixed to mono, resampled and cropped. Shorter clips are padded and
   masked, not dropped.
 - A training crop's start is random and depends only on the run seed, the epoch and the row,
@@ -109,6 +111,17 @@ write_dataset([row], Path(__file__).parent / "data" / "pcm", decoder="pcm_s16le"
   `content_sha256`, `decoder` and `channels`, plus `sample_rate` and `crop_seconds`. It reads
   only `audiodata.json`.
 - Batches carry `batch.keys`, the keys of the clips in order, for per-clip predictions.
+
+### When data moves
+
+To score a finished run after its data has moved, edit `config.json` in the run folder: set
+`data.train` and `data.val` to the new folders' absolute paths and delete
+`data.resolved_train` and `data.resolved_val`. Then use `realssl eval` as usual. An eval file
+that names its own `data` needs none of this.
+
+A `resolved_` path that does not end in the path as written is refused, so an edited `train`
+never reads the old folder by mistake. The paths as written are part of the run's identity:
+changing `train` in a config you train from makes it a different run.
 
 `content_sha256` is SHA-256 over the rows in order. For each row: the length of the key as
 8 bytes, the key in UTF-8, the length of the audio as 8 bytes, the audio bytes,
@@ -263,5 +276,5 @@ data/missing invalid — data/missing/audiodata.json: manifest must be a readabl
 | `dataset destination must be absent or an empty directory` | Write to a new folder, or delete the old one |
 | `key='...', expected a unique key (duplicate)` | Give every clip its own key |
 | `key='...', expected a stable string shaped <source>/<id>` | Add a source name and a `/` |
-| `key '...': audio must hold decodable ... data` | The file is empty, broken or in another format than `decoder` says |
+| `key '...': audio must hold decodable ... data` | The file is empty, broken, cut off, or in another format than `decoder` says: fix it or leave it out |
 | `content_sha256='...', expected ...` | The files changed after writing: write the split again |
