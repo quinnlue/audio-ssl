@@ -80,7 +80,7 @@ def publish(hub: Hub, cfg: HubConfig, run: Path, checkpoint: Path, target: Path,
                 "set run.hub.repo_id to use another repository"
             )
         return
-    bundle = build_bundle(run, payload, target)
+    bundle = build_bundle(run, payload, target, snapshot=checkpoint.name)
     # Check again at the write boundary. Parent matching protects against a concurrent
     # writer creating/replacing the same step while this process was preparing files.
     current = _visible(hub.revision(cfg.repo_id), cfg)

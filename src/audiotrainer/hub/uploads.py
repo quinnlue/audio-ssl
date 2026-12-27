@@ -28,7 +28,7 @@ _SNAPSHOT = re.compile(r"(?:step|epoch)_[0-9]+\.pt")
 
 def _attempt(
     cfg: HubConfig, run: Path, path: Path, step: str, should_stop: Callable[[], bool],
-    timeout: float | None,
+    deadline: float,
 ) -> tuple[str, str | None]:
     with tempfile.TemporaryDirectory(prefix=".hub-", dir=run) as name:
         work = Path(name)
@@ -43,13 +43,13 @@ def _attempt(
             env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-        deadline = math.inf if timeout is None else time.monotonic() + timeout
         try:
             while process.poll() is None:
                 if should_stop():
                     return "interrupted", "stop requested during checkpoint upload"
                 if time.monotonic() >= deadline:
-                    return "timed out", f"checkpoint upload exceeded {timeout:g} seconds"
+                    limit = cfg.timeout_seconds
+                    return "timed out", f"checkpoint upload exceeded {limit:g} seconds"
                 time.sleep(POLL_SECONDS)
             if process.returncode != 0 or not (work / "outcome.json").is_file():
                 return "failed", "checkpoint upload process exited without a result"
@@ -140,6 +140,8 @@ class HubUploads:
             return label in self._done, should_stop()
         if push:
             print(f"{self.run}: uploading {label}", flush=True)
+        # One limit for all attempts: training waits no longer for one snapshot.
+        deadline = math.inf if push else time.monotonic() + self.cfg.timeout_seconds
         for _ in range(ATTEMPTS):
             if should_stop():
                 state, error = "interrupted", "stop requested before checkpoint upload"
@@ -147,17 +149,16 @@ class HubUploads:
                 entry.update(state="uploading", error=None, attempts=entry["attempts"] + 1)
                 self._write(ledger)
                 try:
-                    state, error = _attempt(
-                        self.cfg, self.run, path, label, should_stop,
-                        None if push else self.cfg.timeout_seconds,
-                    )
+                    state, error = _attempt(self.cfg, self.run, path, label, should_stop, deadline)
+                except subprocess.TimeoutExpired:  # Killing it took too long: no more.
+                    state, error = "timed out", "the upload process did not exit when killed"
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     state, error = "failed", f"checkpoint upload process failed ({type(exc).__name__})"
             timed_out = state == "timed out"
             state = "failed" if timed_out else state
             entry.update(state=state, error=error)
             self._write(ledger)
-            if state != "failed" or timed_out:
+            if state != "failed" or timed_out or time.monotonic() >= deadline:
                 break
         if state == "completed":
             self._done.add(label)

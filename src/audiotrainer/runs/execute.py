@@ -625,6 +625,10 @@ class _StatusCallback(Callback):
         self._previous_seconds = 0.0
 
     @property
+    def attempt(self) -> int:
+        return int(self._status.get("attempt", 0))
+
+    @property
     def training_seconds(self) -> float:
         current = time.monotonic() - self._started if self._started is not None else 0.0
         return self._previous_seconds + current
@@ -912,6 +916,10 @@ def _bind_callbacks(
         raise RuntimeError("run worker expected Checkpoint callback to be attached")
     batches = len(trainer.train_loader)
     interrupt_cb.bind_checkpoint(checkpoint_cb, batches)
+    from audiotrainer.hub.format import snapshot_recorder
+
+    # Also without run.hub: it may be added later, and then push needs to know.
+    checkpoint_cb.bind_snapshot_record(snapshot_recorder(run_dir, status_cb.attempt))
     if run_config.hub is not None:
         from audiotrainer.hub.uploads import HubUploads
 

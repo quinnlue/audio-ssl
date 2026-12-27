@@ -7,6 +7,8 @@ import json
 import math
 import re
 import shutil
+import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -18,12 +20,14 @@ from audiotrainer.runs.files import write_json_atomic
 WEIGHTS = "weights.safetensors"
 CONFIG = "config.json"
 META = "meta.json"
+# In the run folder: which attempt trained the weights of each saved checkpoint.
+SNAPSHOT_ATTEMPTS = "checkpoints/attempts.json"
 _DIGEST = re.compile(r"[a-f0-9]{64}")
 _STEP = re.compile(r"step_[0-9]{8,}")
 _FILE_PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
 # An absolute or home-relative path, as the start of a whole value.
 _LOCAL_PATH = re.compile(r"/|file:|[A-Za-z]:[\\/]|\\\\|~[\w.-]*(?:[/\\]|$)")
-_HOME_FOLDER = re.compile(r"(?:file:)?(?:/+(?:home|Users)/+[^/]+|/+root|[A-Za-z]:[\\/]+Users[\\/]+[^\\/]+)[\\/]*")
+_HOME_FOLDER = re.compile(r"(?:file:)?(?:/+(?:home|Users)/+[^\\/]+|/+root|[A-Za-z]:[\\/]+Users[\\/]+[^\\/]+)[\\/]*")
 
 
 class HubError(ValueError):
@@ -174,6 +178,7 @@ def _placeholder(path: str, scanner: Scanner) -> str:
     if (
         last in {"", ".", ".."} or last.startswith("~") or re.fullmatch("[A-Za-z]:", last)
         or "\x00" in last or scanner.refused(last)
+        or last.casefold() in {scanner.user.casefold(), scanner.host.casefold()}
         or _HOME_FOLDER.fullmatch(path) or path.rstrip("/\\") == scanner.home
     ):
         return REMOVED
@@ -225,8 +230,9 @@ def _portable_config(raw: dict, plugins: list[str], scanner: Scanner, label: str
     return config
 
 
-# A bundle name, the file it came from (None for a copy in the run folder) and its bytes.
-Sources = dict[str, tuple[Path | None, bytes]]
+# A bundle name, the file it came from (None for a copy in the run folder), its bytes and
+# the name under which inputs.json records its hash.
+Sources = dict[str, tuple[Path | None, bytes, str | None]]
 
 
 def _read_sources(
@@ -254,12 +260,14 @@ def _read_sources(
             digest = hashlib.sha256(content).hexdigest()
             if source == main and digest != record.sha256:
                 raise HubError(f"{name} changed since the run loaded it")
+            key = None
             if source.is_relative_to(Path(record.path).parent):
                 relative = source.relative_to(Path(record.path).parent).as_posix()
-                known = inputs.get("code", {}).get(f"{record.module}:{relative}")
+                key = f"{record.module}:{relative}"
+                known = inputs.get("code", {}).get(key)
                 if known and known != digest:
                     raise HubError(f"{name} changed since the run recorded its inputs")
-            files[name] = (source, content)
+            files[name] = (source, content, key)
         if main_name not in files:
             raise HubError("a plugin entry has no portable Python source")
         mains.append(main_name)
@@ -267,7 +275,7 @@ def _read_sources(
 
 
 def _check_sources(files: Sources, scanner: Scanner, *, local_names: bool = False) -> None:
-    for name, (source, content) in files.items():
+    for name, (source, content, _) in files.items():
         label = str(source) if local_names else name
         try:
             found = scanner.source(content)
@@ -292,13 +300,15 @@ def snapshot_plugins(
         return
     mains, files = _read_sources(list(records), list(entries), _inputs(run), Scanner())
     hashes = {}
-    for name, (_, content) in files.items():
+    keys = {}
+    for name, (_, content, key) in files.items():
+        keys[name] = key
         dest = folder / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(content)
         hashes[name] = hashlib.sha256(content).hexdigest()
     # Written last: a copy without it is incomplete and not used.
-    write_json_atomic(folder / "index.json", {"plugins": mains, "files": hashes})
+    write_json_atomic(folder / "index.json", {"plugins": mains, "files": hashes, "keys": keys})
 
 
 def _attempt_copy(folder: Path, count: int) -> tuple[list[str], Sources] | None:
@@ -309,7 +319,7 @@ def _attempt_copy(folder: Path, count: int) -> tuple[list[str], Sources] | None:
             content = (folder / name).read_bytes() if plugin_file(name) else b""
             if not plugin_file(name) or hashlib.sha256(content).hexdigest() != digest:
                 return None
-            files[name] = (None, content)
+            files[name] = (None, content, index["keys"].get(name))
         mains = index["plugins"]
         if len(mains) != count or any(main not in files for main in mains):
             return None
@@ -318,16 +328,88 @@ def _attempt_copy(folder: Path, count: int) -> tuple[list[str], Sources] | None:
     return mains, files
 
 
-def _run_plugins(run: Path, entries: list, scanner: Scanner) -> tuple[list[str], Sources]:
-    """The latest attempt's copy of its plugins, else the original files if unchanged."""
+def snapshot_recorder(run: Path, attempt: int) -> Callable[[int, Path], None] | None:
+    """Note for each checkpoint this attempt writes which attempt's code trained it."""
+    try:
+        record = json_object(run / "attempts" / f"{attempt:04d}.json")
+        resumed = record.get("resumed_from_optimizer_step")
+        if not record.get("plugins"):
+            return None
+    except (OSError, ValueError):
+        return None
+
+    def written(step: int, path: Path) -> None:
+        try:
+            try:
+                known = json_object(run / SNAPSHOT_ATTEMPTS)
+            except (OSError, ValueError):
+                known = {}
+            trained: int | None = attempt
+            if resumed is not None and step <= resumed:  # Loaded here, trained before.
+                trained = next((
+                    entry["attempt"] for entry in known.values() if entry["step"] == step
+                ), None)
+            if trained is None:
+                known.pop(path.name, None)
+            else:
+                known[path.name] = {"step": step, "attempt": trained}
+            write_json_atomic(run / SNAPSHOT_ATTEMPTS, known)
+        except Exception as exc:  # noqa: BLE001 — an upload problem never ends training
+            print(f"Hub upload could not record the attempt ({type(exc).__name__})", file=sys.stderr)
+
+    return written
+
+
+def _recorded_attempt(run: Path, snapshot: str | None, step: int) -> Path | None:
+    """The record of the attempt that trained this checkpoint, if it is known."""
+    try:
+        entry = json_object(run / SNAPSHOT_ATTEMPTS)[snapshot]
+        if entry["step"] != step:
+            return None
+        path = run / "attempts" / f"{entry['attempt']:04d}.json"
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return path if path.is_file() else None
+
+
+def _matching_copy(
+    run: Path, attempts: list[Path], count: int,
+) -> tuple[list[str], Sources] | None:
+    """The latest copy with the hashes in inputs.json, else the latest copy."""
+    copies = [
+        copy for path in attempts
+        if (copy := _attempt_copy(path.with_suffix(".plugins"), count)) is not None
+    ]
+    recorded = _inputs(run).get("code", {})
+    matching = [
+        (mains, files) for mains, files in copies
+        if all(
+            recorded.get(key, digest := hashlib.sha256(content).hexdigest()) == digest
+            for _, content, key in files.values()
+        )
+    ]
+    return (matching or copies or [None])[-1]
+
+
+def _run_plugins(
+    run: Path, entries: list, scanner: Scanner, snapshot: str | None, step: int,
+) -> tuple[list[str], Sources]:
+    """The plugin sources of the attempt that trained the checkpoint.
+
+    From that attempt's copy, else from the original files if they have not changed.
+    """
     if not entries:
         return [], {}
     attempts = sorted((run / "attempts").glob("[0-9][0-9][0-9][0-9].json"))
     if not attempts:
         raise HubError("plugin records are missing from the run's attempts")
-    if (copy := _attempt_copy(attempts[-1].with_suffix(".plugins"), len(entries))) is not None:
+    if (attempt := _recorded_attempt(run, snapshot, step)) is not None:
+        copy = _attempt_copy(attempt.with_suffix(".plugins"), len(entries))
+    else:
+        attempt, copy = attempts[-1], _matching_copy(run, attempts, len(entries))
+    if copy is not None:
         return copy
-    records = [PluginRecord(**value) for value in json_object(attempts[-1])["plugins"]]
+    records = [PluginRecord(**value) for value in json_object(attempt)["plugins"]]
     if len(entries) != len(records) or any(
         entry != record.module if not entry.endswith(".py")
         else (run / entry).resolve() != Path(record.path)
@@ -357,11 +439,16 @@ def _metrics(payload: dict, scanner: Scanner) -> dict:
     }
 
 
-def build_bundle(run: Path, payload: dict, target: Path) -> dict[str, Path]:
+def build_bundle(
+    run: Path, payload: dict, target: Path, snapshot: str | None = None,
+) -> dict[str, Path]:
+    """``snapshot`` is the file name of the checkpoint ``payload`` came from."""
     raw = json_object(run / CONFIG)
     inputs = _inputs(run)
     scanner = Scanner()
-    plugins, sources = _run_plugins(run, raw.get("plugins", []), scanner)
+    plugins, sources = _run_plugins(
+        run, raw.get("plugins", []), scanner, snapshot, checkpoint_step(payload),
+    )
     _check_sources(sources, scanner)
     config = _portable_config(raw, plugins, scanner, CONFIG)
     identity = config.get("identity")
@@ -369,7 +456,7 @@ def build_bundle(run: Path, payload: dict, target: Path) -> dict[str, Path]:
         raise HubError("config.json is missing the recorded run identity")
 
     hashes = {}
-    for name, (_, content) in sources.items():
+    for name, (_, content, _) in sources.items():
         dest = target / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(content)
