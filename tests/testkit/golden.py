@@ -30,6 +30,7 @@ import torch
 GOLDEN_DIR = Path(__file__).resolve().parent.parent / "golden"
 RTOL = 1e-4
 ATOL = 1e-5
+SUM_ATOL = 1e-4
 
 
 def environment() -> dict[str, str]:
@@ -115,7 +116,9 @@ def _compare(expected: Any, actual: Any, *, rtol: float, atol: float, path: str 
             for m in _compare(e, a, rtol=rtol, atol=atol, path=f"{path}[{i}]")
         ]
     if isinstance(expected, float) or isinstance(actual, float):
-        if not math.isclose(float(actual), float(expected), rel_tol=rtol, abs_tol=atol):
+        # Sums can cancel near zero, making small reduction-order differences absolute.
+        abs_tol = max(atol, SUM_ATOL) if path.endswith(".sum") else atol
+        if not math.isclose(float(actual), float(expected), rel_tol=rtol, abs_tol=abs_tol):
             return [f"{path}: {actual!r} != golden {expected!r}"]
         return []
     if expected != actual:
