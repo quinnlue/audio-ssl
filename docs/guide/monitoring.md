@@ -20,7 +20,10 @@ Read `status.json` to see when the worker has handled it.
   an epoch boundary lets the epoch hooks finish before the checkpoint is saved.
 - After training, the worker checks before launching each eval and after the
   eval stage. An eval already running finishes and keeps its result. Remaining
-  evals wait until the run is explicitly resumed. A request written after the
-  worker finishes is handled the next time the run is queued.
+  evals wait until the run is explicitly resumed.
+- A run that already ended as `completed`, `failed` or `evals_failed` keeps its
+  state, error and exit code: there is nothing to stop. The request stays in the
+  folder. It applies if the run is later queued with work to do, such as a
+  `--retry-failed` retry or an eval that is still missing.
 
 Resume a stopped run with `realssl run CONFIG --out runs --resume-stopped`.

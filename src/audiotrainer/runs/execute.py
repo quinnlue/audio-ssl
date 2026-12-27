@@ -422,6 +422,16 @@ def _plan_action(
     raise AssertionError(f"Unhandled run state: {state!r}")
 
 
+def _run_ended(
+    spec: RunSpec, run_dir: Path, status: dict[str, Any] | None, *, retry_failed: bool,
+) -> bool:
+    """Whether the run is over and nothing is left to launch, so there is nothing to stop."""
+    if (status or {}).get("state") not in {"completed", "failed", "evals_failed"}:
+        return False
+    action, _ = _plan_action(spec, run_dir, status, retry_failed=retry_failed)
+    return action in {Action.SKIP, Action.NEEDS_RETRY_FLAG}
+
+
 def inspect_run(
     spec: RunSpec,
     run_dir: Path,
@@ -456,6 +466,11 @@ def inspect_run(
     )
     if prior_state == "stopped" and not resume_stopped:
         return RunPlan(Action.STOPPED, stop_request=request)
+    if (
+        request is not None and not can_resume_request
+        and _run_ended(spec, run_dir, status, retry_failed=retry_failed)
+    ):
+        request = None  # Too late to stop anything; keep the outcome the run already has.
 
     manifest = run_dir / INPUTS_FILENAME
     inputs = None
@@ -542,7 +557,13 @@ def _persist_stopped(
     return stopped
 
 
-def stop_queued_run(spec: RunSpec, run_dir: Path, *, resume_request_id: str | None = None) -> None:
+def stop_queued_run(
+    spec: RunSpec,
+    run_dir: Path,
+    *,
+    resume_request_id: str | None = None,
+    retry_failed: bool = False,
+) -> None:
     """Record a queued stop if a request arrived after the queue was planned."""
     request = read_stop_request(run_dir)
     if request is None or request.id == resume_request_id:
@@ -554,6 +575,8 @@ def stop_queued_run(spec: RunSpec, run_dir: Path, *, resume_request_id: str | No
         request = read_stop_request(run_dir)
         status = _read_status(run_dir) or {}
         if status and status.get("state") not in _RUN_STATES:
+            return
+        if _run_ended(spec, run_dir, status, retry_failed=retry_failed):
             return
         if request is not None and request.id != resume_request_id and (
             status.get("state") != "stopped" or status.get("stop_reason") != request.reason
@@ -949,7 +972,8 @@ def execute_run(
             return loaded, 0
         if resume_stopped and plan.stop_request is not None:
             clear_stop_request(run_dir, plan.stop_request.id)
-        if (request := read_stop_request(run_dir)) is not None:
+        # SKIP only records accepted inputs on a finished run; a stop has nothing to stop.
+        if action != Action.SKIP and (request := read_stop_request(run_dir)) is not None:
             return _persist_stopped(spec, run_dir, request), 0
 
         training_action = action in {Action.START, Action.RESUME}

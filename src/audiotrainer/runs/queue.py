@@ -838,7 +838,7 @@ def run_queue(
             ):
                 _write_pending_run(spec, run_dir)
             elif action == Action.STOPPED:
-                stop_queued_run(spec, run_dir)
+                stop_queued_run(spec, run_dir, retry_failed=retry_failed)
         printer.emit("summary_plan", line=_plan_line(_plan_counts(tuple(plans.values())), len(specs)))
 
         jobs: list[ScheduledJob] = []
@@ -896,10 +896,13 @@ def run_queue(
             request = read_stop_request(job.run_dir)
             if request is None or request.id == resumed_id:
                 return True
-            stop_queued_run(spec_by_name[job.name], job.run_dir, resume_request_id=resumed_id)
+            stop_queued_run(
+                spec_by_name[job.name], job.run_dir,
+                resume_request_id=resumed_id, retry_failed=retry_failed,
+            )
             status = _read_json(job.run_dir / "status.json") or {}
             if status.get("state") != "stopped":
-                return True  # A live worker owns the run and will handle the request.
+                return True  # The run has ended, or a live worker will handle the request.
             last_state[job.name] = "stopped"
             printer.emit("state", name=job.name, state="stopped", reason=status.get("stop_reason"))
             _write_queue_summary(out_dir, specs, slot_by_name, refusals)
@@ -947,7 +950,7 @@ def run_queue(
                 }))
                 continue
             if not _should_launch(plans[spec.name]) and plans[spec.name].action != Action.BUSY:
-                stop_queued_run(spec, run_dir)
+                stop_queued_run(spec, run_dir, retry_failed=retry_failed)
             result = _result_from_run(spec, run_dir)
             if result.state != last_state[spec.name]:
                 printer.emit("state", name=spec.name, state=result.state)

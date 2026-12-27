@@ -430,3 +430,59 @@ def test_helper_symlinked_out_of_the_plugin_folder_is_hashed(tmp_path):
     target.write_text("VALUE = 2\n")
     after = plugin_code_hashes(records, training_only=True)
     assert after[helper] != before[helper]
+
+
+@pytest.mark.parametrize("ended", ["completed", "failed", "evals_failed"])
+def test_stop_after_a_run_ended_leaves_it_alone(tmp_path, monkeypatch, ended):
+    out = tmp_path / "runs"
+    run_dir = out / "ended"
+    cfg = write_config(tmp_path / "config.json", name="ended", max_steps=1)
+    if ended == "evals_failed":
+        plugin = tmp_path / "issue14_raising_eval.py"
+        plugin.write_text(
+            "from audiotrainer.evals import Eval, register_eval\n"
+            "@register_eval('issue14_raises')\n"
+            "class Raises(Eval):\n"
+            "    def run(self, model, ctx):\n"
+            "        raise RuntimeError('broken eval')\n"
+        )
+        _update(cfg, plugins=[plugin.name], evals=[{"type": "issue14_raises", "name": "score"}])
+    with monkeypatch.context() as patch:
+        if ended == "failed":
+            def broken(*args, **kwargs):
+                raise RuntimeError("broken trainer")
+            patch.setattr(execute, "_build_trainer", broken)
+        _run(cfg, run_dir)
+    assert _read(run_dir / "status.json")["state"] == ended
+    request_stop(run_dir, "too late")
+    before = _snapshot(run_dir)
+    expected = 0 if ended == "completed" else 1
+    spec = load_run_spec(cfg)
+
+    # Both the queue and a lone worker, including a request that lands after planning.
+    queue.stop_queued_run(spec, run_dir)
+    assert plan_run(spec, run_dir) == (
+        Action.SKIP if ended == "completed" else Action.NEEDS_RETRY_FLAG
+    )
+    assert main(["run", str(cfg), "--out", str(out), "--cpu"]) == expected
+    result, code = _run(cfg, run_dir)
+    assert result.state == ended and code == {"completed": 0, "failed": 1, "evals_failed": 3}[ended]
+    after = _snapshot(run_dir)
+    after.pop(Path("run.lock"), None)
+    before.pop(Path("run.lock"), None)
+    assert after == before
+
+    if ended == "completed":
+        # Nothing left to launch even when the operator records new inputs.
+        _update(run_dir / "inputs.json", data_fingerprint="older")
+        result, code = _run(cfg, run_dir, accept_stale=True)
+        assert code == 0 and result.state == "completed"
+        assert _read(run_dir / "status.json")["state"] == "completed"
+        # A missing eval is work the request still prevents.
+        plugin = _score_plugin(tmp_path / "issue14_late_eval.py")
+        _update(cfg, plugins=[plugin.name], evals=[{"type": "controlled_stop_score", "name": "new"}])
+        assert plan_run(load_run_spec(cfg), run_dir) == Action.STOPPED
+    else:
+        assert inspect_run(spec, run_dir, retry_failed=True).action == Action.STOPPED
+        assert main(["run", str(cfg), "--out", str(out), "--cpu", "--retry-failed"]) == 0
+        assert _read(run_dir / "status.json")["state"] == "stopped"
