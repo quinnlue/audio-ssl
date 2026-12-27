@@ -503,10 +503,11 @@ def inspect_run(
         return RunPlan(Action.STOPPED, stop_request=request)
 
     action, error = _plan_action(spec, run_dir, status, retry_failed=retry_failed)
-    # Only a run that starts or resumes needs the initial weights.
+    # A finished run can be accepted without its initial weights; a start or resume cannot.
+    # A folder already recorded without them (it had no inputs.json) carries on as before.
     if (
-        inputs is not None and inputs["init_checkpoint_sha256"] == ""
-        and action in {Action.START, Action.RESUME} and not trained_nothing
+        "init_from.checkpoint" in changes and inputs["init_checkpoint_sha256"] == ""
+        and action in {Action.START, Action.RESUME}
     ):
         return RunPlan(Action.STALE, changes=changes, error=(
             f"{spec.init_from.source_label}: the init_from.checkpoint file is unreadable: "
@@ -1001,7 +1002,9 @@ def execute_run(
             inputs = capture_inputs(spec)
         if inputs is not None:
             data_fingerprint = inputs["data_fingerprint"]
-            if training_action and inputs["init_checkpoint_sha256"] == "":
+            # Resuming from last.pt does not read the initial weights.
+            needs_init = training_action and not (action == Action.RESUME and last_ckpt.exists())
+            if needs_init and inputs["init_checkpoint_sha256"] == "":
                 init = spec.init_from
                 path = init.path  # Raises its own error for a path that cannot be resolved.
                 raise ValueError(

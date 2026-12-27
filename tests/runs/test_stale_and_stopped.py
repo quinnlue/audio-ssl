@@ -535,6 +535,15 @@ def test_deleted_init_checkpoint_can_be_accepted_for_a_finished_run(tmp_path, mo
     seed.write_bytes(saved + b"different")
     assert plan_run(spec, finished) == Action.STALE
 
+    # A folder from before inputs.json resumes from last.pt as it used to, repeatedly.
+    seed.unlink()
+    (interrupted / "inputs.json").unlink()
+    with monkeypatch.context() as patch:
+        patch.setattr(execute._InterruptCallback, "on_optimizer_step", interrupt)
+        assert _run(cfg, interrupted)[1] == 4
+    result, code = _run(cfg, interrupted)
+    assert code == 0 and result.optimizer_steps == 4, result
+
 
 def test_identical_code_in_another_checkout_is_not_stale(tmp_path):
     out = tmp_path / "runs"
