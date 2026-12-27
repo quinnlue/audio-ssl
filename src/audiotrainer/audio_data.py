@@ -156,10 +156,8 @@ def _resolve_split(
 
 
 def resolve_eval_data(eval_obj: object, config_dir: Path, processor: object | None = None) -> None:
-    """Treat an ``audio`` source inside a ``linear_probe`` like the run's own data."""
-    from audiotrainer.evals.linear_probe import LinearProbe
-
-    if not isinstance(eval_obj, LinearProbe):
+    """Treat an ``audio`` source in an eval's ``data`` field like the run's own data."""
+    if not getattr(eval_obj, "resolve_data", False):
         return
     payload = eval_obj.data
     if not isinstance(payload, dict) or payload.get("type") != "audio":

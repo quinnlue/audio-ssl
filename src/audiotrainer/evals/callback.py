@@ -1,169 +1,258 @@
-"""In-training eval callback.
-
-Each run deep-copies the live student model, so the trainer needs memory for a
-second copy of the weights while the eval executes.
-"""
+"""Run evals during training, each in its own process on ``last.pt``."""
 
 from __future__ import annotations
 
-import copy
 import json
-import logging
-import os
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, ClassVar
 
 import torch
-from audiossl.distributed import broadcast_object, is_main
-from audiossl.runtime import derive_seed
 
 from audiotrainer.callbacks.callback import Callback
-from audiotrainer.evals.context import EvalContext
-from audiotrainer.evals.metrics import normalize_eval_metrics
-from audiotrainer.evals.rng import isolate_random_state
-from audiotrainer.evals.weights import load_eval_weights
-from audiotrainer.runs.spec import EvalRequest
+from audiotrainer.callbacks.checkpoint import Checkpoint
+from audiotrainer.evals.records import (
+    describe,
+    read_step_row,
+    result_key,
+    step_row,
+    stored_record,
+    write_result,
+    write_step_row,
+)
+from audiotrainer.evals.runner import checkpoint_meta, score_requests
+from audiotrainer.main_only import run_on_main
+from audiotrainer.runs.spec import EvalRequest, RunSpec
 from audiotrainer.state import TrainerState
 
-logger = logging.getLogger(__name__)
 
+class InTrainingEvals(Callback):
+    """Run every eval with ``every_n_steps`` when it is due, and once when training ends.
 
-def _append_jsonl(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(payload, sort_keys=True, default=str) + "\n"
-    with path.open("a", encoding="utf-8") as fp:
-        fp.write(line)
-        fp.flush()
-        os.fsync(fp.fileno())
-
-
-class InTrainingEvalCallback(Callback):
-    """Run one eval every ``every_n_steps`` and at train end.
-
-    The eval receives ``copy.deepcopy`` of the live student model. That needs
-    memory for a second copy of the weights for the duration of ``run``.
-    Random state is isolated so the eval cannot change training. Failures are
-    logged and recorded; training continues.
+    Training pauses at a point that ``last.pt`` describes completely: after the
+    optimizer step's callbacks, or after the epoch's hooks when the step ends an
+    epoch. Rank 0 runs the evals while the other ranks wait outside any collective.
+    A line in ``evals/<name>.steps.jsonl`` marks an eval as done for its step, so a
+    resumed run knows what is missing. At the last step the same result is also
+    the final one, ``evals/<name>.json``.
     """
 
-    phase: ClassVar = "evaluate"
+    phase: ClassVar = "eval"
+    name: ClassVar[str] = "InTrainingEvals"
 
     def __init__(
         self,
-        request: EvalRequest,
+        requests: Sequence[EvalRequest],
         *,
+        spec: RunSpec,
         run_dir: str | Path,
-        train_config: Any,
         device: torch.device | str,
     ) -> None:
         super().__init__()
-        if request.every_n_steps is None:
-            raise ValueError("InTrainingEvalCallback requires every_n_steps")
-        self.request = request
-        self.run_dir = Path(run_dir)
-        self.train_config = train_config
-        self.device = torch.device(device)
-        self._last_step: int | None = None
-        self.name = f"InTrainingEval:{request.name}"
+        self._requests = [request for request in requests if request.every_n_steps is not None]
+        self._spec = spec
+        self._run_dir = Path(run_dir).resolve()
+        self._device = torch.device(device)
+        self._due: list[EvalRequest] = []
+        self._records: dict[str, dict[str, Any]] = {}
+        self._first_epoch = True
+
+    def bind(
+        self,
+        *,
+        checkpoint: Checkpoint,
+        batches_per_epoch: int,
+        stop_requested: Callable[[], bool],
+        stop: Callable[[TrainerState, bool], None],
+        on_status: Callable[[TrainerState, str | None], None],
+    ) -> None:
+        """Connect the parts of the run that exist only once the trainer is built.
+
+        ``stop_requested`` looks for a stop on this rank. ``stop(state, save)`` ends
+        the run on all of them.
+        """
+        self._checkpoint = checkpoint
+        self._batches_per_epoch = batches_per_epoch
+        self._stop_requested = stop_requested
+        self._stop = stop
+        self._on_status = on_status
+
+    def on_train_epoch_start(self, state: TrainerState) -> None:
+        first, self._first_epoch = self._first_epoch, False
+        if not first or state.optimizer_step == 0:
+            return
+        # Resumed from last.pt: its step may have evals that never ran.
+        due = self._due_at(state.optimizer_step)
+        epoch = state.epoch
+        if self._ends_epoch(state):
+            state.epoch -= 1  # The loop has moved on to the epoch after the checkpoint's.
+        try:
+            self._run(state, due, resumed=True)
+        finally:
+            state.epoch = epoch
 
     def on_optimizer_step(self, state: TrainerState, ctx) -> None:
         del ctx
-        step = state.optimizer_step
-        every = self.request.every_n_steps
-        if every is None or step <= 0 or step == self._last_step:
-            return
-        if step % every == 0:
-            self._run_eval(state)
+        self._due = self._due_at(state.optimizer_step)
+
+    def on_train_batch_end(self, state: TrainerState, batch, output) -> None:
+        del batch, output
+        # The last step's evals wait for on_train_end, to run once.
+        if self._due and not self._ends_epoch(state) and not self._reached_max_steps(state):
+            self._run_due(state)
+
+    def on_train_epoch_end(self, state: TrainerState) -> None:
+        max_epochs = state.train_config.trainer.loop.max_epochs
+        last_epoch = max_epochs is not None and state.epoch + 1 >= max_epochs
+        if self._due and not last_epoch and not self._reached_max_steps(state):
+            self._run_due(state)
 
     def on_train_end(self, state: TrainerState) -> None:
-        if state.optimizer_step == self._last_step:
+        self._due = []
+        if state.optimizer_step > 0:
+            self._run(state, self._requests, final=True, resumed=self._first_epoch)
+
+    def _due_at(self, step: int) -> list[EvalRequest]:
+        return [request for request in self._requests if step % request.every_n_steps == 0]
+
+    def _ends_epoch(self, state: TrainerState) -> bool:
+        return state.global_step % self._batches_per_epoch == 0
+
+    @staticmethod
+    def _reached_max_steps(state: TrainerState) -> bool:
+        max_steps = state.train_config.trainer.loop.max_steps
+        return max_steps is not None and state.optimizer_step >= max_steps
+
+    def _run_due(self, state: TrainerState) -> None:
+        due, self._due = self._due, []
+        self._run(state, due)
+
+    def _run(
+        self,
+        state: TrainerState,
+        requests: Sequence[EvalRequest],
+        *,
+        final: bool = False,
+        resumed: bool = False,
+    ) -> None:
+        if not requests:
             return
-        self._run_eval(state)
-
-    def _run_eval(self, state: TrainerState) -> None:
-        self.emit("validation_start")
-        payload: dict[str, Any]
-        if is_main():
-            seed = derive_seed(state.applied_runtime.seed, self.request.name)
-            metrics: dict[str, float] = {}
-            error: dict[str, Any] | None = None
-            model_copy = None
-            try:
-                with isolate_random_state(seed=seed):
-                    model_copy = copy.deepcopy(state.model)
-                    objective_state = state.objective.state_dict()
-                    if self.request.weights == "teacher":
-                        load_eval_weights(
-                            model_copy, {"objective_state": objective_state},
-                            weights="teacher", checkpoint_path=self.run_dir,
-                        )
-                    ctx = EvalContext(
-                        device=self.device,
-                        seed=seed,
-                        out_dir=self.run_dir / "evals" / self.request.name,
-                        run_dir=self.run_dir,
-                        optimizer_step=state.optimizer_step,
-                        train_config=self.train_config,
-                        objective_state=objective_state,
-                    )
-                    raw = self.request.eval.run(model_copy, ctx)
-                produced = normalize_eval_metrics(raw)
-                metrics = {
-                    f"val/{self.request.name}/{key}": value
-                    for key, value in produced.items()
-                }
-            except (Exception, SystemExit) as exc:  # noqa: BLE001 — training must continue
-                logger.exception("in-training eval %s failed", self.request.name)
-                error = {"type": type(exc).__name__, "message": str(exc)}
-            finally:
-                del model_copy
-            row = {
-                "optimizer_step": state.optimizer_step,
-                "metrics": {
-                    key.split("/", 2)[-1]: value for key, value in metrics.items()
-                },
-                "state": "completed" if error is None and metrics else "failed",
-                "error": error,
-            }
-            payload = {"metrics": metrics, "row": row}
-        else:
-            payload = {"metrics": {}, "row": None}
-        payload = broadcast_object(payload)
-        metrics = dict(payload.get("metrics") or {})
-        if metrics:
-            state.last_produced_val_metrics = dict(metrics)
-            merged = dict(state.last_val_metrics)
-            merged.update(metrics)
-            state.last_val_metrics = merged
-        else:
-            state.last_produced_val_metrics = {}
-        row = payload.get("row")
-        if is_main() and row is not None:
-            _append_jsonl(self.run_dir / "evals" / f"{self.request.name}.steps.jsonl", row)
-        self._last_step = state.optimizer_step
-        self.emit("validation_end")
-
-    def state_dict(self) -> dict[str, Any]:
-        return {"last_step": self._last_step}
-
-    def load_state_dict(self, state: dict[str, Any]) -> None:
-        self._last_step = state.get("last_step")
-
-
-def in_training_callbacks(
-    requests: tuple[EvalRequest, ...] | list[EvalRequest],
-    *,
-    run_dir: str | Path,
-    train_config: Any,
-    device: torch.device | str,
-) -> list[InTrainingEvalCallback]:
-    return [
-        InTrainingEvalCallback(
-            request, run_dir=run_dir, train_config=train_config, device=device
+        if not resumed:
+            self._checkpoint.ensure_last(state)
+        outcome = run_on_main(
+            lambda should_stop: self._evaluate(state, requests, final, resumed, should_stop),
+            directory=self._run_dir,
+            stop_requested=self._stop_requested,
         )
-        for request in requests
-        if request.every_n_steps is not None
-    ]
+        for name, metrics, logged in outcome["results"]:
+            self.emit("validation_start")
+            produced = {f"val/{name}/{key}": value for key, value in metrics.items()}
+            state.last_produced_val_metrics = produced
+            state.last_val_metrics = {**state.last_val_metrics, **produced}
+            if logged:
+                # Logged before the restart, but best.pt's bookkeeping came after last.pt.
+                self._checkpoint.on_validation_end(state)
+            else:
+                self.emit("validation_end")
+        if outcome["stopped"]:
+            self._stop(state, not resumed)  # A resumed run's last.pt is this very step.
+
+    def _evaluate(
+        self,
+        state: TrainerState,
+        requests: Sequence[EvalRequest],
+        final: bool,
+        resumed: bool,
+        should_stop: Callable[[], bool],
+    ) -> dict[str, Any]:
+        """Rank 0: get a step-log line for every request, running the evals that lack one."""
+        step = state.optimizer_step
+        path = self._run_dir / "checkpoints" / "last.pt"
+        checkpoint = checkpoint_meta(self._run_dir, path, step)
+        rows: dict[str, dict[str, Any]] = {}
+        todo = []
+        for request in requests:
+            row = self._finished_row(request, checkpoint, final, resumed)
+            if row is None:
+                todo.append(request)
+            else:
+                rows[request.name] = row
+        already_logged = self._logged_names(step) if resumed else set()
+
+        def save(request: EvalRequest, record: dict[str, Any]) -> None:
+            if final:
+                write_result(self._run_dir, record)
+            rows[request.name] = step_row(record)
+            write_step_row(self._run_dir, request.name, rows[request.name])
+            already_logged.discard(request.name)
+            self._records[request.name] = record
+
+        current: list[str | None] = [None]
+
+        def start(request: EvalRequest) -> None:
+            current[0] = request.name
+            self._on_status(state, request.name)
+
+        try:
+            done = score_requests(
+                todo, spec=self._spec, plugins=self._spec.plugin_entries, run_dir=self._run_dir,
+                checkpoint_path=path, checkpoint=checkpoint, device=self._device, on_record=save,
+                on_start=start, on_wait=lambda: self._on_status(state, current[0]),
+                should_stop=should_stop,
+            )
+        finally:
+            if todo:
+                self._on_status(state, None)
+        return {
+            "results": [
+                (request.name, rows[request.name]["metrics"], request.name in already_logged)
+                for request in requests if request.name in rows
+            ],
+            "stopped": not done,
+        }
+
+    def _finished_row(
+        self, request: EvalRequest, checkpoint: dict[str, Any], final: bool, resumed: bool,
+    ) -> dict[str, Any] | None:
+        """This step's line, if the eval has already run at it and nothing has changed since."""
+        record = self._records.get(request.name)
+        if record is not None and record["checkpoint"] == checkpoint:
+            if final:
+                write_result(self._run_dir, record)
+            return step_row(record)
+        if not resumed:
+            return None
+        if final:
+            record = stored_record(self._run_dir, request, checkpoint, reuse_failed=True)
+            if record is None:
+                return None
+            row = {**step_row(record), "result_key": result_key(describe(request))}
+            write_step_row(self._run_dir, request.name, row)
+            return row
+        row = read_step_row(self._run_dir, request.name, checkpoint["optimizer_step"])
+        if row is None or row.get("state") not in {"completed", "failed"}:
+            return None
+        if "result_key" in row and row["result_key"] != result_key(describe(request)):
+            return None
+        return row
+
+    def _logged_names(self, step: int) -> set[str]:
+        """Evals whose metrics for ``step`` are already in ``metrics.jsonl``."""
+        names = set()
+        try:
+            lines = (self._run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            return names
+        for line in lines:
+            if '"validation"' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("event") == "validation" and row.get("optimizer_step") == step:
+                names.update(key.split("/")[1] for key in row if key.count("/") >= 2)
+        return names
 
 
-__all__ = ["InTrainingEvalCallback", "in_training_callbacks"]
+__all__ = ["InTrainingEvals"]

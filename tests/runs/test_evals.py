@@ -162,7 +162,7 @@ def test_plugin_eval_from_run_config_and_realssl_eval(tmp_path: Path) -> None:
     assert _worker(cfg, run_dir) == 0
     result = json.loads((run_dir / "result.json").read_text(encoding="utf-8"))
     assert result["evals"]["outside"]["metrics"]["score"] == 0.25
-    assert (run_dir / "evals" / "outside" / "note.txt").read_text(encoding="utf-8") == "ok"
+    assert (run_dir / "evals" / "outside" / "step_00000004" / "note.txt").read_text(encoding="utf-8") == "ok"
 
     eval_file = tmp_path / "eval.json"
     eval_file.write_text(

@@ -73,9 +73,22 @@ def checkpoint_step(payload: dict[str, Any]) -> int:
         return 0
 
 
+def read_checkpoint_step(path: Path) -> int:
+    """The optimizer step of a checkpoint, without reading its tensors into memory."""
+
+    if path.suffix == ".safetensors":
+        return 0
+    try:
+        payload = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    except RuntimeError:  # Not a zip file, so it cannot be mapped.
+        payload = load_checkpoint_payload(path)
+    return checkpoint_step(payload)
+
+
 __all__ = [
     "build_model",
     "checkpoint_step",
     "load_checkpoint_payload",
     "load_eval_weights",
+    "read_checkpoint_step",
 ]

@@ -258,21 +258,13 @@ def _smoke_evals(spec: RunSpec, run_dir: Path, device: torch.device) -> None:
         return
     from audiotrainer.evals.runner import evals_failed, run_evals_on_folder
 
-    summaries = run_evals_on_folder(
-        run_dir,
-        spec.evals,
-        device=device,
-        checkpoint="last",
-        smoke=True,
-        spec=spec,
-    )
+    summaries, _ = run_evals_on_folder(run_dir, spec.evals, device=device, smoke=True, spec=spec)
     if evals_failed(summaries, spec.evals):
-        names = [
-            name
-            for name, entry in summaries.items()
-            if (entry or {}).get("state") != "completed"
+        problems = [
+            f"{name} ({entry['error']['type']}: {entry['error']['message']})"
+            for name, entry in summaries.items() if entry["state"] != "completed"
         ]
-        raise RuntimeError(f"smoke eval failed: {', '.join(names) or 'unknown'}")
+        raise RuntimeError(f"smoke eval failed: {', '.join(problems)}")
 
 
 def _print_check(reports: Sequence[CheckReport], *, json_output: bool) -> None:

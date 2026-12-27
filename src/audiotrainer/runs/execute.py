@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import traceback
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
@@ -30,6 +31,7 @@ from audiossl.runtime import configure_runtime
 
 from audiotrainer.build import build_trainer
 from audiotrainer.callbacks import Callback, Checkpoint
+from audiotrainer.evals.launch import clear_work_folders
 from audiotrainer.fingerprint import config_fingerprint
 from audiotrainer.runs.ddp import (
     assert_devices_available,
@@ -55,7 +57,13 @@ from audiotrainer.runs.inputs import (
     input_changes,
 )
 from audiotrainer.runs.stop import StopRequest, clear_stop_request, read_stop_request
-from audiotrainer.runs.spec import InitFromCheckpoint, InitFromPretrained, RunSpec, run_identity
+from audiotrainer.runs.spec import (
+    InitFromCheckpoint,
+    InitFromPretrained,
+    RunSpec,
+    run_identity,
+    with_device as _with_device,
+)
 from audiotrainer.state import TrainerState
 from audiotrainer.step import StepContext
 from audiotrainer.trainer import CooperativeTrainingStop, _run_file_logging
@@ -199,44 +207,19 @@ def _completed_eval_result_exists(run_dir: Path, name: str) -> bool:
 def _eval_results_missing(spec: RunSpec, run_dir: Path) -> bool:
     if not spec.evals:
         return False
-    from audiotrainer.evals.runner import (
-        eval_params,
-        existing_eval_matches,
-        resolve_checkpoint,
-    )
-    from audiotrainer.evals.source import eval_source_record
-    from audiotrainer.evals.weights import checkpoint_step, load_checkpoint_payload
+    from audiotrainer.evals.records import stored_record
+    from audiotrainer.evals.runner import checkpoint_meta, resolve_checkpoint
 
     ckpt = resolve_checkpoint(run_dir, "last")
-    if ckpt is None:
-        return any(
-            not _completed_eval_result_exists(run_dir, request.name) for request in spec.evals
-        )
     try:
-        payload = load_checkpoint_payload(ckpt)
-    except Exception:
+        meta = None if ckpt is None else checkpoint_meta(run_dir, ckpt)
+    except Exception:  # noqa: BLE001 — an unreadable checkpoint cannot be compared
+        meta = None
+    if meta is None:
         return any(
             not _completed_eval_result_exists(run_dir, request.name) for request in spec.evals
         )
-    checkpoint_meta = {
-        "path": "checkpoints/last.pt" if (run_dir / "checkpoints" / "last.pt").is_file()
-        else "checkpoints/model.safetensors",
-        "optimizer_step": checkpoint_step(payload),
-    }
-    for request in spec.evals:
-        path = run_dir / "evals" / f"{request.name}.json"
-        source = eval_source_record(request.eval)
-        if not existing_eval_matches(
-            path,
-            params=eval_params(request.eval),
-            source_sha256=source["sha256"],
-            weights=request.weights,
-            checkpoint=checkpoint_meta,
-        ):
-            return True
-    return False
-
-
+    return any(stored_record(run_dir, request, meta) is None for request in spec.evals)
 
 
 def _assert_identity(spec: RunSpec, run_dir: Path) -> None:
@@ -661,6 +644,11 @@ class _StatusCallback(Callback):
         self._status["optimizer_step"] = state.optimizer_step
         write_json_atomic(self._run_dir / "status.json", self._status)
 
+    def show_eval(self, state: TrainerState, name: str | None) -> None:
+        """Name the eval that training waits for, and keep the status fresh meanwhile."""
+        self._status["current_eval"] = name
+        self._touch(state, force=True)
+
     def on_train_start(self, state: TrainerState) -> None:
         self._started = time.monotonic()
         self._touch(state, force=True)
@@ -706,25 +694,28 @@ class _InterruptCallback(Callback):
     def on_train_epoch_end(self, state: TrainerState) -> None:
         self._stop_if_requested(state)
 
-    def _stop_if_requested(self, state: TrainerState, *, defer: bool = False) -> None:
+    def requested(self) -> bool:
+        """Whether this rank knows of a stop. Not collective."""
         if is_main() and self._request is None and self._run_dir is not None:
             self._request = read_stop_request(self._run_dir)
-        requested = all_reduce_any(self._stop.requested or self._request is not None)
+        return self._stop.requested or self._request is not None
+
+    def _stop_if_requested(self, state: TrainerState, *, defer: bool = False) -> None:
+        requested = all_reduce_any(self.requested())
         # Finish the epoch hooks and epoch validation before saving the resume cursor.
-        if not requested or defer:
-            return
+        if requested and not defer:
+            self.stop(state)
+
+    def stop(self, state: TrainerState, save: bool = True) -> None:
+        """Save, unless told that ``last.pt`` is good, and end the run on every rank."""
         deliberate = all_reduce_any(self._request is not None)
         if self._checkpoint is None:
             raise RuntimeError("RunInterrupt callback is missing its Checkpoint binding")
-        self._checkpoint.write_last(state)
+        if save:
+            self._checkpoint.ensure_last(state)
         if deliberate:
             raise RunStopped(self._request)
         raise RunInterrupted("stopped by signal")
-
-
-def _with_device(train: AudioSSLTrainingConfig, device: torch.device) -> AudioSSLTrainingConfig:
-    model = replace(train.model, runtime=replace(train.model.runtime, device=str(device)))
-    return replace(train, model=model)
 
 
 def _build_trainer(
@@ -832,14 +823,33 @@ def _release_trainer_for_evals(
     trainer.callbacks.clear()
 
 
-def _in_training_eval_callbacks(spec, run_dir, train_config, device):
-    if not spec.evals:
+def _in_training_evals(spec: RunSpec, run_dir: Path, device: torch.device) -> list[Callback]:
+    if all(request.every_n_steps is None for request in spec.evals):
         return []
-    from audiotrainer.evals.callback import in_training_callbacks
+    from audiotrainer.evals.callback import InTrainingEvals
 
-    return in_training_callbacks(
-        spec.evals, run_dir=run_dir, train_config=train_config, device=device
-    )
+    return [InTrainingEvals(spec.evals, spec=spec, run_dir=run_dir, device=device)]
+
+
+def _bind_callbacks(
+    trainer: Any, interrupt_cb: _InterruptCallback, status_cb: _StatusCallback,
+) -> Checkpoint:
+    """Connect the run's callbacks to the checkpoint writer of the built trainer."""
+    from audiotrainer.evals.callback import InTrainingEvals
+
+    checkpoint_cb = next((cb for cb in trainer.callbacks if isinstance(cb, Checkpoint)), None)
+    if checkpoint_cb is None:
+        raise RuntimeError("run worker expected Checkpoint callback to be attached")
+    batches = len(trainer.train_loader)
+    interrupt_cb.bind_checkpoint(checkpoint_cb, batches)
+    for callback in trainer.callbacks:
+        if isinstance(callback, InTrainingEvals):
+            callback.bind(
+                checkpoint=checkpoint_cb, batches_per_epoch=batches,
+                stop_requested=interrupt_cb.requested, stop=interrupt_cb.stop,
+                on_status=status_cb.show_eval,
+            )
+    return checkpoint_cb
 
 
 def run_eval_stage(
@@ -848,7 +858,15 @@ def run_eval_stage(
     result: RunResult,
     *,
     device: str | torch.device | None = None,
+    stop_requested: Callable[[], bool] = lambda: False,
+    retry_failed: bool = False,
 ) -> RunResult:
+    """Run the evals that have no result for the final checkpoint yet.
+
+    Evals that also ran during training already have one, so they do not run again.
+    A failed result is kept too, unless ``retry_failed``. The state is ``stopped`` or
+    ``interrupted`` when a request or a signal ended the stage early.
+    """
     if read_stop_request(run_dir) is not None:
         return replace(result, state="stopped")
     if not spec.evals:
@@ -857,19 +875,29 @@ def run_eval_stage(
 
     status = _read_status(run_dir) or {}
     status["state"] = "evaluating"
-    status["updated_at"] = _utc_now()
-    write_json_atomic(run_dir / "status.json", status)
-    summaries = run_evals_on_folder(
+
+    def show(name: str | None) -> None:
+        status["current_eval"] = name
+        status["updated_at"] = _utc_now()
+        write_json_atomic(run_dir / "status.json", status)
+
+    show(None)
+    summaries, done = run_evals_on_folder(
         run_dir,
         spec.evals,
         device=device if device is not None else spec.train.model.runtime.device,
         checkpoint="last",
         spec=spec,
-        status=status,
-        should_stop=lambda: read_stop_request(run_dir) is not None,
+        reuse_failed=not retry_failed,
+        log_steps=True,
+        on_status=show,
+        should_stop=lambda: stop_requested() or read_stop_request(run_dir) is not None,
     )
+    evals = {**result.evals, **summaries}
     if read_stop_request(run_dir) is not None:
-        return replace(result, state="stopped", evals=summaries)
+        return replace(result, state="stopped", evals=evals)
+    if not done:
+        return replace(result, state="interrupted", evals=evals)
     failed = evals_failed(summaries, spec.evals)
     state = "evals_failed" if failed else "completed"
     error = None
@@ -880,7 +908,7 @@ def run_eval_stage(
             "traceback_tail": "",
             "log": "stdout.log",
         }
-    return replace(result, state=state, evals=summaries, error=error, stop_reason=None)
+    return replace(result, state=state, evals=evals, error=error, stop_reason=None)
 
 
 def execute_run(
@@ -1006,6 +1034,7 @@ def execute_run(
         if action == Action.SKIP:
             return RunResult.load(run_dir), 0
 
+        clear_work_folders(run_dir)
         log_cm = _run_file_logging(run_dir)
         log_cm.__enter__()
 
@@ -1128,9 +1157,7 @@ def execute_run(
                         extra_callbacks=[
                             status_cb,
                             interrupt_cb,
-                            *_in_training_eval_callbacks(
-                                spec, run_dir, train_config, device_obj
-                            ),
+                            *_in_training_evals(spec, run_dir, device_obj),
                         ],
                     )
                 finally:
@@ -1146,10 +1173,7 @@ def execute_run(
                         resumed_from_step=resumed_step,
                         init_checkpoint_sha256=init_ckpt_hash,
                     )
-                checkpoint_cb = next((cb for cb in trainer.callbacks if isinstance(cb, Checkpoint)), None)
-                if checkpoint_cb is None:
-                    raise RuntimeError("run worker expected Checkpoint callback to be attached")
-                interrupt_cb.bind_checkpoint(checkpoint_cb, len(trainer.train_loader))
+                checkpoint_cb = _bind_callbacks(trainer, interrupt_cb, status_cb)
                 status["total_optimizer_steps"] = trainer._total_optimizer_steps
 
                 interrupt_cb.check_startup()
@@ -1217,9 +1241,20 @@ def execute_run(
                     return result, 3
                 return result, 3
 
-        final = run_eval_stage(spec, run_dir, result, device=device_obj)
+        final = run_eval_stage(
+            spec, run_dir, result, device=device_obj, stop_requested=lambda: stop.requested,
+            retry_failed=retry_failed,
+        )
         if (request := read_stop_request(run_dir)) is not None:
             return _persist_stopped(spec, run_dir, request, status=status, result=final), 0
+        if final.state == "interrupted":
+            # The result still says "evaluating", so the next start goes on with the evals.
+            write_json_atomic(
+                run_dir / "result.json", replace(final, state="evaluating").to_json()
+            )
+            status.update(state="interrupted", current_eval=None, updated_at=_utc_now())
+            write_json_atomic(run_dir / "status.json", status)
+            return None, 4
         write_json_atomic(run_dir / "result.json", final.to_json())
         status["state"] = final.state
         status["error"] = final.error
@@ -1338,13 +1373,10 @@ def _execute_ddp_rank(
             extra_callbacks=[
                 status_cb,
                 interrupt_cb,
-                *_in_training_eval_callbacks(spec, run_dir, train_config, device_obj),
+                *_in_training_evals(spec, run_dir, device_obj),
             ],
         )
-        checkpoint_cb = next((cb for cb in trainer.callbacks if isinstance(cb, Checkpoint)), None)
-        if checkpoint_cb is None:
-            raise RuntimeError("run worker expected Checkpoint callback to be attached")
-        interrupt_cb.bind_checkpoint(checkpoint_cb, len(trainer.train_loader))
+        _bind_callbacks(trainer, interrupt_cb, status_cb)
         status["total_optimizer_steps"] = trainer._total_optimizer_steps
         interrupt_cb.check_startup()
         _assert_training_data(run_dir, trainer.state, data_fingerprint)
