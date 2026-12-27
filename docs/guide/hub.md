@@ -2,7 +2,40 @@
 
 Set `run.hub.repo_id` to a Hugging Face model repository. The runner publishes one
 folder per optimizer step saved by the step or epoch checkpoint schedule, plus
-the final step. Changing `run.hub` leaves the run identity unchanged.
+the final step. Changing `run.hub` leaves the run identity unchanged, and every
+`realssl run` brings it up to date in the run folder, which `push` reads. A stale
+run is left as it is.
+
+Give each run its own repository. A second run is refused, and so are different
+weights for a step that is already published.
+
+| `run.hub` field | Default | Meaning |
+|---|---|---|
+| `repo_id` | required | `owner/name` of a model repository |
+| `private` | `true` | `false` allows a public repository |
+| `timeout_seconds` | `300` | Limit for the upload of one checkpoint during training |
+
+## What may be uploaded
+
+Plugin sources are uploaded as they are, also to a private repository: everyone
+who can read it can read your plugin code. `realssl check` and `realssl run`
+refuse the run before training if a plugin or the config holds:
+
+- a home directory path (`/home/<name>`, `/Users/<name>`, `/root/...`,
+  `C:\Users\<name>` or this machine's home), also in comments;
+- `<you>@...` or `~<you>`, or this machine's host name (6 characters or more,
+  with a dot or a digit);
+- a quoted literal of 8 characters or more for a name with `secret`, `password`,
+  `passwd` or `api_key`, unless it is only a variable name such as `HF_TOKEN`;
+- for a name with `token` (but not `tokenizer`), a literal of 16 or more letters,
+  digits, `_` or `-` with a digit in it, so `pad_token = "<pad>"` is fine;
+- an access token (`hf_`, `ghp_`, `gho_`, `github_pat_`, `sk-`, `xox?-`, `AKIA`,
+  `Bearer ...`, or 40 hex characters given to `login` or `key=`);
+- a URL with a password, `scheme://user:password@host`.
+
+Read such values from the environment. Other absolute paths are fine in plugin
+code. In `data` and `evals` they are published as `local-path/<last part>`, or
+`local-path/removed` if that part names you or this machine.
 
 ## Example
 
@@ -119,18 +152,17 @@ The local run records upload attempts in `hub.json`. The eval writes its usual
 
 ## Common errors
 
-- **An upload fails.** The runner tries twice with a five-minute limit per attempt
-  and then training continues. Local rotation keeps the newest two unpublished
-  snapshots outside `keep_last_n` for each of the step and epoch schedules.
-  `last.pt` also stays on disk. Run `push` while those files and their original
-  plugin sources are available.
+- **An upload fails.** The runner tries twice within `timeout_seconds`, prints the `push` command and continues training. Local
+  rotation keeps the newest two unpublished snapshots outside `keep_last_n` for
+  each of the step and epoch schedules. `last.pt` also stays on disk. `push` has
+  no time limit, prints the step it is uploading and can be interrupted. It uses
+  the plugin sources copied when the attempt that trained the step started.
 - **The repository is public or its visibility is unknown.** Check the repository
   and your permission to access it. Uploads to public repositories require an
   explicit opt-in in `config.json`.
 - **The checkpoint contains plugin code.** Review the named Python files at the
   pinned commit. Pass `--trust-code` only if you are willing to run that code.
-  Package dependencies outside the bundle must be installed locally. Publishing
-  refuses source files that contain identifying local paths or credentials.
+  Package dependencies outside the bundle must be installed locally.
 - **The eval cannot open the data.** Dataset files stay local. Provide `data` in
   the eval JSON, or place the data at the relative paths in the downloaded
   `config.json`. Paths that were absolute or escaped the run folder use portable

@@ -21,6 +21,7 @@ from audiossl.modelling.registry import ComponentRegistry
 from . import registry as trainer_registry
 
 from .data import DataSource
+from .hub.trust import check_code_origin
 
 DATA_SOURCES: ComponentRegistry = ComponentRegistry("data source")
 EVALS: ComponentRegistry = ComponentRegistry("eval")
@@ -517,6 +518,11 @@ def load_plugins(entries: tuple[str, ...] | list[str], base_dir: str | Path) -> 
 
     base = Path(base_dir).resolve()
     records: list[PluginRecord] = []
+    if entries:
+        # Every way of loading a config or eval file imports its plugins through here.
+        check_code_origin(
+            [base, *((base / entry).resolve() for entry in entries if entry.endswith(".py"))]
+        )
 
     for entry in entries:
         if entry.endswith(".py"):

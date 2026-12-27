@@ -24,9 +24,8 @@ from audiotrainer.hub.format import (
 )
 from audiotrainer.hub.publish import checked_files
 from audiotrainer.hub.transport import Hub
+from audiotrainer.hub.trust import MARKER, is_trusted, trust_folder
 from audiotrainer.runs.files import write_json_atomic
-
-MARKER = "hub-source.json"
 
 
 def _reference(uri: str) -> tuple[str, str, str]:
@@ -84,7 +83,10 @@ def verify_downloaded_run(run: Path, *, trust_code: bool) -> bool:
         return False
     marker = json_object(run / MARKER)
     manifest = read_manifest(_local_file(run, META), marker.get("step", ""))
+    trust_code = trust_code or is_trusted(run)
     _verify(run, manifest, trust_code=trust_code)
+    if trust_code:
+        trust_folder(run)
     return True
 
 

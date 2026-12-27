@@ -97,6 +97,7 @@ class Checkpoint(Callback):
         self._scaler_state_provider: Any = None
         self._upload: Callable[[TrainerState, Path], None] | None = None
         self._retain_pending: Callable[[list[Path]], set[Path]] | None = None
+        self._written: Callable[[int, Path], None] | None = None
 
     def bind_snapshot_upload(
         self,
@@ -106,6 +107,10 @@ class Checkpoint(Callback):
         """Publish periodic and final snapshots before rotating local files."""
         self._upload = upload
         self._retain_pending = retain_pending
+
+    def bind_snapshot_record(self, written: Callable[[int, Path], None] | None) -> None:
+        """Call ``written(optimizer_step, path)`` for each checkpoint that can be published."""
+        self._written = written
 
     def on_optimizer_step(self, state: TrainerState, ctx) -> None:
         del ctx
@@ -168,7 +173,12 @@ class Checkpoint(Callback):
             return
         last_path = self.save_dir / "last.pt"
         _atomic_save(payload, last_path)
+        self._record(state, last_path)
         self.emit("checkpoint_written", path=last_path)
+
+    def _record(self, state: TrainerState, path: Path) -> None:
+        if self._written is not None:
+            self._written(state.optimizer_step, path)
 
     def write_last(self, state: TrainerState) -> Path:
         """Atomically write ``last.pt`` (for cooperative shutdown without ``on_train_end``)."""
@@ -188,8 +198,10 @@ class Checkpoint(Callback):
         if is_main():
             last_path = self.save_dir / "last.pt"
             _atomic_save(payload, last_path)
+            self._record(state, last_path)
             self.emit("checkpoint_written", path=last_path)
             _atomic_save(payload, snapshot_path)
+            self._record(state, snapshot_path)
             self.emit("checkpoint_written", path=snapshot_path)
         if self._upload is not None:
             self._upload(state, snapshot_path)

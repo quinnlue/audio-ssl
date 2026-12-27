@@ -44,6 +44,20 @@ def export_objective(path: Path, payload: dict[str, Any]) -> None:
         "versions": json.dumps(versions),
     }
     save_file(tensors, str(path), metadata=metadata)
+    _sort_metadata(path)
+
+
+def _sort_metadata(path: Path) -> None:
+    """Give equal weights equal bytes: safetensors writes its metadata in a random order."""
+    with path.open("r+b") as stream:
+        size = int.from_bytes(stream.read(8), "little")
+        header = json.loads(stream.read(size))
+        header["__metadata__"] = dict(sorted(header["__metadata__"].items()))
+        encoded = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode()
+        if len(encoded) > size:  # Reordering keeps the length; offsets must not move.
+            raise ValueError("cannot write the safetensors header in a stable order")
+        stream.seek(8)
+        stream.write(encoded.ljust(size))
 
 
 def _safe_metadata(path: Path) -> dict[str, str]:

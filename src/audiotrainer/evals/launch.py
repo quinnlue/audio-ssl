@@ -18,6 +18,7 @@ from typing import Any
 
 import torch
 
+from audiotrainer.hub.trust import trusted_folders
 from audiotrainer.runs.files import write_json_atomic
 
 WORK_PREFIX = ".evals-"
@@ -152,7 +153,10 @@ def run_eval_processes(
             log = evals_dir / f"{entry['name']}.log"
             start = log.stat().st_size if log.exists() else 0
             job_path = work / "job.json"
-            write_json_atomic(job_path, {**job, "eval": entry["eval"], "result": str(result_path)})
+            write_json_atomic(job_path, {
+                **job, "eval": entry["eval"], "result": str(result_path),
+                "trusted": trusted_folders(),
+            })
             on_start(index)
             code = _run_process(job_path, result_path, log, device, should_stop, on_wait)
             if result_path.exists():
