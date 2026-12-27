@@ -23,6 +23,7 @@ _EXACT_SEEK = frozenset({
     "IMA_ADPCM", "MS_ADPCM", "ALAC_16", "ALAC_20", "ALAC_24", "ALAC_32", "OPUS",
 })
 _BLOCK = 65536
+_UNKNOWN_FRAMES = 2**62  # libsndfile reports 2**63 - 1 when a header gives no length
 _FILTER_WIDTH = 6
 _ROLLOFF = 0.99
 
@@ -105,6 +106,66 @@ def decoded_frame_count(clip: sf.SoundFile | _PCM) -> int:
         if not np.isfinite(block).all():
             raise ValueError("expected finite samples, got NaN or infinity")
         total += len(block)
+
+
+def check_complete(clip: sf.SoundFile | _PCM, payload: bytes, decoded: int) -> None:
+    """Raise if the file states a longer length than the audio it holds."""
+    if isinstance(clip, _PCM):
+        return
+    _check_wave_data_size(payload)
+    slack = 0
+    if clip.subtype.startswith("MPEG_LAYER"):
+        if not _mpeg_states_length(payload):
+            return  # libsndfile guesses the length from the file size
+        slack = 1152 if clip.samplerate >= 32_000 else 576  # one MPEG frame
+    if clip.frames < _UNKNOWN_FRAMES and decoded + slack < clip.frames:
+        raise ValueError(
+            f"the header says {clip.frames} samples but {decoded} decode: "
+            "the file is cut off or damaged"
+        )
+
+
+def _check_wave_data_size(payload: bytes) -> None:
+    """libsndfile shortens a cut-off WAV silently, so compare the data chunk's size."""
+    magic = payload[:4]
+    if magic not in (b"RIFF", b"RIFX", b"RF64", b"BW64") or payload[8:12] != b"WAVE":
+        return
+    order = "big" if magic == b"RIFX" else "little"
+    position, block, long_size = 12, 1, 0
+    while position + 8 <= len(payload):
+        name = payload[position : position + 4]
+        size = int.from_bytes(payload[position + 4 : position + 8], order)
+        body = position + 8
+        if name == b"fmt ":
+            block = int.from_bytes(payload[body + 12 : body + 14], order) or 1
+        elif name == b"ds64":
+            long_size = int.from_bytes(payload[body + 8 : body + 16], "little")
+        elif name == b"data":
+            there = len(payload) - body
+            if size == 0xFFFFFFFF:
+                size = long_size  # 0 unless RF64: a writer that could not seek back
+            if size // block > there // block:
+                raise ValueError(
+                    f"the data chunk says {size} bytes but {there} are there: the file is cut off"
+                )
+            return
+        position = body + size + size % 2
+
+
+def _mpeg_states_length(payload: bytes) -> bool:
+    """Whether the first MPEG frame is a Xing or Info header with a frame count."""
+    start = 0
+    while payload[start : start + 3] == b"ID3" and len(payload) >= start + 10:
+        size = 0
+        for byte in payload[start + 6 : start + 10]:
+            size = size << 7 | byte & 0x7F
+        start += 10 + size + (10 if payload[start + 5] & 0x10 else 0)
+    head = payload[start : start + 64]
+    for tag in (b"Xing", b"Info"):
+        at = head.find(tag, 4)
+        if at != -1 and len(head) >= at + 8:
+            return bool(head[at + 7] & 1)
+    return False
 
 
 def crop_audio(

@@ -46,8 +46,11 @@ from `audiossl.data`.
   if you like, `label` and extra columns. It is read once, a few clips at a time.
 - The first row decides the columns. Give `label` to every row or to none, and no extra
   column may be `None` in the first row.
-- `duration`, `sampling_rate` and the hash are computed for you. Every clip is decoded, so
-  a broken file fails here.
+- `duration`, `sampling_rate` and the hash are computed for you. Every clip is decoded, and
+  one that cannot be, or a WAV, FLAC or MP3 that holds less than its header says, fails here
+  and in `data check`. Not every cut-off file can be told apart from a short one: a damaged
+  OGG reports the shorter length itself, and an MP3 without a Xing or Info header or a WAV
+  written to a pipe states no length.
 - With `label_names`, every label must be an index into it.
 - It never writes into a non-empty folder. The split appears only when it is complete; a
   killed write can leave a hidden `.<name>-partial-*` folder beside it, which you can delete.
@@ -263,5 +266,5 @@ data/missing invalid — data/missing/audiodata.json: manifest must be a readabl
 | `dataset destination must be absent or an empty directory` | Write to a new folder, or delete the old one |
 | `key='...', expected a unique key (duplicate)` | Give every clip its own key |
 | `key='...', expected a stable string shaped <source>/<id>` | Add a source name and a `/` |
-| `key '...': audio must hold decodable ... data` | The file is empty, broken or in another format than `decoder` says |
+| `key '...': audio must hold decodable ... data` | The file is empty, broken, cut off, or in another format than `decoder` says: fix it or leave it out |
 | `content_sha256='...', expected ...` | The files changed after writing: write the split again |
