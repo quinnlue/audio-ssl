@@ -305,7 +305,7 @@ it as you like. It is in training mode, so call `model.eval()` before using it d
 | `smoke` | True under `realssl check`; keep the work small |
 | `embed(model, loader, pooling="mean", max_batches=None, return_keys=False)` | `(embeddings, labels)` on the CPU. `labels` is None without labels. `return_keys=True` adds a list of keys |
 | `fit(model, objective=, trainer=, data=)` | Train `model` in place and get the trained objective; see below |
-| `save_predictions(rows)` | Write `predictions.parquet` in `out_dir`. Each row is a dict with a text `key` |
+| `save_predictions(rows)` | Write `predictions.parquet` in `out_dir`. Each row is a dict with string column names and a text `key` |
 | `load_objective()` | The trained objective, with its heads, for example to compute its loss |
 
 Returned metric names may use letters, digits, `_ . @ -`. A value must be a finite number or

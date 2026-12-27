@@ -245,6 +245,18 @@ def test_save_predictions(tmp_path: Path) -> None:
     assert pq.read_table(path).num_rows == 2  # A refused call leaves the file alone.
 
 
+@pytest.mark.parametrize("rows, index, column", [
+    ([{"key": "a", b"key": 0}], 0, "b'key'"),
+    ([{"key": "a"}, {"key": "b", 3: 0}], 1, "3"),
+])
+def test_save_predictions_rejects_non_text_column_names(tmp_path, rows, index, column):
+    _, ctx = _context(tmp_path)
+    path = ctx.save_predictions([{"key": "original"}])
+    with pytest.raises(ValueError, match=rf"row {index} has column {column!s}.*expected text"):
+        ctx.save_predictions(rows)
+    assert pq.read_table(path).to_pylist() == [{"key": "original"}]
+
+
 @pytest.mark.parametrize(
     ("change", "message"),
     [({"trainer": {**TRAINER, "devices": 2}}, "an eval trains on one device"),
