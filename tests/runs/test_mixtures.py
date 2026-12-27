@@ -659,3 +659,16 @@ def test_filtered_audio_plan_matches_the_batches_read(
     result = _realssl("data", "mix", config, "--json", cwd=root)
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(result.stdout) == summary
+
+
+def test_filtered_run_with_fewer_rows_than_one_batch_fails(root: Path) -> None:
+    _filter(root / "filters/a.jsonl", "a", 20, range(1, 20))
+    config = _write(
+        root / "configs/run.json", _audio(filters=["../filters/a.jsonl"]),
+        max_steps=3, batch_size=2, drop_last=True,
+    )
+    result = _realssl("run", config, "--out", "runs", "--cpu", cwd=root)
+    assert result.returncode == 1, result.stdout + result.stderr
+    report = json.loads((root / "runs/mix/result.json").read_text())
+    assert report["state"] == "failed"
+    assert "train_loader has zero batches" in report["error"]["message"]
