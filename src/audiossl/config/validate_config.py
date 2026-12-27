@@ -90,7 +90,7 @@ from .config import (
     Wav2Vec2QuantizerConfig,
 )
 from .logging import WandBConfig
-from .registry import config_types, in_category, validator_for
+from .registry import config_types, in_category, registered_configs, validator_for
 from .run import CheckpointConfig, EvaluationConfig, LoaderConfig, RunConfig
 from .validation_paths import field_values_error, validate_child, width_field
 from .logging import LoggerConfig
@@ -111,6 +111,27 @@ _CGMLP_GATE_ACTIVATIONS = {"identity", "gelu", "relu", "silu", "gelu_fast", "sig
 _OPTIMIZER_TYPES = {"adamw", "sgd", "lars"}
 _SCHEDULER_TYPES = {"constant", "warmup_cosine", "cosine_annealing", "step_lr"}
 _WANDB_MODES = {"online", "offline", "disabled"}
+
+
+def _has_registered_type(config: Any, category: str) -> bool:
+    """Check a registered class's discriminator and report whether it is registered."""
+    cls = type(config)
+    for name, registered_cls in registered_configs(category).items():
+        if registered_cls is cls:
+            if config.type != name:
+                raise ValueError(
+                    f"{cls.__name__}.type got {config.type!r}, expected {name!r} "
+                    f"from the {category} config registry"
+                )
+            return True
+    return False
+
+
+def _validate_registered_subclass(config: Any, category: str, **context: Any) -> None:
+    if _has_registered_type(config, category):
+        validator = validator_for(config)
+        if validator is not None:
+            validator(config, **context)
 
 
 def _validate_registered(config: Any, *, ctx: str, expected: str, **context: Any) -> None:
@@ -262,7 +283,7 @@ def _validate_int_pair(name: str, value: object) -> None:
 
 
 def _validate_patchify_tokenizer(config: PatchifyTokenizerConfig) -> None:
-    if config.type != "patchify":
+    if config.type != "patchify" and not _has_registered_type(config, "tokenizer"):
         raise ValueError(f"Unsupported PatchifyTokenizerConfig.type {config.type!r}; expected 'patchify'")
     _validate_int_pair("PatchifyTokenizerConfig.patch_shape", config.patch_shape)
     if config.stride is not None:
@@ -275,7 +296,7 @@ def _validate_patchify_tokenizer(config: PatchifyTokenizerConfig) -> None:
 
 
 def _validate_noop_tokenizer(config: NoOpTokenizerConfig) -> None:
-    if config.type != "none":
+    if config.type != "none" and not _has_registered_type(config, "tokenizer"):
         raise ValueError(f"Unsupported NoOpTokenizerConfig.type {config.type!r}; expected 'none'")
     _require_int("NoOpTokenizerConfig._output_dim", config._output_dim, minimum=1)
 
@@ -293,6 +314,8 @@ def _validate_tokenizer(
             ctx="AudioModelConfig.tokenizer",
             expected="PatchifyTokenizerConfig or NoOpTokenizerConfig",
         )
+        return
+    _validate_registered_subclass(config, "tokenizer")
 
 
 def _validate_embedding_subsampling(
@@ -309,7 +332,7 @@ def _validate_embedding_subsampling(
 
 
 def _validate_linear_embedding(config: LinearEmbeddingConfig) -> None:
-    if config.type != "linear":
+    if config.type != "linear" and not _has_registered_type(config, "embedding"):
         raise ValueError(f"Unsupported LinearEmbeddingConfig.type {config.type!r}; expected 'linear'")
     _require_number(
         "LinearEmbeddingConfig.dropout_p",
@@ -344,7 +367,7 @@ def _validate_linear_embedding(config: LinearEmbeddingConfig) -> None:
 
 
 def _validate_conv_embedding(config: ConvEmbeddingConfig) -> None:
-    if config.type != "conv":
+    if config.type != "conv" and not _has_registered_type(config, "embedding"):
         raise ValueError(f"Unsupported ConvEmbeddingConfig.type {config.type!r}; expected 'conv'")
     _require_int("ConvEmbeddingConfig.kernel_size", config.kernel_size, minimum=1)
     if config.kernel_size % 2 == 0:
@@ -372,7 +395,7 @@ def _validate_conv_embedding(config: ConvEmbeddingConfig) -> None:
 
 
 def _validate_eat_embedding(config: EATEmbeddingConfig) -> None:
-    if config.type != "eat":
+    if config.type != "eat" and not _has_registered_type(config, "embedding"):
         raise ValueError(f"Unsupported EATEmbeddingConfig.type {config.type!r}; expected 'eat'")
     _require_number(
         "EATEmbeddingConfig.dropout_p",
@@ -425,6 +448,8 @@ def _validate_embedding(
             ctx="AudioModelConfig.embedding",
             expected="LinearEmbeddingConfig, ConvEmbeddingConfig, or EATEmbeddingConfig",
         )
+        return
+    _validate_registered_subclass(config, "embedding")
 
 
 def _validate_conv_module(config: ConvModuleConfig) -> None:
@@ -573,7 +598,7 @@ def _validate_sinusoidal_2d_positional_encoding(
 
 
 def _validate_kaldi_fbank_processor(config: KaldiFbankProcessorConfig) -> None:
-    if config.type != "kaldi_fbank":
+    if config.type != "kaldi_fbank" and not _has_registered_type(config, "processor"):
         raise ValueError(f"Unsupported KaldiFbankProcessorConfig.type {config.type!r}; expected 'kaldi_fbank'")
     _require_int("KaldiFbankProcessorConfig.sr", config.sr, minimum=1)
     _require_int("KaldiFbankProcessorConfig.num_mel_bins", config.num_mel_bins, minimum=1)
@@ -688,7 +713,7 @@ def _validate_positional_encoding(config: PositionalEncodingConfig) -> None:
 
 
 def _validate_melspectrogram_processor(config: MelSpectrogramProcessorConfig) -> None:
-    if config.type != "melspec":
+    if config.type != "melspec" and not _has_registered_type(config, "processor"):
         raise ValueError(f"Unsupported MelSpectrogramProcessorConfig.type {config.type!r}; expected 'melspec'")
     _require_int("MelSpectrogramProcessorConfig.n_mels", config.n_mels, minimum=1)
     _require_int("MelSpectrogramProcessorConfig.n_fft", config.n_fft, minimum=1)
@@ -803,7 +828,7 @@ def _validate_melspectrogram_processor(config: MelSpectrogramProcessorConfig) ->
 
 
 def _validate_convolutional_processor(config: ConvolutionalProcessorConfig) -> None:
-    if config.type != "conv":
+    if config.type != "conv" and not _has_registered_type(config, "processor"):
         raise ValueError(f"Unsupported ConvolutionalProcessorConfig.type {config.type!r}; expected 'conv'")
     _require_int("ConvolutionalProcessorConfig.in_channels", config.in_channels, minimum=1)
     if config.in_channels != 1:
@@ -860,7 +885,9 @@ def _validate_convolutional_processor(config: ConvolutionalProcessorConfig) -> N
 def _validate_wav2vec2_feature_extractor_processor(
     config: Wav2Vec2FeatureExtractorProcessorConfig,
 ) -> None:
-    if config.type != "wav2vec2_feature_extractor":
+    if config.type != "wav2vec2_feature_extractor" and not _has_registered_type(
+        config, "processor"
+    ):
         raise ValueError(
             "Unsupported Wav2Vec2FeatureExtractorProcessorConfig.type "
             f"{config.type!r}; expected 'wav2vec2_feature_extractor'"
@@ -969,6 +996,8 @@ def _validate_processor(
                 "Wav2Vec2FeatureExtractorProcessorConfig, or KaldiFbankProcessorConfig"
             ),
         )
+        return
+    _validate_registered_subclass(config, "processor")
 
 
 def _validate_encoder(
@@ -983,7 +1012,7 @@ def _validate_encoder(
     d_model: int,
 ) -> None:
     if isinstance(config, AltTransformerEncoderConfig):
-        if config.type != "alt_transformer":
+        if config.type != "alt_transformer" and not _has_registered_type(config, "encoder"):
             raise ValueError(f"Unsupported AltTransformerEncoderConfig.type {config.type!r}; expected 'alt_transformer'")
         _require_type(f"{type(config).__name__}.mha", config.mha, MultiHeadAttentionConfig)
         _require_type(f"{type(config).__name__}.mlp", config.mlp, MLPConfig)
@@ -1017,16 +1046,17 @@ def _validate_encoder(
             exclusive_minimum=True,
         )
         _require_bool(f"{type(config).__name__}.final_norm", config.final_norm)
+        _validate_registered_subclass(config, "encoder", d_model=d_model)
         return
     if isinstance(config, TransformerEncoderConfig):
-        if config.type != "transformer":
+        if config.type != "transformer" and not _has_registered_type(config, "encoder"):
             raise ValueError(f"Unsupported TransformerEncoderConfig.type {config.type!r}; expected 'transformer'")
         _require_type(f"{type(config).__name__}.mha", config.mha, MultiHeadAttentionConfig)
         _require_type(f"{type(config).__name__}.mlp", config.mlp, MLPConfig)
         validate_child("mha", config.mha, _validate_mha, d_model=d_model)
         validate_child("mlp", config.mlp, _validate_mlp)
     elif isinstance(config, ConformerEncoderConfig):
-        if config.type != "conformer":
+        if config.type != "conformer" and not _has_registered_type(config, "encoder"):
             raise ValueError(f"Unsupported ConformerEncoderConfig.type {config.type!r}; expected 'conformer'")
         _require_type(f"{type(config).__name__}.mha", config.mha, MultiHeadAttentionConfig)
         _require_type(f"{type(config).__name__}.mlp", config.mlp, MLPConfig)
@@ -1035,7 +1065,7 @@ def _validate_encoder(
         validate_child("mlp", config.mlp, _validate_mlp)
         validate_child("conv", config.conv, _validate_conv_module)
     elif isinstance(config, BranchformerEncoderConfig):
-        if config.type != "branchformer":
+        if config.type != "branchformer" and not _has_registered_type(config, "encoder"):
             raise ValueError(
                 f"Unsupported BranchformerEncoderConfig.type {config.type!r}; expected 'branchformer'"
             )
@@ -1058,7 +1088,7 @@ def _validate_encoder(
             maximum=1.0,
         )
     elif isinstance(config, EBranchformerEncoderConfig):
-        if config.type != "ebranchformer":
+        if config.type != "ebranchformer" and not _has_registered_type(config, "encoder"):
             raise ValueError(
                 f"Unsupported EBranchformerEncoderConfig.type {config.type!r}; expected 'ebranchformer'"
             )
@@ -1121,6 +1151,7 @@ def _validate_encoder(
         exclusive_minimum=True,
     )
     _require_bool(f"{type(config).__name__}.final_norm", config.final_norm)
+    _validate_registered_subclass(config, "encoder", d_model=d_model)
 
 
 def _validate_model(config: AudioModelConfig) -> None:
@@ -1250,7 +1281,7 @@ def _validate_open_unit_interval(ctx: str, value: float) -> None:
 
 def _validate_contrastive_objective(config: ContrastiveObjectiveConfig) -> None:
     _require_str("ContrastiveObjectiveConfig.type", config.type)
-    if config.type != "contrastive":
+    if config.type != "contrastive" and not _has_registered_type(config, "objective"):
         raise ValueError(f"Unsupported ContrastiveObjectiveConfig.type {config.type!r}; expected 'contrastive'")
     _require_number(
         "ContrastiveObjectiveConfig.temperature",
@@ -1273,7 +1304,7 @@ def _validate_contrastive_objective(config: ContrastiveObjectiveConfig) -> None:
 
 def _validate_byol_objective(config: BYOLObjectiveConfig) -> None:
     _require_str("BYOLObjectiveConfig.type", config.type)
-    if config.type != "byol":
+    if config.type != "byol" and not _has_registered_type(config, "objective"):
         raise ValueError(f"Unsupported BYOLObjectiveConfig.type {config.type!r}; expected 'byol'")
     _validate_momentum_teacher_mode(
         "BYOLObjectiveConfig.teacher_mode",
@@ -1307,7 +1338,7 @@ def _validate_byol_objective(config: BYOLObjectiveConfig) -> None:
 
 def _validate_dino_objective(config: DINOObjectiveConfig) -> None:
     _require_str("DINOObjectiveConfig.type", config.type)
-    if config.type != "dino":
+    if config.type != "dino" and not _has_registered_type(config, "objective"):
         raise ValueError(f"Unsupported DINOObjectiveConfig.type {config.type!r}; expected 'dino'")
     _validate_momentum_teacher_mode(
         "DINOObjectiveConfig.teacher_mode",
@@ -1549,7 +1580,7 @@ def _validate_mae_masking(config: MAEMaskingConfig) -> None:
 
 def _validate_mae_objective(config: MAEObjectiveConfig) -> None:
     _require_str("MAEObjectiveConfig.type", config.type)
-    if config.type != "mae":
+    if config.type != "mae" and not _has_registered_type(config, "objective"):
         raise ValueError(f"Unsupported MAEObjectiveConfig.type {config.type!r}; expected 'mae'")
     _require_int("MAEObjectiveConfig.decoder_d_model", config.decoder_d_model, minimum=1)
     with width_field("decoder_d_model", config.decoder_d_model):
@@ -1600,7 +1631,7 @@ def _validate_mae_objective(config: MAEObjectiveConfig) -> None:
 
 def _validate_wav2vec2_objective(config: Wav2Vec2ObjectiveConfig) -> None:
     _require_str("Wav2Vec2ObjectiveConfig.type", config.type)
-    if config.type != "wav2vec2":
+    if config.type != "wav2vec2" and not _has_registered_type(config, "objective"):
         raise ValueError(f"Unsupported Wav2Vec2ObjectiveConfig.type {config.type!r}; expected 'wav2vec2'")
     _require_type(
         "Wav2Vec2ObjectiveConfig.quantizer",
@@ -1699,7 +1730,7 @@ def _validate_hubert_teacher(config: HuBERTTeacherConfig) -> None:
 
 def _validate_hubert_objective(config: HuBERTObjectiveConfig) -> None:
     _require_str("HuBERTObjectiveConfig.type", config.type)
-    if config.type != "hubert":
+    if config.type != "hubert" and not _has_registered_type(config, "objective"):
         raise ValueError(f"Unsupported HuBERTObjectiveConfig.type {config.type!r}; expected 'hubert'")
     _require_type("HuBERTObjectiveConfig.teacher", config.teacher, HuBERTTeacherConfig)
     validate_child("teacher", config.teacher, _validate_hubert_teacher)
@@ -1766,7 +1797,7 @@ def _validate_ufo_masking(config: UFOMaskingConfig) -> None:
 
 def _validate_ufo_objective(config: UFOObjectiveConfig) -> None:
     _require_str("UFOObjectiveConfig.type", config.type)
-    if config.type != "ufo":
+    if config.type != "ufo" and not _has_registered_type(config, "objective"):
         raise ValueError(f"Unsupported UFOObjectiveConfig.type {config.type!r}; expected 'ufo'")
     _require_type("UFOObjectiveConfig.decoder", config.decoder, UFODecoderConfig)
     validate_child("decoder", config.decoder, _validate_ufo_decoder)
@@ -1829,7 +1860,7 @@ def _validate_sft_head(config: SFTHeadConfig, *, ctx: str = "SFTHeadConfig") -> 
 
 def _validate_sft_objective(config: SFTObjectiveConfig) -> None:
     _require_str("SFTObjectiveConfig.type", config.type)
-    if config.type != "sft":
+    if config.type != "sft" and not _has_registered_type(config, "objective"):
         raise ValueError(f"Unsupported SFTObjectiveConfig.type {config.type!r}; expected 'sft'")
     _require_int("SFTObjectiveConfig.num_classes", config.num_classes, minimum=2)
     validate_child("head", config.head, _validate_sft_head, ctx="SFTObjectiveConfig.head")
@@ -1877,6 +1908,8 @@ def _validate_objective(config) -> None:
                 "Wav2Vec2ObjectiveConfig, HuBERTObjectiveConfig, or SFTObjectiveConfig"
             ),
         )
+        return
+    _validate_registered_subclass(config, "objective")
 
 
 def _validate_loudness_augmentation(config: LoudnessAugmentationConfig) -> None:

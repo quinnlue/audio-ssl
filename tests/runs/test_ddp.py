@@ -32,7 +32,12 @@ from audiossl.modelling.model import AudioModel
 from audiotrainer.build import build_trainer
 from audiotrainer.collate_fn import collate_labeled_fn
 from audiotrainer.fingerprint import experiment_payload
-from audiotrainer.runs.spec import load_run_spec
+from audiotrainer.runs.spec import (
+    InitFromCheckpoint,
+    load_run_spec,
+    load_run_spec_from_run_folder,
+    run_identity,
+)
 from audiotrainer.synthetic_data import SyntheticDataSource
 from testkit import cases as case_registry
 from testkit import configs as c
@@ -167,6 +172,64 @@ def _run_cli(config: Path, out: Path, timeout: float = SUBPROCESS_TIMEOUT) -> su
         capture_output=True,
         text=True,
     )
+
+
+@pytest.mark.parametrize("devices", [1, 2])
+def test_relative_init_checkpoint_is_independent_of_working_directory(
+    tmp_path: Path, devices: int
+) -> None:
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    other_dir = tmp_path / "elsewhere"
+    other_dir.mkdir()
+    cfg = write_config(config_dir / "cfg.json", name="relative-init", devices=devices, max_steps=1)
+    payload = json.loads(cfg.read_text())
+    # Make the update too small to change the marker weight in float32.
+    payload["train"]["trainer"]["optimizer"]["lr"] = 1e-15
+    cfg.write_text(json.dumps(payload), encoding="utf-8")
+    spec = load_run_spec(cfg)
+    model = AudioModel(spec.train.model)
+    checkpoint = config_dir / "initial.pt"
+    initial_state = model.state_dict()
+    marker_name, _ = next(model.named_parameters())
+    initial_state[marker_name].fill_(0.25)
+    torch.save({"model_state": initial_state}, checkpoint)
+
+    original = InitFromCheckpoint(checkpoint="./initial.pt")
+    payload["init_from"] = {"checkpoint": original.checkpoint}
+    cfg.write_text(json.dumps(payload), encoding="utf-8")
+    expected_id = run_identity(replace(spec, init_from=original))
+    assert run_identity(load_run_spec(cfg)) == expected_id
+
+    states = []
+    for cwd in (config_dir, other_dir):
+        out = cwd / "out"
+        proc = subprocess.run(
+            _cli_cmd(cfg, out),
+            cwd=cwd,
+            env=_env(),
+            timeout=SUBPROCESS_TIMEOUT,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        run_dir = out / payload["name"]
+        log = run_dir / "stdout.log"
+        assert proc.returncode == 0, proc.stdout + proc.stderr + (log.read_text() if log.exists() else "")
+        result = json.loads((run_dir / "result.json").read_text())
+        assert result["state"] == "completed"
+        assert result["identity"] == expected_id
+        reloaded = load_run_spec_from_run_folder(run_dir)
+        assert isinstance(reloaded.init_from, InitFromCheckpoint)
+        assert reloaded.init_from.checkpoint == original.checkpoint
+        assert reloaded.init_from.path == checkpoint
+        assert run_identity(reloaded) == expected_id
+        saved = torch.load(run_dir / "checkpoints/last.pt", map_location="cpu", weights_only=False)
+        states.append(saved["model_state"])
+        assert torch.equal(states[-1][marker_name], initial_state[marker_name])
+
+    for name, tensor in states[0].items():
+        assert torch.equal(tensor, states[1][name]), name
 
 
 def test_devices_two_realssl_run_layout_and_metrics(tmp_path: Path) -> None:

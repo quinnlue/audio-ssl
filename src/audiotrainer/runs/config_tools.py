@@ -117,6 +117,8 @@ def _fields_schema(
         exclude = frozenset({"run_dir"})
     elif cls is CheckpointConfig:
         exclude = frozenset({"save_dir"})
+    elif cls is InitFromCheckpoint:
+        exclude = frozenset({"source_label"})  # filled by the loader, not a JSON field
     members = {}
     for field in fields(cls):
         if not field.init or field.name in exclude:
@@ -144,6 +146,9 @@ def _fields_schema(
             default = field.default_factory() if field.default is MISSING else field.default
             entry["default"] = _json_safe_tree(default)
         members[field.name] = entry
+    if cls is InitFromCheckpoint:
+        # Written by show and config.json; it may be left out but not set to null.
+        members["resolved_checkpoint"] = {"type": "str", "required": False}
     return members
 
 

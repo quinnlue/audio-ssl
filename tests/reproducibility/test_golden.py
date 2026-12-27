@@ -78,3 +78,18 @@ def test_objective_fingerprint(case, objective_goldens):
             "losses": losses,
         },
     )
+
+
+def test_sum_tolerance_only_accepts_small_sum_differences(tmp_path, monkeypatch):
+    monkeypatch.setattr("testkit.golden.GOLDEN_DIR", tmp_path)
+    store = GoldenStore("tolerance", update=False)
+    store.path.write_text(
+        '{"entries":{"sample":{"z_valid":{"sum":0.0,"mean":0.0}}}}',
+        encoding="utf-8",
+    )
+
+    store.check("sample", {"z_valid": {"sum": 4e-5, "mean": 0.0}})
+    with pytest.raises(AssertionError, match=r"z_valid\.sum:"):
+        store.check("sample", {"z_valid": {"sum": 2e-4, "mean": 0.0}})
+    with pytest.raises(AssertionError, match=r"z_valid\.mean:"):
+        store.check("sample", {"z_valid": {"sum": 0.0, "mean": 4e-5}})

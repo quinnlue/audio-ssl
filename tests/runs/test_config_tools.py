@@ -556,3 +556,35 @@ def test_eval_typo_suggests_wrapper_field(payload, plugin, tmp_path):
     error = str(exc.value)
     assert "evals[0].weigths='student'" in error
     assert "did you mean 'weights'?" in error
+
+
+@pytest.mark.parametrize(
+    "checkpoint", ["weights/start.pt", "../weights/./start.pt", "~/weights/start.pt"]
+)
+def test_show_keeps_identity_and_location_of_a_relative_checkpoint(
+    checkpoint, payload, tmp_path, capsys
+):
+    source = tmp_path / "configs"
+    elsewhere = tmp_path / "elsewhere" / "deeper"
+    source.mkdir()
+    elsewhere.mkdir(parents=True)
+    payload["init_from"] = {"checkpoint": checkpoint}
+    path = source / "run.json"
+    path.write_text(json.dumps(payload))
+    original = load_run_spec(path)
+
+    assert main(["show", str(path)]) == 0
+    shown = elsewhere / "shown.json"
+    shown.write_text(capsys.readouterr().out)
+    reloaded = load_run_spec(shown)
+
+    assert run_identity(reloaded) == run_identity(original)
+    assert reloaded.init_from.path == original.init_from.path
+    assert reloaded.to_json(resolved=True) == original.to_json(resolved=True)
+
+
+def test_schema_of_checkpoint_init_lists_only_json_fields():
+    assert config_schema("init_from", "checkpoint")["fields"] == {
+        "checkpoint": {"type": "str", "required": True},
+        "resolved_checkpoint": {"type": "str", "required": False},
+    }

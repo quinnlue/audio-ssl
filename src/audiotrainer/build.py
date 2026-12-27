@@ -16,6 +16,8 @@ from audiossl.config.run import RunConfig
 from audiossl.modelling.model import AudioModel
 from audiossl.modelling.objectives import build_objective
 from audiossl.modelling.objectives._base import Objective
+from audiossl.modelling.objectives.objective import resolve_objective_class
+from audiossl.modelling.objectives.sft.sft import SFTObjective
 from audiossl.rng import new_manual_seed_generator
 from audiossl.distributed import rank as dist_rank
 from audiossl.distributed import world_size as dist_world_size
@@ -108,19 +110,9 @@ def build_trainer_components(
         aug_gen = new_manual_seed_generator(_rank_component_seed(seed, "augment"), rng_device)
         augmentor = AugmentationPipeline(train_config.trainer.augmentor, generator=aug_gen)
 
-    objective_cls_uses_generator = False
-    from audiossl.modelling.registry import get_objective_registry
-
-    try:
-        objective_cls = get_objective_registry()[train_config.objective.type]
-        objective_cls_uses_generator = bool(getattr(objective_cls, "uses_generator", False))
-    except Exception:
-        objective_cls_uses_generator = getattr(train_config.objective, "type", None) in {
-            "jepa", "mae", "ufo", "wav2vec2", "hubert",
-        }
-
+    objective_cls = resolve_objective_class(train_config.objective)
     generator = None
-    if objective_cls_uses_generator:
+    if objective_cls.uses_generator:
         generator = new_manual_seed_generator(
             _rank_component_seed(seed, "objective/masking"), rng_device
         )
@@ -160,7 +152,7 @@ def build_trainer_components(
             "autocast_dtype": mp.dtype if mp is not None else None,
             "eval_seed": derive_seed(seed, "validation"),
         }
-        if train_config.objective.type == "sft":
+        if isinstance(objective, SFTObjective):
             evaluator = ClassificationEvaluator(objective, val_loader, **eval_kwargs)
         else:
             evaluator = ObjectiveLossEvaluator(objective, val_loader, **eval_kwargs)

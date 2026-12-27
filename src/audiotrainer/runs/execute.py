@@ -532,8 +532,15 @@ def _apply_init_weights(model: AudioModel, init_from, *, device: torch.device) -
         pretrained.load_fn(ckpt, model, map_location=device)
         return _sha256_file(ckpt)
     if isinstance(init_from, InitFromCheckpoint):
-        path = Path(init_from.checkpoint).expanduser()
-        payload = torch.load(path, map_location=device, weights_only=False)
+        path = init_from.path
+        try:
+            payload = torch.load(path, map_location=device, weights_only=False)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(
+                f"{init_from.source_label}: init_from.checkpoint={init_from.checkpoint!r} "
+                f"could not be loaded from {str(path)!r}. Set init_from.checkpoint to an "
+                "existing file and delete init_from.resolved_checkpoint if present."
+            ) from exc
         state = payload.get("model_state")
         if state is None:
             raise ValueError(f"checkpoint missing model_state: {path}")
