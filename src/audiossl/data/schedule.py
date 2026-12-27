@@ -29,6 +29,7 @@ INDEX_DTYPE = np.dtype([("source", "<i4"), ("row", "<i8")])
 """One position of the index: 12 bytes."""
 WEIGHT_UNITS = ("examples", "seconds")
 _MICROS = 1_000_000
+_INT64_MAX = (1 << 63) - 1
 # Passes over a small source are shuffled in blocks of about this many items.
 _BLOCK = 1 << 16
 # How many positions of each source are merged at a time. It changes speed only.
@@ -45,31 +46,29 @@ class SourceRows(NamedTuple):
 def cropped_micros(durations: np.ndarray, crop_seconds: float) -> np.ndarray:
     """``min(duration, crop_seconds)`` as whole microseconds, at least one."""
     seconds = np.minimum(np.asarray(durations, dtype=np.float64), crop_seconds)
-    return np.maximum(np.rint(seconds * _MICROS).astype(np.int64), 1)
+    micros = np.rint(seconds * _MICROS)
+    if np.any(micros >= 2**63):
+        raise ValueError(f"crop_seconds={crop_seconds!r}: cropped durations must fit in int64 microseconds")
+    return np.maximum(micros.astype(np.int64), 1)
+
+
+def _sum_micros(sizes: np.ndarray, max_micros: int) -> int:
+    if len(sizes) * max_micros <= _INT64_MAX:
+        return int(sizes.sum())
+    return sum(map(int, sizes))
 
 
 def integer_weights(weights: Sequence[float]) -> list[int]:
-    """The smallest integers in the ratio of ``weights``: 0.7 and 0.3 give 7 and 3.
-
-    Weights with no common denominator below ``2**53`` are rounded to 52-bit
-    ratios, so every weight stays exact as a float.
-    """
+    """The smallest integers in the exact decimal ratio of the weights."""
     fractions = []
     for weight in weights:
         if type(weight) not in (int, float) or not 0 < weight < math.inf:
             raise ValueError(f"weight={weight!r}, expected a positive finite number")
-        fraction = Fraction(weight).limit_denominator(10**9)
-        if not fraction:
-            raise ValueError(f"weight={weight!r}, expected at least 1e-9")
-        fractions.append(fraction)
+        fractions.append(Fraction(repr(weight)))
     scale = math.lcm(*(fraction.denominator for fraction in fractions))
     integers = [int(fraction * scale) for fraction in fractions]
     divisor = math.gcd(*integers)
-    integers = [value // divisor for value in integers]
-    if max(integers) >= 2**53:
-        largest = max(fractions)
-        integers = [max(1, round(fraction / largest * 2**52)) for fraction in fractions]
-    return integers
+    return [value // divisor for value in integers]
 
 
 class _Walk:
@@ -80,6 +79,10 @@ class _Walk:
         self.micros = np.asarray(source.micros, dtype=np.int64)
         if not len(self.rows) or len(self.rows) != len(self.micros):
             raise ValueError(f"source {number}: expected one length for each of at least one row")
+        self.max_micros = int(self.micros.max())
+        if int(self.micros.min()) < 1:
+            raise ValueError(f"source {number}: expected positive durations in microseconds")
+        self._pass_micros = _sum_micros(self.micros, self.max_micros)
         self.seed = seed
         self.number = number
         self.passes_per_block = max(1, _BLOCK // len(self.rows))
@@ -106,9 +109,9 @@ class _Walk:
     def micros_before(self, taken: int) -> int:
         """Exact total length of the first ``taken`` items."""
         block, offset = divmod(taken, self.block_length)
-        total = block * self.passes_per_block * int(self.micros.sum())
+        total = block * self.passes_per_block * self._pass_micros
         if offset:
-            total += int(self.micros[self.block(block)[:offset]].sum())
+            total += _sum_micros(self.micros[self.block(block)[:offset]], self.max_micros)
         return total
 
 
@@ -129,6 +132,8 @@ class Schedule:
             raise ValueError("Schedule expects one weight for each of at least one source")
         self.unit = unit
         self.weights = integer_weights(weights)
+        common_weight = math.lcm(*self.weights)
+        self._time_factors = [common_weight // weight for weight in self.weights]
         self._walks = [
             _Walk(source, seed=seed, number=number) for number, source in enumerate(sources)
         ]
@@ -155,7 +160,7 @@ class Schedule:
             walk.micros_before(n) if self.unit == "seconds" else n
             for walk, n in zip(self._walks, given)
         ]
-        times = [np.empty(0, dtype=np.float64) for _ in range(count)]
+        times = [np.empty(0, dtype=np.int64) for _ in range(count)]
         rows = [np.empty(0, dtype=np.int64) for _ in range(count)]
         while True:
             for i, walk in enumerate(self._walks):
@@ -167,20 +172,36 @@ class Schedule:
                     order = walk.take(given[i], missing)
                     if self.unit == "seconds":
                         sizes = walk.micros[order]
-                        before = units[i] + np.cumsum(sizes) - sizes
-                        units[i] += int(sizes.sum())
+                        if units[i] + len(sizes) * walk.max_micros > _INT64_MAX:
+                            sizes = sizes.astype(object)
+                        cumulative = np.cumsum(sizes)
+                        before = cumulative - sizes + units[i]
+                        units[i] += int(cumulative[-1])
                     else:
-                        before = np.arange(units[i], units[i] + len(order), dtype=np.int64)
-                        units[i] += len(order)
-                    new_times.append(before / self.weights[i])
+                        end = units[i] + len(order)
+                        offsets = np.arange(len(order), dtype=np.int64)
+                        if end - 1 > _INT64_MAX:
+                            offsets = offsets.astype(object)
+                        before = units[i] + offsets
+                        units[i] = end
+                    # A common denominator makes virtual times comparable as integers.
+                    # Use Python integers when the scaled times exceed NumPy's range.
+                    factor = self._time_factors[i]
+                    if max(factor, int(before[-1]) * factor) > _INT64_MAX:
+                        before = before.astype(object, copy=False)
+                    new_times.append(before * factor)
                     new_rows.append(walk.rows[order])
                     given[i] += len(order)
                     missing -= len(order)
                 times[i] = np.concatenate(new_times)
                 rows[i] = np.concatenate(new_rows)
-            # Everything earlier than this is known: no walk can still add to it.
-            horizon = min(buffer[-1] for buffer in times)
-            cuts = [int(np.searchsorted(buffer, horizon, side="left")) for buffer in times]
+            # Emit through the earliest buffered tail, including its source's ties.
+            # This always consumes at least that source's buffer.
+            horizon, source = min((buffer[-1], i) for i, buffer in enumerate(times))
+            cuts = [
+                int(np.searchsorted(buffer, horizon, side="right" if i <= source else "left"))
+                for i, buffer in enumerate(times)
+            ]
             merged = np.concatenate([buffer[:cut] for buffer, cut in zip(times, cuts)])
             # A stable sort of the sources laid end to end breaks ties by source.
             order = np.argsort(merged, kind="stable")
@@ -197,7 +218,7 @@ class Schedule:
             raise ValueError(f"length={length}, expected >= 0")
         if not length:
             return
-        for piece in self.positions(chunk=chunk):
+        for piece in self.positions(chunk=min(chunk, max(2, length))):
             yield piece[:length]
             length -= len(piece)
             if length <= 0:
@@ -210,7 +231,10 @@ class Schedule:
             taken += np.bincount(piece["source"], minlength=len(self._walks))
         return taken.tolist()
 
-    def write(self, path: str | Path, length: int, *, chunk: int = _CHUNK) -> list[int]:
+    def write(
+        self, path: str | Path, length: int, *, chunk: int = _CHUNK,
+        data_fingerprint: str | None = None,
+    ) -> list[int]:
         """Save the first ``length`` positions as ``.npy`` and return the count per source.
 
         The file is replaced in one step, so a reader that has an older one
@@ -218,6 +242,10 @@ class Schedule:
         """
         if length < 1:
             raise ValueError(f"length={length}, expected at least one position")
+        # A field title is stored in the NPY header and leaves the records unchanged.
+        dtype = INDEX_DTYPE if data_fingerprint is None else np.dtype(
+            [((data_fingerprint, "source"), "<i4"), ("row", "<i8")]
+        )
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -225,7 +253,7 @@ class Schedule:
         try:
             with temporary.open("wb") as stream:
                 np.lib.format.write_array_header_2_0(stream, {
-                    "descr": np.lib.format.dtype_to_descr(INDEX_DTYPE),
+                    "descr": np.lib.format.dtype_to_descr(dtype),
                     "fortran_order": False,
                     "shape": (length,),
                 })

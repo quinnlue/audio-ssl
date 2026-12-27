@@ -18,6 +18,7 @@ import pytest
 import torch
 
 from audiossl.config import BatchConfig
+from audiossl.data import write_dataset
 from audiossl.config.run import CheckpointConfig, LoaderConfig, RunConfig
 from audiotrainer.build import build_trainer
 from audiotrainer.callbacks import Callback
@@ -31,7 +32,7 @@ from audiotrainer.runs.spec import (
     run_identity,
 )
 from testkit import configs as c
-from testkit.audio import write_tones
+from testkit.audio import tone_rows, write_tones
 
 from tests.runs.ddp_harness import run_ranks
 
@@ -85,7 +86,8 @@ def _audio(**changes) -> dict:
 
 
 def _write(path: Path, data: dict, *, max_steps: int | None = 6, batch_size: int = 2,
-           accum: int = 1, workers: int = 0, objective=None, evals=(), devices: int = 1,
+           accum: int = 1, drop_last: bool = True, workers: int = 0, objective=None,
+           evals=(), devices: int = 1,
            **loop) -> Path:
     train = c.training(objective or c.mae_objective())
     train = replace(
@@ -95,7 +97,7 @@ def _write(path: Path, data: dict, *, max_steps: int | None = 6, batch_size: int
             augmentor=None,
             batch=replace(
                 train.trainer.batch, per_device_batch_size=batch_size,
-                gradient_accumulation_steps=accum,
+                gradient_accumulation_steps=accum, drop_last=drop_last,
             ),
             loop=replace(
                 train.trainer.loop, max_steps=max_steps,
@@ -279,6 +281,8 @@ def test_without_the_hook_a_loader_makes_one_pass_over_the_kept_rows(root: Path)
     assert seen == A_KEPT + B_KEPT
     batch = next(iter(_loaders(mixture)))
     assert batch.labels.tolist() == [1, 0]  # a/001 and a/002
+    drop_last = BatchConfig(per_device_batch_size=2, shuffle=False, drop_last=True)
+    assert [key for keys in _batches(_loaders(mixture, batch=drop_last)) for key in keys] == seen[:-1]
 
     audio = load_run_spec(
         _write(root / "configs" / "run.json", _audio(filters=["../filters/a.jsonl"]))
@@ -346,6 +350,8 @@ def test_data_mix_prints_the_summary_without_training(root: Path) -> None:
 
     result = _realssl("data", "mix", "configs/run.json", cwd=root)
     assert result.returncode == 0 and "15 kept, 5 filtered, weight 0.7" in result.stdout
+    assert "100 planned positions" in result.stdout
+    assert json.loads((root / "run" / "data" / "summary.json").read_text())["counts"] == "planned"
     (root / "filters" / "a.jsonl").write_text('{"key": "a/000", "keep": 1}\n')
     result = _realssl("data", "mix", "configs/run.json", cwd=root)
     assert result.returncode == 2
@@ -373,7 +379,7 @@ def _train(config: Path, run_dir: Path, *, prepare: bool = True, resume: bool = 
     spec = load_run_spec(config)
     positions = run_positions(spec.train, spec.devices)
     if prepare:
-        spec.data.prepare_run(run_dir, num_positions=positions, resume=resume)
+        spec.data.prepare_training_run(run_dir, spec.train, spec.devices, resume=resume)
     else:
         spec.data.use_run(run_dir, num_positions=positions)
     keys = _Keys()
@@ -575,3 +581,94 @@ def test_a_filter_error_fails_the_run_before_any_rank_starts(root: Path) -> None
     error = json.loads((root / "runs" / "mix" / "result.json").read_text())["error"]
     assert "a.jsonl: 19 key(s) of" in error["message"] and "'a/001'" in error["message"]
     assert not (root / "runs" / "mix" / "data" / "index.npy").exists()
+
+
+@pytest.mark.parametrize("change", ["filter", "index"])
+def test_use_run_refuses_an_index_of_another_recipe(root: Path, change: str) -> None:
+    config = _write(root / "configs" / "run.json", _mixture(weight_unit="examples"))
+    run_dir = root / "run"
+    load_run_spec(config).data.prepare_run(run_dir, num_positions=12)
+    if change == "filter":
+        _filter(root / "filters" / "a.jsonl", "a", 20, (1, 2))
+    else:
+        # Simulate a crash after writing a new index but before replacing the summary.
+        other = load_run_spec(_write(root / "configs" / "other.json", _mixture(seed=1))).data
+        other.prepare_run(root / "other", num_positions=12)
+        shutil.copyfile(root / "other/data/index.npy", run_dir / "data/index.npy")
+
+    with pytest.raises(ValueError, match=r"index.npy: data_fingerprint=.*expected"):
+        load_run_spec(config).data.use_run(run_dir, num_positions=12)
+
+
+def test_mixture_fingerprint_covers_source_label_names(root: Path) -> None:
+    mixture = load_run_spec(_write(root / "configs" / "mix.json", _mixture())).data
+    audio = load_run_spec(_write(root / "configs" / "audio.json", _audio(train="../data/b"))).data
+    mix_before, audio_before = mixture.fingerprint(), audio.fingerprint()
+
+    manifest = root / "data" / "b" / "audiodata.json"
+    payload = json.loads(manifest.read_text())
+    manifest.write_text(json.dumps({**payload, "label_names": ["rain", "dog"]}))
+
+    assert audio.fingerprint() == audio_before
+    assert mixture.fingerprint() != mix_before
+
+
+def test_sft_eval_infers_the_shared_mixture_classes(root: Path) -> None:
+    evaluation = {
+        "type": "sft", "name": "tune", "data": _mixture(),
+        "trainer": {
+            "optimizer": {"type": "adamw", "lr": 0.001},
+            "scheduler": {"type": "constant"},
+            "batch": {"per_device_batch_size": 4},
+            "loop": {"max_steps": 1},
+        },
+    }
+    _write(root / "configs" / "run.json", _audio(), evals=[evaluation])
+    result = _realssl("check", "configs/run.json", "--cpu", cwd=root)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+
+@pytest.mark.parametrize(
+    "max_steps, accum, drop_last, positions",
+    [(8, 1, False, 30), (5, 2, True, 32), (None, 1, False, 15)],
+)
+def test_filtered_audio_plan_matches_the_batches_read(
+    root: Path, max_steps: int | None, accum: int, drop_last: bool, positions: int,
+) -> None:
+    frames = [960 + 32 * i for i in range(20)]
+    rows = [
+        {**next(tone_rows(1, frames=n)), "key": f"a/{i:03d}", "label": i % 2}
+        for i, n in enumerate(frames)
+    ]
+    write_dataset(rows, root / "data" / "varied", label_names=["low", "high"])
+    config = _write(
+        root / "configs" / "run.json",
+        _audio(train="../data/varied", filters=["../filters/a.jsonl"]),
+        max_steps=max_steps, batch_size=4, accum=accum, drop_last=drop_last,
+    )
+    _, batches = _train(config, root / "run")
+    seen = [key for batch in batches for key in batch]
+    assert len(seen) == positions
+    summary = json.loads((root / "run/data/summary.json").read_text())
+    assert summary["positions"] == positions
+    source = summary["sources"][0]
+    assert source["positions"] == positions
+    assert source["seconds"] == pytest.approx(sum(frames[int(key[2:])] for key in seen) / 16_000)
+    assert source["passes"] == positions / len(A_KEPT)
+    result = _realssl("data", "mix", config, "--json", cwd=root)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout) == summary
+
+
+def test_filtered_run_with_fewer_rows_than_one_batch_fails(root: Path) -> None:
+    _filter(root / "filters/a.jsonl", "a", 20, range(1, 20))
+    config = _write(
+        root / "configs/run.json", _audio(filters=["../filters/a.jsonl"]),
+        max_steps=3, batch_size=2, drop_last=True,
+    )
+    result = _realssl("run", config, "--out", "runs", "--cpu", cwd=root)
+    assert result.returncode == 1, result.stdout + result.stderr
+    report = json.loads((root / "runs/mix/result.json").read_text())
+    assert report["state"] == "failed"
+    assert "train_loader has zero batches" in report["error"]["message"]

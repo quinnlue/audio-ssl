@@ -9,6 +9,7 @@ import torch
 
 from audiossl.config import SFTHeadConfig, SFTObjectiveConfig, TrainerConfig, validate_config
 from audiossl.config.json_loader import _build_value
+from audiossl.config.validation_paths import validate_child, validation_message
 
 from audiotrainer.evals.context import EvalContext, batch_keys
 from audiotrainer.evals.data import build_data_source, eval_data_source
@@ -23,7 +24,9 @@ def _count_classes(source: Any, loader: Any) -> int | None:
     if type(count) is int:
         return count
     dataset = loader.dataset
-    names = getattr(getattr(dataset, "manifest", None), "label_names", None)
+    names = getattr(dataset, "label_names", None) or getattr(
+        getattr(dataset, "manifest", None), "label_names", None
+    )
     if names:
         return len(names)
     rows = getattr(dataset, "rows", None)
@@ -69,8 +72,12 @@ class SupervisedFineTuning(Eval):
         if "devices" in unknown:
             raise ValueError("sft.trainer.devices is not a field: an eval trains on one device")
         trainer = _build_value(TrainerConfig, self.trainer, "sft.trainer", strict_scalars=True)
-        validate_config(trainer)
-        validate_config(self._objective(2 if self.num_classes is None else self.num_classes))
+        validate_child("trainer", trainer, validate_config)
+        objective = self._objective(2 if self.num_classes is None else self.num_classes)
+        try:
+            validate_config(objective)
+        except (TypeError, ValueError) as exc:
+            raise type(exc)(validation_message(objective, "sft", exc)) from exc
 
     def fingerprint(self) -> str:
         if self.data is None:

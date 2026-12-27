@@ -1,4 +1,4 @@
-"""Splits with their filters applied, and the summary of what a run trains on."""
+"""Splits with their filters applied, and a summary of planned training data."""
 
 from __future__ import annotations
 
@@ -105,7 +105,8 @@ def source_summary(
 
 def format_summary(summary: dict) -> str:
     """The summary as a few lines of text."""
-    head = f"{summary['type']}: {summary['positions'] or 'unknown'} positions"
+    positions = summary["positions"] if summary["positions"] is not None else "unknown"
+    head = f"{summary['type']}: {positions} planned positions"
     if "weight_unit" in summary:
         head += f", weights in {summary['weight_unit']}, seed {summary['seed']}"
     lines = [head]

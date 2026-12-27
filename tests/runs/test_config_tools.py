@@ -588,3 +588,153 @@ def test_schema_of_checkpoint_init_lists_only_json_fields():
         "checkpoint": {"type": "str", "required": True},
         "resolved_checkpoint": {"type": "str", "required": False},
     }
+
+
+@pytest.mark.parametrize("eval_type", ["sft", "linear_probe"])
+@pytest.mark.parametrize(
+    ("data", "messages"),
+    [
+        ({"type": "audo"}, [".type='audo'", "available:", "'schema_data'"]),
+        ({}, [".type must be one of", "got <missing>", "'schema_data'"]),
+        ({"type": "schema_data"}, [".marker is required, got <missing>"]),
+        ({"type": "schema_data", "marker": "example"}, []),
+    ],
+)
+def test_check_validates_eval_data_types_and_fields(
+    payload, plugin, tmp_path, capsys, eval_type, data, messages
+):
+    payload["plugins"] = [str(plugin)]
+    entry = {"type": eval_type, "data": data}
+    if eval_type == "sft":
+        entry["trainer"] = payload["train"]["trainer"]
+    payload["evals"] = [entry]
+    path = tmp_path / "eval-data.json"
+    path.write_text(json.dumps(payload))
+
+    result = main(["check", str(path), "--cpu", "--smoke", "none", "--json"])
+    report = json.loads(capsys.readouterr().out)
+    if messages:
+        assert result == 2
+        error, = report["errors"]
+        assert error.startswith(f"{path}: evals[0].data")
+        assert all(message in error for message in messages), error
+    else:
+        assert result == 0
+
+
+def test_check_reports_separate_errors_at_full_eval_paths(payload, tmp_path, capsys):
+    trainer = payload["train"]["trainer"]
+    incomplete = {**trainer, "batch": {}}
+    del incomplete["loop"]
+    payload["evals"] = [
+        {"type": "sft", "trainer": {**trainer, "batch": {"per_device_batch_size": 0}}},
+        {
+            "type": "linear_probe",
+            "data": {
+                "type": "mixture", "sample_rate": 16000, "crop_seconds": 0.02,
+                "sources": [{"path": "split", "weight": 1}], "weight_unit": "bad",
+            },
+        },
+        {"type": "sft", "name": "incomplete", "trainer": incomplete},
+    ]
+    path = tmp_path / "eval-errors.json"
+    path.write_text(json.dumps(payload))
+
+    assert main(["check", str(path), "--cpu", "--smoke", "none", "--json"]) == 2
+    errors = json.loads(capsys.readouterr().out)["errors"]
+    for field in (
+        "evals[0].trainer.batch.per_device_batch_size=0",
+        "evals[1].data.weight_unit",
+        "evals[2].trainer.batch.per_device_batch_size is required",
+        "evals[2].trainer.loop is required",
+    ):
+        assert sum(error.startswith(f"{path}: {field}") for error in errors) == 1, errors
+    assert len(errors) == 4
+    assert any("'bad'" in error and "examples" in error and "seconds" in error for error in errors)
+
+
+def test_schema_requires_mixture_weight_unit_with_choices(capsys):
+    assert main(["schema", "data", "mixture", "--json"]) == 0
+    field = json.loads(capsys.readouterr().out)["fields"]["weight_unit"]
+    assert field == {"type": "str", "choices": ["examples", "seconds"], "required": True}
+
+
+@pytest.mark.parametrize("data_type", ["audio", "mixture"])
+def test_schema_hides_operational_data_fields(data_type):
+    fields = config_schema("data", data_type)["fields"]
+    assert "val" in fields
+    assert not {"resolved_train", "resolved_val", "resolved_sources", "resolved_filters"} & fields.keys()
+
+
+def test_show_resolves_nested_eval_defaults_and_preserves_reuse(payload, tmp_path, capsys):
+    from audiotrainer.evals.records import describe, result_key, stored_record, write_result
+    from testkit.audio import write_tones
+
+    write_tones(tmp_path / "split", count=2)
+    payload["evals"] = [
+        {"type": "sft", "trainer": payload["train"]["trainer"]},
+        {
+            "type": "linear_probe",
+            "data": {
+                "type": "mixture", "sample_rate": 16000, "crop_seconds": 0.02,
+                "sources": [{"path": "split", "weight": 1}], "weight_unit": "examples",
+            },
+        },
+    ]
+    path = tmp_path / "eval-defaults.json"
+    path.write_text(json.dumps(payload))
+    before = load_run_spec(path)
+
+    assert main(["show", str(path)]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    trainer = shown["evals"][0]["trainer"]
+    assert trainer["batch"]["gradient_accumulation_steps"] == 1
+    mixture = shown["evals"][1]["data"]
+    assert mixture["seed"] == 0
+    assert mixture["sources"][0]["filters"] is None
+    assert mixture["resolved_sources"] == [str(tmp_path / "split")]
+
+    other = tmp_path / "other"
+    other.mkdir()
+    copy = other / "config.json"
+    copy.write_text(json.dumps(shown))
+    after = load_run_spec(copy)
+    assert run_identity(before) == run_identity(after)
+    assert config_fingerprint(before.train, data_fingerprint=before.data.fingerprint()) == (
+        config_fingerprint(after.train, data_fingerprint=after.data.fingerprint())
+    )
+    assert after.to_json(resolved=True) == shown
+
+    checkpoint = {"optimizer_step": 2}
+    for original, resolved in zip(before.evals, after.evals, strict=True):
+        record = {
+            **describe(original, before), "name": original.name, "state": "completed",
+            "checkpoint": checkpoint,
+        }
+        assert record["fingerprint"] is not None
+        write_result(tmp_path, record)
+        assert stored_record(tmp_path, resolved, checkpoint, after) == record
+        assert result_key(record) == result_key(describe(resolved, after))
+
+    mixture["seed"] = 1
+    copy.write_text(json.dumps(shown))
+    changed = load_run_spec(copy)
+    assert stored_record(tmp_path, changed.evals[1], checkpoint, changed) is None
+
+
+def test_check_reports_full_sft_objective_paths(payload, tmp_path):
+    payload["evals"] = [
+        {"type": "sft", "trainer": payload["train"]["trainer"], "num_classes": 1},
+        {
+            "type": "sft", "name": "bad-head", "trainer": payload["train"]["trainer"],
+            "head": {"depth": 1, "dropout_p": 2.0},
+        },
+    ]
+    path = tmp_path / "eval-objective-errors.json"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(RunSpecValidationError) as exc:
+        load_run_spec(path)
+    classes, head = exc.value.messages
+    assert classes.startswith(f"{path}: evals[0].num_classes=1")
+    assert head.startswith(f"{path}: evals[1].head.dropout_p=2.0")

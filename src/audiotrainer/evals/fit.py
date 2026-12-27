@@ -7,7 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from audiossl.config import AudioSSLTrainingConfig, TrainerConfig, validate_config
+from audiossl.config import AudioSSLTrainingConfig, SFTObjectiveConfig, TrainerConfig, validate_config
 from audiossl.config.config import ObjectiveConfig
 from audiossl.config.json_loader import _build_value
 from audiossl.config.run import LoaderConfig, RunConfig
@@ -35,6 +35,15 @@ class _StopAfter(Callback):
     def on_optimizer_step(self, state, ctx) -> None:  # noqa: ARG002
         if state.optimizer_step >= self._steps:
             raise _Enough
+
+
+class _KeepBackboneInEvalMode(Callback):
+    name = "KeepBackboneInEvalMode"
+
+    def on_train_batch_start(self, state, batch) -> None:  # noqa: ARG002
+        # The trainer sets the objective and its children to train mode each epoch.
+        if state.objective.model.training:
+            state.objective.model.eval()
 
 
 def _refuse_devices(**sections: Any) -> None:
@@ -73,18 +82,31 @@ def fit_model(
     if isinstance(data, Mapping):
         data = build_data_source(data, "data", config.model.processor)
     loader = _build_value(LoaderConfig, {} if loader is None else loader, "loader", strict_scalars=True)
-    fitted = build_trainer(
-        config,
-        data,
-        run_config=RunConfig(run_dir=str(run_dir), loader=loader),
-        callbacks=[] if stop_after is None else [_StopAfter(stop_after)],
-        model=model,
-    )
+    callbacks = [] if stop_after is None else [_StopAfter(stop_after)]
+    flags = {}
+    modes = {}
+    if isinstance(config.objective, SFTObjectiveConfig) and config.objective.freeze_backbone:
+        flags = {param: param.requires_grad for param in model.parameters()}
+        modes = {module: module.training for module in model.modules()}
+        callbacks.append(_KeepBackboneInEvalMode())
     try:
-        fitted.fit()
-    except _Enough:
-        pass
-    return fitted.objective
+        fitted = build_trainer(
+            config,
+            data,
+            run_config=RunConfig(run_dir=str(run_dir), loader=loader),
+            callbacks=callbacks,
+            model=model,
+        )
+        try:
+            fitted.fit()
+        except _Enough:
+            pass
+        return fitted.objective
+    finally:
+        for param, requires_grad in flags.items():
+            param.requires_grad_(requires_grad)
+        for module, training in modes.items():
+            module.training = training
 
 
 __all__ = ["fit_model"]

@@ -16,11 +16,11 @@ from audiotrainer.evals.records import (
     read_step_row,
     result_key,
     step_row,
-    stored_record,
+    summarize,
     write_result,
     write_step_row,
 )
-from audiotrainer.evals.runner import checkpoint_meta, score_requests
+from audiotrainer.evals.runner import checkpoint_meta, probe_fingerprint, score_requests, stored_record
 from audiotrainer.main_only import run_on_main
 from audiotrainer.runs.spec import EvalRequest, RunSpec
 from audiotrainer.state import TrainerState
@@ -47,9 +47,12 @@ class InTrainingEvals(Callback):
         spec: RunSpec,
         run_dir: str | Path,
         device: torch.device | str,
+        retry_failed: bool = False,
     ) -> None:
         super().__init__()
-        self._requests = [request for request in requests if request.every_n_steps is not None]
+        self._requests = list(requests)
+        self._retry_failed = retry_failed
+        self.final_summaries: dict[str, dict[str, Any]] = {}
         self._spec = spec
         self._run_dir = Path(run_dir).resolve()
         self._device = torch.device(device)
@@ -81,13 +84,16 @@ class InTrainingEvals(Callback):
         first, self._first_epoch = self._first_epoch, False
         if not first or state.optimizer_step == 0:
             return
-        # Resumed from last.pt: its step may have evals that never ran.
-        due = self._due_at(state.optimizer_step)
+        self._run_resumed(state, self._due_at(state.optimizer_step))
+
+    def _run_resumed(
+        self, state: TrainerState, requests: Sequence[EvalRequest], *, final: bool = False,
+    ) -> None:
         epoch = state.epoch
         if self._ends_epoch(state):
             state.epoch -= 1  # The loop has moved on to the epoch after the checkpoint's.
         try:
-            self._run(state, due, resumed=True)
+            self._run(state, requests, final=final, resumed=True)
         finally:
             state.epoch = epoch
 
@@ -109,11 +115,18 @@ class InTrainingEvals(Callback):
 
     def on_train_end(self, state: TrainerState) -> None:
         self._due = []
-        if state.optimizer_step > 0:
-            self._run(state, self._requests, final=True, resumed=self._first_epoch)
+        if state.optimizer_step == 0:
+            return
+        if self._first_epoch:
+            self._run_resumed(state, self._requests, final=True)
+        else:
+            self._run(state, self._requests, final=True)
 
     def _due_at(self, step: int) -> list[EvalRequest]:
-        return [request for request in self._requests if step % request.every_n_steps == 0]
+        return [
+            request for request in self._requests
+            if request.every_n_steps is not None and step % request.every_n_steps == 0
+        ]
 
     def _ends_epoch(self, state: TrainerState) -> bool:
         return state.global_step % self._batches_per_epoch == 0
@@ -155,7 +168,7 @@ class InTrainingEvals(Callback):
             else:
                 self.emit("validation_end")
         if outcome["stopped"]:
-            self._stop(state, not resumed)  # A resumed run's last.pt is this very step.
+            self._stop(state, False)  # last.pt is already the checkpoint the eval scored.
 
     def _evaluate(
         self,
@@ -172,7 +185,7 @@ class InTrainingEvals(Callback):
         rows: dict[str, dict[str, Any]] = {}
         todo = []
         for request in requests:
-            row = self._finished_row(request, checkpoint, final, resumed)
+            row = self._finished_row(request, checkpoint, final, resumed, should_stop)
             if row is None:
                 todo.append(request)
             else:
@@ -182,8 +195,10 @@ class InTrainingEvals(Callback):
         def save(request: EvalRequest, record: dict[str, Any]) -> None:
             if final:
                 write_result(self._run_dir, record)
+                self.final_summaries[request.name] = summarize(record)
             rows[request.name] = step_row(record)
-            write_step_row(self._run_dir, request.name, rows[request.name])
+            if request.every_n_steps is not None:
+                write_step_row(self._run_dir, request.name, rows[request.name])
             already_logged.discard(request.name)
             self._records[request.name] = record
 
@@ -206,7 +221,7 @@ class InTrainingEvals(Callback):
         return {
             "results": [
                 (request.name, rows[request.name]["metrics"], request.name in already_logged)
-                for request in requests if request.name in rows
+                for request in requests if request.every_n_steps is not None and request.name in rows
             ],
             # After the last step there is nothing left to stop, only evals to finish.
             "stopped": not done or (not final and should_stop()),
@@ -214,29 +229,43 @@ class InTrainingEvals(Callback):
 
     def _finished_row(
         self, request: EvalRequest, checkpoint: dict[str, Any], final: bool, resumed: bool,
+        should_stop: Callable[[], bool],
     ) -> dict[str, Any] | None:
         """This step's line, if the eval has already run at it and nothing has changed since."""
         record = self._records.get(request.name)
         if record is not None and record["checkpoint"] == checkpoint:
             if final:
                 write_result(self._run_dir, record)
+                self.final_summaries[request.name] = summarize(record)
             return step_row(record)
         if not resumed:
             return None
         if final:
             record = stored_record(
-                self._run_dir, request, checkpoint, self._spec, reuse_failed=True
+                self._run_dir, request, checkpoint, self._spec, reuse_failed=not self._retry_failed,
+                should_stop=should_stop,
             )
             if record is None:
                 return None
-            row = {**step_row(record), "result_key": result_key(describe(request, self._spec))}
-            write_step_row(self._run_dir, request.name, row)
+            self.final_summaries[request.name] = summarize(record)
+            row = step_row(record)
+            if request.every_n_steps is not None:
+                write_step_row(self._run_dir, request.name, row)
             return row
         row = read_step_row(self._run_dir, request.name, checkpoint["optimizer_step"])
         if row is None or row.get("state") not in {"completed", "failed"}:
             return None
-        if "result_key" in row and row["result_key"] != result_key(describe(request, self._spec)):
+        saved_hash = row.get("checkpoint_sha256")
+        if saved_hash is not None and saved_hash != checkpoint["sha256"]:
             return None
+        fingerprint = probe_fingerprint(request, self._spec, should_stop=should_stop)
+        if saved_hash is None and fingerprint != "":
+            return None
+        if "result_key" in row:
+            description = describe(request, fingerprint)
+            key = row["result_key"]
+            if key != result_key(description) and key != result_key(description, legacy=True):
+                return None
         return row
 
     def _logged_names(self, step: int) -> set[str]:

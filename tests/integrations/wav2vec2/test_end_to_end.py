@@ -14,6 +14,7 @@ from audiossl.integrations.wav2vec2.porter import (
     _extract_state_dict,
     _normalize_wav2vec2_state_dict,
 )
+from audiossl.pretrained.wav2vec2 import WAV2VEC2_BASE_FILENAME
 
 
 def _find_checkpoint() -> Path | None:
@@ -25,7 +26,7 @@ def _find_checkpoint() -> Path | None:
     hub_root = Path.home() / ".cache" / "huggingface" / "hub"
     if hub_root.is_dir():
         candidates = sorted(
-            hub_root.glob("models--facebook--wav2vec2-base/snapshots/*/model.safetensors")
+            hub_root.glob(f"models--facebook--wav2vec2-base/snapshots/*/{WAV2VEC2_BASE_FILENAME}")
         )
         if candidates:
             return candidates[-1]

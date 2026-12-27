@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ from audiotrainer.main_only import run_on_main
 from audiotrainer.runs.execute import Action, execute_run, plan_run
 from audiotrainer.runs.spec import RunSpecValidationError, load_run_spec
 from tests.runs.ddp_harness import run_ranks
+from tests.runs.test_evals import _worker
 from tests.runs.test_run_recovery import write_config
 
 TRAINER = {
@@ -172,6 +174,41 @@ def test_fit_trains_the_model_and_writes_only_to_its_folder(tmp_path: Path) -> N
     assert not list((tmp_path / "out").rglob("*.pt"))
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_frozen_fit_preserves_the_backbone_and_restores_its_modes(tmp_path, monkeypatch, fail):
+    model, ctx = _context(tmp_path)
+    config = replace(model.config, processor=replace(model.config.processor, log_mel=True, batch_norm=True))
+    model = AudioModel(config)
+    model.eval()
+    model.processor.train()
+    next(model.parameters()).requires_grad_(False)
+    before = {name: value.clone() for name, value in model.state_dict().items()}
+    modes = [module.training for module in model.modules()]
+    flags = [parameter.requires_grad for parameter in model.parameters()]
+    forward = SFTObjective.forward
+
+    def run_or_raise(objective, batch):
+        forward(objective, batch)
+        raise RuntimeError("failed during fit")
+
+    frozen = {"freeze_backbone": True, **OBJECTIVE}
+    if fail:
+        with monkeypatch.context() as patch:
+            patch.setattr(SFTObjective, "forward", run_or_raise)
+            with pytest.raises(RuntimeError, match="failed during fit"):
+                ctx.fit(model, objective=frozen, trainer=TRAINER, data=LABELED)
+    else:
+        ctx.fit(model, objective=frozen, trainer=TRAINER, data=LABELED)
+    for name, value in model.state_dict().items():
+        assert torch.equal(value, before[name]), name
+    assert [module.training for module in model.modules()] == modes
+    assert [parameter.requires_grad for parameter in model.parameters()] == flags
+
+    weights = {name: value.detach().clone() for name, value in model.named_parameters()}
+    ctx.fit(model, objective=OBJECTIVE, trainer=TRAINER, data=LABELED)
+    assert any(not torch.equal(value, weights[name]) for name, value in model.named_parameters())
+
+
 def test_fit_is_short_under_check(tmp_path: Path) -> None:
     model, ctx = _context(tmp_path, smoke=True)
     trainer = {**TRAINER, "loop": {"max_steps": 1000}}
@@ -207,6 +244,18 @@ def test_save_predictions(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match=message):
             ctx.save_predictions(rows)
     assert pq.read_table(path).num_rows == 2  # A refused call leaves the file alone.
+
+
+@pytest.mark.parametrize("rows, index, column", [
+    ([{"key": "a", b"key": 0}], 0, "b'key'"),
+    ([{"key": "a"}, {"key": "b", 3: 0}], 1, "3"),
+])
+def test_save_predictions_rejects_non_text_column_names(tmp_path, rows, index, column):
+    _, ctx = _context(tmp_path)
+    path = ctx.save_predictions([{"key": "original"}])
+    with pytest.raises(ValueError, match=rf"row {index} has column {column!s}.*expected text"):
+        ctx.save_predictions(rows)
+    assert pq.read_table(path).to_pylist() == [{"key": "original"}]
 
 
 @pytest.mark.parametrize(
@@ -276,11 +325,11 @@ def test_result_is_reused_only_for_the_same_code_and_data(tmp_path: Path) -> Non
     assert value() == 30.0
     assert len(list((run_dir / "evals" / "history").iterdir())) == 2
 
-    # A result from before fingerprints and helper hashes still counts.
+    # A legacy result cannot establish a match for data with a fingerprint.
     old = json.loads(stored.read_text())
-    del old["fingerprint"], old["source"]["code"], old["log"]
+    del old["fingerprint"], old["source"]["code"], old["log"], old["checkpoint"]["sha256"]
     stored.write_text(json.dumps(old))
-    assert plan_run(spec, run_dir) == Action.SKIP
+    assert plan_run(spec, run_dir) == Action.EVALS_ONLY
     plugin.write_text(plugin.read_text() + "# edited\n")
     assert plan_run(spec, run_dir) == Action.EVALS_ONLY
 
@@ -321,9 +370,16 @@ class _FakeWandB:
 
     def __init__(self, step: int = 0) -> None:
         self.id, self.step, self.rows = "fake", step, {}
+        self.definitions = {}
 
-    def log(self, values: dict, step: int) -> None:
-        if step >= self.step:
+    def define_metric(self, name: str, step_metric=None) -> None:
+        self.definitions[name] = step_metric
+
+    def log(self, values: dict, step: int | None = None) -> None:
+        if step is None:
+            self.rows.setdefault(self.step, {}).update(values)
+            self.step += 1
+        elif step >= self.step:
             self.step = step
             self.rows.setdefault(step, {}).update(values)
 
@@ -349,24 +405,86 @@ def test_wandb_gets_eval_metrics_at_their_step(tmp_path: Path, monkeypatch) -> N
     _, code = execute_run(load_run_spec(config), tmp_path / "run", device="cpu")
     assert code == 0
     assert len(runs) == 1  # The eval process does not start one.
-    with_eval = [step for step, row in runs[0].rows.items() if "val/probe/accuracy" in row]
-    assert with_eval == [2, 4, 5]
-    assert all("train/loss" in row for row in runs[0].rows.values())
+    rows = runs[0].rows.values()
+    assert [row["val/optimizer_step"] for row in rows if "val/probe/accuracy" in row] == [2, 4, 5]
+    assert [row["train/optimizer_step"] for row in rows if "train/loss" in row] == [1, 2, 3, 4, 5]
+    assert runs[0].definitions["val/*"] == "val/optimizer_step"
 
 
-def test_wandb_keeps_an_eval_that_runs_after_a_resume() -> None:
+def test_wandb_keeps_an_eval_that_runs_after_a_resume(monkeypatch) -> None:
+    import wandb
+
     from audiossl.config import WandBConfig
     from audiotrainer import WandBLogger
     from testkit import configs as c
 
+    run = _FakeWandB(step=5)  # Step 4 was the last one before the stop.
+    monkeypatch.setattr(wandb, "init", lambda **options: run)
     logger = WandBLogger(config=WandBConfig(project="none"), train_config=c.training(c.mae_objective()))
-    logger._run = _FakeWandB(step=5)  # Step 4 was the last one before the stop.
-    state = SimpleNamespace(optimizer_step=4, last_produced_val_metrics={"val/probe/accuracy": 1.0})
+    state = SimpleNamespace(config_fingerprint="config", data_fingerprint="data")
+    logger.on_train_start(state)
+    state.optimizer_step = 4
+    state.last_produced_val_metrics = {"val/probe/accuracy": 0.5}
     logger.on_validation_end(state)
-    assert logger._run.rows == {5: {"val/probe/accuracy": 1.0}}
-    logger.on_validation_end(replace_state(state, 3))
-    assert logger._run.rows == {5: {"val/probe/accuracy": 1.0}}
+    state.optimizer_step = 5
+    state.last_metrics = {"train/loss": 1.0}
+    logger.on_optimizer_step(state, None)
+    state.last_produced_val_metrics = {"val/probe/accuracy": 1.0}
+    logger.on_validation_end(state)
+    assert [
+        (row.get("val/optimizer_step"), row["val/probe/accuracy"])
+        for row in run.rows.values() if "val/probe/accuracy" in row
+    ] == [(4, 0.5), (5, 1.0)]
+    assert [
+        row["train/optimizer_step"] for row in run.rows.values() if "train/loss" in row
+    ] == [5]
 
 
-def replace_state(state: SimpleNamespace, step: int) -> SimpleNamespace:
-    return SimpleNamespace(**{**vars(state), "optimizer_step": step})
+def test_eval_cache_checks_the_checkpoint_content_and_legacy_fingerprint(tmp_path: Path) -> None:
+    plugin = tmp_path / "checkpoint_eval.py"
+    plugin.write_text("""
+from audiotrainer.evals import Eval, register_eval
+
+@register_eval("weight_reader")
+class WeightReader(Eval):
+    def run(self, model, ctx):
+        return {"first_weight": next(iter(model.state_dict().values())).flatten()[0]}
+
+@register_eval("fingerprinted_weight_reader")
+class FingerprintedWeightReader(WeightReader):
+    def fingerprint(self):
+        return "read-only-data"
+""")
+    config = write_config(tmp_path / "config.json", max_steps=1)
+    payload = json.loads(config.read_text())
+    payload["plugins"] = [plugin.name]
+    payload["evals"] = [
+        {"type": "weight_reader", "name": "latest"},
+        {"type": "weight_reader", "name": "legacy_default"},
+        {"type": "fingerprinted_weight_reader", "name": "legacy_fingerprinted"},
+    ]
+    config.write_text(json.dumps(payload))
+    run_dir = tmp_path / "run"
+    assert _worker(config, run_dir) == 0
+    result_path = run_dir / "result.json"
+    old_metrics = json.loads(result_path.read_text())["evals"]["latest"]["metrics"]
+    for name in ("legacy_default", "legacy_fingerprinted"):
+        stored = run_dir / "evals" / f"{name}.json"
+        old = json.loads(stored.read_text())
+        old["checkpoint"].pop("sha256", None)
+        stored.write_text(json.dumps(old))
+
+    last = run_dir / "checkpoints" / "last.pt"
+    saved = torch.load(last, map_location="cpu", weights_only=False)
+    next(iter(saved["model_state"].values())).flatten()[0] = 42.0
+    torch.save(saved, last)
+    assert saved["optimizer_step"] == 1
+
+    assert _worker(config, run_dir) == 0
+    evals = json.loads(result_path.read_text())["evals"]
+    assert evals["latest"]["metrics"] == {"first_weight": 42.0}
+    assert evals["legacy_default"]["metrics"] == old_metrics
+    assert evals["legacy_fingerprinted"]["metrics"] == {"first_weight": 42.0}
+    new = json.loads((run_dir / "evals" / "latest.json").read_text())
+    assert new["checkpoint"]["optimizer_step"] == 1
+    assert len(new["checkpoint"]["sha256"]) == 64

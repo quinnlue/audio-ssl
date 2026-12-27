@@ -14,14 +14,14 @@ from itertools import dropwhile
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, get_type_hints
 
-from audiossl.config import AudioSSLTrainingConfig, load_config, validate_config
+from audiossl.config import AudioSSLTrainingConfig, TrainerConfig, load_config, validate_config
 from audiossl.config.json_loader import _build_dataclass, _build_value, error_messages
 from audiossl.config.run import CheckpointConfig, RunConfig
 from audiossl.config.validation_paths import validation_message
 from audiossl.data.dataset import validate_audio_teacher
 from audiossl.pretrained.registry import get_pretrained_spec, list_pretrained
 
-from audiotrainer.audio_data import LocalAudioSource, resolve_eval_data
+from audiotrainer.audio_data import LocalAudioSource
 from audiotrainer.data import DataSource
 from audiotrainer.fingerprint import experiment_payload
 from audiotrainer.plugins import DATA_SOURCES, EVALS, Eval, PluginRecord, load_plugins
@@ -397,11 +397,10 @@ def _parse_run_spec(
 
     processor = None if train is None else train.model.processor
     for index, request in checked_evals:
-        def check_eval() -> None:
-            _call_validate(request.eval)
-            resolve_eval_data(request.eval, config_dir, processor, must_exist=data_must_exist)
-
-        _validate_plugin(request.eval, file_label, f"evals[{index}]", errors, check_eval)
+        _check_eval(
+            request.eval, file_label, f"evals[{index}]", errors, plugin_records,
+            config_dir, processor, must_exist=data_must_exist,
+        )
 
     def check_data() -> None:
         local = isinstance(data, LocalAudioSource)
@@ -415,7 +414,7 @@ def _parse_run_spec(
                 data.check_objective(train.objective)
 
     if data is not None:
-        _validate_plugin(data, file_label, "data", errors, check_data)
+        _validate_plugin(data, file_label, "data", errors, check_data, source_path="data")
 
     if train is not None and getattr(data, "requires_max_steps", False):
         if train.trainer.loop.max_steps is None:
@@ -497,16 +496,62 @@ def _call_validate(instance: Any) -> None:
         validate()
 
 
+def _check_eval(
+    instance: Eval,
+    file_label: str,
+    path: str,
+    errors: list[str],
+    plugin_records: tuple[PluginRecord, ...],
+    config_dir: Path,
+    processor: object | None = None,
+    *,
+    must_exist: bool = True,
+) -> None:
+    _validate_plugin(instance, file_label, path, errors, lambda: _call_validate(instance))
+    if not getattr(instance, "resolve_data", False) or instance.data is None:
+        return
+
+    data = _build_plugin(
+        DATA_SOURCES, instance.data, file_label, f"{path}.data", errors, plugin_records
+    )
+    if data is None:
+        return
+
+    def check_data() -> None:
+        local = isinstance(data, LocalAudioSource)
+        if local:
+            data.prepare(config_dir, processor)
+        if must_exist or not local:
+            _call_validate(data)
+        if local:
+            resolved = {name: getattr(data, name) for name in sorted(data.operational_fields)}
+            instance.data.update({key: value for key, value in resolved.items() if value})
+
+    _validate_plugin(data, file_label, f"{path}.data", errors, check_data, source_path="data")
+
+
 def _validate_plugin(
-    instance: Any, file_label: str, path: str, errors: list[str], check: Callable[[], None]
+    instance: Any,
+    file_label: str,
+    path: str,
+    errors: list[str],
+    check: Callable[[], None],
+    *,
+    source_path: str | None = None,
 ) -> None:
     try:
         check()
     except Exception as exc:  # noqa: BLE001
-        # The audio sources already name the field and its value.
-        named = str(exc).startswith(f"{path}.")
-        message = str(exc) if named else validation_message(instance, path, exc)
-        errors.append(f"{file_label}: {message}")
+        owner = source_path or instance.type_name
+        for message in error_messages(exc):
+            # Builders and local audio validators already identify the input field.
+            prefix = "Unknown field " if message.startswith("Unknown field ") else ""
+            field_message = message.removeprefix(prefix)
+            if field_message.startswith(f"{owner}.") or field_message.startswith(f"{owner}="):
+                message = f"{prefix}{path}{field_message[len(owner):]}"
+            elif not field_message.startswith(f"{path}."):
+                message = validation_message(instance, path, exc)
+            errors.append(f"{file_label}: {message}")
 
 
 def _unknown_keys(
@@ -678,13 +723,9 @@ def build_eval_requests(
         if request is None:
             continue
         requests.append(request)
-        validate = getattr(request.eval, "validate", None)
-        if callable(validate):
-            try:
-                validate()
-                resolve_eval_data(request.eval, Path(base_dir))
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"{file_label}: eval {request.name!r}: {exc}")
+        _check_eval(
+            request.eval, file_label, request.eval.type_name, errors, plugin_records, Path(base_dir)
+        )
     if errors:
         raise RunSpecValidationError(errors)
     return requests
@@ -1008,8 +1049,29 @@ def _needs_implicit_default(field: Field, annotation: Any, value: Any) -> bool:
     return json.dumps(_json_safe_tree(default), sort_keys=True) == encoded
 
 
+def resolved_eval_params(type_name: str, params: dict[str, Any]) -> dict[str, Any]:
+    """Fill in the dataclass defaults inside built-in evals' JSON mappings."""
+    if type_name not in {"sft", "linear_probe"}:
+        return params
+
+    resolved = dict(params)
+    if type_name == "sft":
+        trainer = _build_dataclass(TrainerConfig, params["trainer"], "trainer", strict_scalars=True)
+        resolved["trainer"] = _json_config_tree(trainer)
+
+    payload = params.get("data")
+    if payload is not None:
+        source_cls = DATA_SOURCES[payload["type"]]
+        fields = {key: value for key, value in payload.items() if key != "type"}
+        data = _build_dataclass(source_cls, fields, "data", strict_scalars=True)
+        resolved["data"] = _plugin_instance_to_mapping(data)
+    return resolved
+
+
 def _eval_request_to_mapping(request: EvalRequest, *, resolved: bool) -> dict[str, Any]:
     mapping = _plugin_instance_to_mapping(request.eval)
+    if resolved:
+        mapping = resolved_eval_params(mapping["type"], mapping)
     mapping["name"] = request.name
     if resolved or request.every_n_steps is not None:
         mapping["every_n_steps"] = request.every_n_steps
@@ -1035,6 +1097,7 @@ __all__ = [
     "load_run_spec_from_mapping",
     "load_run_spec_from_run_folder",
     "load_run_specs",
+    "resolved_eval_params",
     "run_identity",
     "with_device",
 ]
