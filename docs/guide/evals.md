@@ -259,6 +259,11 @@ For an eval that uses the run's own data when `data` is left out, as here: decla
 `data: dict | None = None`, set `resolve_data = True` and call `eval_data_source`. The run's
 data fingerprint then counts toward the eval's, so changed data reruns it.
 
+To try an eval file quickly, run it on a small finished run, for example
+`realssl eval runs/tiny-mae --eval my_eval.json --cpu`. It runs in full (`ctx.smoke` is
+False). The traceback of a failure is in `evals/<name>.log`, and the run then shows
+`evals_failed`, so do not try it on a run that matters.
+
 Name the file in `plugins`. This config also runs it during training and keeps the
 checkpoint with the best accuracy:
 
@@ -303,11 +308,12 @@ it as you like. It is in training mode, so call `model.eval()` before using it d
 | `ctx` | Meaning |
 |---|---|
 | `device` | Where to put tensors |
-| `seed` | Seed for this eval. Random state is seeded with it and restored afterwards |
+| `seed` | Seed for this eval, from the run's seed and the eval's name, so the same at every step. Random state is seeded with it and restored afterwards |
 | `out_dir` | `evals/<name>/step_<N>/`, for files you want to keep |
 | `run_dir`, `optimizer_step` | The run folder and the step being scored |
 | `run_spec` | The run's config: `run_spec.train`, `run_spec.data` |
 | `smoke` | True under `realssl check`; keep the work small |
+| `loader_config()` | The run's `run.loader` settings, to pass to `make_train_loader` |
 | `embed(model, loader, pooling="mean", max_batches=None, return_keys=False)` | `(embeddings, labels)` on the CPU. `labels` is None without labels. `return_keys=True` adds a list of keys |
 | `fit(model, objective=, trainer=, data=)` | Train `model` in place and get the trained objective; see below |
 | `save_predictions(rows)` | Write `predictions.parquet` in `out_dir`. Each row is a dict with string column names and a text `key` |
@@ -318,6 +324,16 @@ it as you like. It is in training mode, so call `model.eval()` before using it d
 `make_val_loader(...)` (None without a validation split) on it, with a `BatchConfig` as
 `batch`. Loaders yield [`AudioBatch`](model.md#audiobatch)es. The
 [loop below](#train-with-your-own-loop) does this.
+
+From `audiotrainer.evals.data`, `build_data_source(entry, field)` takes a dict like a config's
+`data` and a name for error messages, and returns a checked data source (not loaders).
+`eval_data_source(entry, field, ctx)` does the same, or returns `ctx.run_spec.data` when
+`entry` is None.
+
+Crops (`audio` and `mixture` data): validation loaders crop from the start of each clip. Train
+loaders crop at a random point set by the generator's seed and the row, the same on every
+pass unless you call `train.sampler.set_epoch(n)`. Seed with `ctx.seed` for the same crops at
+every checkpoint, and set `shuffle=False` for the same order.
 
 Returned metric names may use letters, digits, `_ . @ -`. A value must be a finite number or
 a one-element tensor. Field names `type`, `name`, `every_n_steps` and `weights` are taken.

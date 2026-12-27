@@ -122,6 +122,10 @@ runs/
     run.lock          locked while a process is working on the run
 ```
 
+Numbered copies are `epoch_0001.pt` (every `save_every_n_epochs`, default 1) and
+`step_00000100.pt` (every `save_every_n_steps`, default off). `keep_last_n` (default 1) of
+each kind are kept. These are fields of `run.checkpoint`.
+
 The fields of these files are in [monitoring.md](monitoring.md). `last.pt` holds everything
 needed to resume. `model.safetensors` holds only the model weights, written when training
 ends ([model.md](model.md) shows how to load it).

@@ -168,7 +168,8 @@ def make_split(name, count, seconds):
 
 field = make_split("field", 24, 2.0)
 studio = make_split("studio", 40, 0.5)
-make_split("val", 8, 1.0)
+make_split("field_val", 4, 2.0)  # held out, combined below
+make_split("studio_val", 4, 0.5)
 
 (HERE / "filters").mkdir(exist_ok=True)
 keep = [int(level > 0.15) for level in field.values()]
@@ -176,6 +177,32 @@ pq.write_table(pa.table({"key": list(field), "keep": keep}), HERE / "filters" / 
 with open(HERE / "filters" / "studio.jsonl", "w") as out:
     for key, level in studio.items():
         out.write(json.dumps({"key": key, "keep": int(level > 0.1)}) + "\n")
+```
+
+`val` is one folder. This joins the held-out splits of both sources into `data/val`, copying
+the stored audio bytes without decoding them (for `soundfile` splits with labels):
+
+<!-- file: combine_val.py -->
+```python
+import json
+from pathlib import Path
+
+from datasets import load_from_disk
+
+from audiossl.data import write_dataset
+
+data = Path(__file__).resolve().parent / "data"
+splits = [data / "field_val", data / "studio_val"]
+names = json.loads((splits[0] / "audiodata.json").read_text())["label_names"]  # same in both
+
+
+def rows():
+    for split in splits:
+        for row in load_from_disk(str(split)):  # row["audio"] is {"bytes": ..., "path": ...}
+            yield {"key": row["key"], "audio": row["audio"]["bytes"], "label": row["label"]}
+
+
+write_dataset(rows(), data / "val", label_names=names)
 ```
 
 A run that trains on 70% field and 30% studio audio, by seconds:
@@ -241,6 +268,7 @@ print(*(keys[source][row] for source, row in index[:6].tolist()))
 <!-- run -->
 ```bash
 python make_data.py
+python combine_val.py
 realssl data mix mix.json
 realssl check mix.json --cpu
 realssl run mix.json --cpu --out runs

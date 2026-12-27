@@ -189,10 +189,14 @@ One JSON object per line.
 Follow `train/loss` (and `val/loss` when there is validation). The `train/<objective type>/...`
 values are that method's diagnostics, such as the variance of predictions and targets, to help
 explain a loss that behaves oddly.
+For `mae`, `target_var` is of the raw target features, while `per_patch_loss_mean` and `_std`
+compare the prediction with that raw target. With `norm_pix_loss` on (the default) the model
+predicts a normalized target, so those two are not on `train/loss`'s scale: ignore them.
 
 - **Step rows**, one per optimizer step: `optimizer_step` (weight updates), `global_step`
   (batches, larger with gradient accumulation), `epoch`, `train/loss`, `train/lr` (the rate
-  for the next step), `train/grad_norm`, `train/input_seconds`,
+  for the next step), `train/grad_norm`, `train/input_seconds`
+  (seconds of audio in the step, padding excluded; on several devices, the first one's share),
   `train/throughput_audio_seconds_per_sec` (from the second step), and the objective's own
   `train/<objective type>/...` values. After a validation they also repeat the latest
   `val/...` values.
