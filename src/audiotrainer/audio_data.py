@@ -570,7 +570,7 @@ def _resolve_path(
 
 
 def resolve_eval_data(eval_obj: object, config_dir: Path, processor: object | None = None) -> None:
-    """Treat a local audio source inside a ``linear_probe`` like the run's own data."""
+    """Treat an ``audio`` source inside a ``linear_probe`` like the run's own data."""
     from audiotrainer.evals.linear_probe import LinearProbe
 
     if not isinstance(eval_obj, LinearProbe):
