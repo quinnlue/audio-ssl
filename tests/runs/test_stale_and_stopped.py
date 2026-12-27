@@ -413,3 +413,20 @@ def test_relative_init_from_is_hashed_beside_its_config(tmp_path):
     digest = hashlib.sha256((folder / "seed.pt").read_bytes()).hexdigest()
     assert _read(run_dir / "inputs.json")["init_checkpoint_sha256"] == digest
     assert plan_run(load_run_spec(cfg), run_dir) == Action.SKIP
+
+
+def test_helper_symlinked_out_of_the_plugin_folder_is_hashed(tmp_path):
+    folder = tmp_path / "plugins"
+    folder.mkdir()
+    target = tmp_path / "shared_source.py"
+    target.write_text("VALUE = 1\n")
+    helper = folder / "issue14_linked_helper.py"
+    helper.symlink_to(target)
+    plugin = folder / "issue14_linked_entry.py"
+    plugin.write_text("import issue14_linked_helper\n")
+    records = load_plugins([plugin.name], folder)
+    before = plugin_code_hashes(records, training_only=True)
+    assert set(before) == {plugin, helper}
+    target.write_text("VALUE = 2\n")
+    after = plugin_code_hashes(records, training_only=True)
+    assert after[helper] != before[helper]

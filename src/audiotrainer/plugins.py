@@ -125,7 +125,9 @@ def _local_sources(path: Path, module: str) -> tuple[Path, ...]:
     """Resolve static imports under the entry's source directory without importing them."""
     root = path.parent
     prefix = module if path.name == "__init__.py" else module.rpartition(".")[0]
-    visited: set[Path] = set()
+    # Link target -> the name under ``root`` that reached it. A symlink may point
+    # elsewhere, so names are checked unresolved and only contents are resolved.
+    visited: dict[Path, Path] = {}
 
     def find(name: str) -> None:
         if name.split(".")[0] in {"audiossl", "audiotrainer"}:
@@ -146,15 +148,15 @@ def _local_sources(path: Path, module: str) -> tuple[Path, ...]:
                 break
 
     def visit(source: Path) -> None:
-        source = source.resolve()
+        target = source.resolve()
         if (
-            source in visited
+            target in visited
             or not source.is_relative_to(root)
-            or any(source.is_relative_to(library) for library in _LIBRARY_ROOTS)
-            or not source.is_file()
+            or any(target.is_relative_to(library) for library in _LIBRARY_ROOTS)
+            or not target.is_file()
         ):
             return
-        visited.add(source)
+        visited[target] = source
         relative = source.relative_to(root)
         parent = ".".join(filter(None, (prefix, *relative.parts[:-1])))
         if source.suffix != ".py":
@@ -181,7 +183,7 @@ def _local_sources(path: Path, module: str) -> tuple[Path, ...]:
     visit(path)
     if prefix:
         visit(root / "__init__.py")
-    return tuple(sorted(visited))
+    return tuple(sorted(visited.values()))
 
 
 def plugin_code_files(records: tuple[PluginRecord, ...], *, training_only: bool = False) -> tuple[Path, ...]:
@@ -252,7 +254,7 @@ def _record_for_path(
     path: Path, module: str, registered: _Registrations, *, already_imported: bool = False,
 ) -> PluginRecord:
     resolved = path.resolve()
-    sources = set(_local_sources(resolved, module))
+    sources = {source.resolve() for source in _local_sources(resolved, module)}
     configs, validators = config_registry.snapshot()
     # A preceding plugin can already have imported an entry or one of its helpers.
     training_components = (
