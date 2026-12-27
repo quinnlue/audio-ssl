@@ -20,7 +20,7 @@ from audiossl.config.run import CheckpointConfig, RunConfig
 from audiossl.data.dataset import validate_audio_teacher
 from audiossl.pretrained.registry import get_pretrained_spec
 
-from audiotrainer.audio_data import AudioDataSource, resolve_eval_data
+from audiotrainer.audio_data import LocalAudioSource, resolve_eval_data
 from audiotrainer.data import DataSource
 from audiotrainer.fingerprint import _to_plain, experiment_payload
 from audiotrainer.plugins import DATA_SOURCES, EVALS, Eval, PluginRecord, load_plugins
@@ -392,14 +392,23 @@ def _parse_run_spec(
     data_validate = getattr(data, "validate", None)
     if callable(data_validate):
         try:
-            if isinstance(data, AudioDataSource):
+            if isinstance(data, LocalAudioSource):
                 data.prepare(config_dir, processor)
                 if train is not None:
                     validate_audio_teacher(train.objective, data.sample_rate)
-            if data_must_exist or not isinstance(data, AudioDataSource):
+            if data_must_exist or not isinstance(data, LocalAudioSource):
                 data_validate()
+                if isinstance(data, LocalAudioSource) and train is not None:
+                    data.check_objective(train.objective)
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{file_label}: data: {exc}")
+
+    if train is not None and getattr(data, "requires_max_steps", False):
+        if train.trainer.loop.max_steps is None:
+            errors.append(
+                f"{file_label}: train.trainer.loop.max_steps=None, but data.type="
+                f"{data.type_name!r} needs it set to a positive integer: it fixes the index length"
+            )
 
     if errors:
         return None, errors
@@ -927,6 +936,8 @@ def _data_identity_slice(data: DataSource) -> dict[str, Any]:
         return slice_data
     for field in fields(cls):
         if field.name in operational:
+            continue
+        if field.name in getattr(cls, "identity_omit_empty", ()) and not getattr(data, field.name):
             continue
         slice_data[field.name] = _json_safe_tree(getattr(data, field.name))
     return slice_data

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import ClassVar, Protocol, runtime_checkable
 
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from audiossl.config import BatchConfig
+from audiossl.config import AudioSSLTrainingConfig, BatchConfig
 from audiossl.config.run import LoaderConfig
 from audiossl.data.sampler import EpochSampler, ResumableSampler
 
@@ -63,9 +64,32 @@ class DataSource(DataModule):
     """
 
     operational_fields: ClassVar[frozenset[str]] = frozenset()
+    identity_omit_empty: ClassVar[frozenset[str]] = frozenset()
+    """Fields left out of the run identity while unset or empty."""
+    requires_max_steps: ClassVar[bool] = False
+    """Whether a run must set ``loop.max_steps`` to use this source."""
 
     def validate(self) -> None:
         """Optional hook to reject invalid field combinations before training."""
+
+    def prepare_run(
+        self, run_dir: Path, *, num_positions: int | None, resume: bool = False
+    ) -> None:
+        """Optional hook, called once by the runner before training starts.
+
+        It runs in the parent worker, before any DDP rank starts, and may write
+        to ``run_dir``. ``num_positions`` is the number of examples the whole run
+        reads across all devices, or ``None`` without ``loop.max_steps``.
+        """
+
+    def prepare_training_run(
+        self, run_dir: Path, train: AudioSSLTrainingConfig, devices: int, *, resume: bool = False
+    ) -> None:
+        """Prepare a configured run, including data that needs the batch or loop settings."""
+        self.prepare_run(run_dir, num_positions=run_positions(train, devices), resume=resume)
+
+    def use_run(self, run_dir: Path, *, num_positions: int | None) -> None:
+        """Optional hook for a DDP rank, to use what :meth:`prepare_run` wrote."""
 
     def fingerprint(self) -> str:
         raise NotImplementedError
@@ -89,6 +113,19 @@ class DataSource(DataModule):
         generator: torch.Generator,
     ) -> DataLoader | None:
         raise NotImplementedError
+
+
+def run_positions(train: AudioSSLTrainingConfig, devices: int) -> int | None:
+    """Examples read by a whole run of ``loop.max_steps``, across all devices."""
+    if train.trainer.loop.max_steps is None:
+        return None
+    batch = train.trainer.batch
+    return (
+        train.trainer.loop.max_steps
+        * batch.gradient_accumulation_steps
+        * batch.per_device_batch_size
+        * devices
+    )
 
 
 def make_loader(
@@ -135,4 +172,5 @@ __all__ = [
     "DataSource",
     "ResumableSampler",
     "make_loader",
+    "run_positions",
 ]

@@ -31,6 +31,7 @@ from audiossl.runtime import configure_runtime
 
 from audiotrainer.build import build_trainer
 from audiotrainer.callbacks import Callback, Checkpoint
+from audiotrainer.data import run_positions
 from audiotrainer.callbacks.checkpoint import _atomic_save
 from audiotrainer.evals.launch import clear_work_folders
 from audiotrainer.fingerprint import config_fingerprint
@@ -1184,6 +1185,10 @@ def execute_run(
             interrupt_cb = _InterruptCallback(stop, run_dir)
             interrupt_cb.check_startup()
             status_cb = _StatusCallback(run_dir, status)
+            spec.data.prepare_training_run(
+                run_dir, train_config, spec.devices,
+                resume=resume_from is not None,
+            )
             if spec.devices > 1:
                 write_attempt_record(
                     run_dir,
@@ -1453,6 +1458,7 @@ def _execute_ddp_rank(
         if resume_from is None and spec.init_from is not None:
             model = AudioModel(train_config.model)
             _apply_init_weights(model, spec.init_from, device=device_obj)
+        spec.data.use_run(run_dir, num_positions=run_positions(train_config, spec.devices))
         trainer = _build_trainer(
             spec,
             train_config,

@@ -7,7 +7,7 @@ from typing import Any
 
 from audiossl.config.json_loader import _build_dataclass
 
-from audiotrainer.audio_data import AudioDataSource
+from audiotrainer.audio_data import LocalAudioSource
 from audiotrainer.data import DataSource
 from audiotrainer.evals.context import EvalContext
 from audiotrainer.plugins import DATA_SOURCES
@@ -28,7 +28,7 @@ def build_data_source(payload: Mapping[str, Any], field: str, processor: Any = N
     fields = {key: value for key, value in payload.items() if key != "type"}
     source = _build_dataclass(cls, fields, field, strict_scalars=True)
     source.validate()
-    if processor is not None and isinstance(source, AudioDataSource):
+    if processor is not None and isinstance(source, LocalAudioSource):
         source.check_processor(processor)
     return source
 
