@@ -14,6 +14,26 @@ from .protocols import AugmentationPipeline
 logger = logging.getLogger(__name__)
 
 
+def resolve_objective_class(config: object) -> type[Objective]:
+    """Return the registered objective implementation for a config."""
+    type_name = getattr(config, "type", None)
+    if not isinstance(type_name, str):
+        raise TypeError(
+            "build_objective expected an objective config with a string 'type' field, "
+            f"got {type(config).__name__}"
+        )
+    try:
+        objective_cls = get_objective_registry()[type_name]
+    except KeyError as exc:
+        raise TypeError(str(exc.args[0])) from None
+    if not (isinstance(objective_cls, type) and issubclass(objective_cls, Objective)):
+        raise TypeError(
+            f"objective registry entry {type_name!r} must be an Objective subclass, "
+            f"got {objective_cls!r}"
+        )
+    return objective_cls
+
+
 def build_objective(
     model: AudioModel,
     config: object,
@@ -48,21 +68,7 @@ def build_objective(
         and returns an objective-specific output dataclass.
     """
 
-    type_name = getattr(config, "type", None)
-    if not isinstance(type_name, str):
-        raise TypeError(
-            "build_objective expected an objective config with a string 'type' field, "
-            f"got {type(config).__name__}"
-        )
-    try:
-        objective_cls = get_objective_registry()[type_name]
-    except KeyError as exc:
-        raise TypeError(str(exc.args[0])) from None
-    if not (isinstance(objective_cls, type) and issubclass(objective_cls, Objective)):
-        raise TypeError(
-            f"objective registry entry {type_name!r} must be an Objective subclass, "
-            f"got {objective_cls!r}"
-        )
+    objective_cls = resolve_objective_class(config)
 
     kwargs: dict[str, object] = {}
     if objective_cls.uses_augmentor:
@@ -78,11 +84,11 @@ def build_objective(
     logger.info(
         "built objective %s (type=%r, trainable params=%d)",
         objective_cls.__name__,
-        type_name,
+        config.type,
         sum(p.numel() for name, p in objective.named_parameters()
             if p.requires_grad and not name.startswith("model.")),
     )
     return objective
 
 
-__all__ = ["Objective", "build_objective"]
+__all__ = ["Objective", "build_objective", "resolve_objective_class"]
