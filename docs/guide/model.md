@@ -64,6 +64,29 @@ print("tokens", tuple(output.z.shape))             # (clips, tokens, d_model)
 print("per clip", tuple(model.get_cls(output).shape))  # (clips, d_model)
 ```
 
+## AudioBatch
+
+Data loaders yield `AudioBatch`es (`from audiossl.config.batch_dataclasses import AudioBatch`),
+and the model takes them.
+
+| Field | Meaning |
+|---|---|
+| `x` | float32 waveforms `(clips, samples)`, zero-padded to the longest clip in the batch |
+| `mask` | bool, same shape: True where there is audio |
+| `labels` | int64 `(clips,)`, or None |
+| `keys` | A tuple of clip names, or None (`synthetic` has none) |
+
+`batch.to(device)` returns a copy with its tensors moved. `model(batch)` returns `output.z`
+`(clips, tokens, d_model)` and `output.mask` `(clips, tokens)`. A bare tensor, as above, works
+only under `torch.no_grad()`.
+
+## One vector per clip
+
+`model.get_cls(output)` returns `(clips, d_model)`. There is usually no CLS token: it averages
+the tokens that hold audio, so padding is left out. With `patchify`, a patch counts only if all
+of it is audio. Only `alt_transformer` defaults to `"pooling": "cls"`, which returns the CLS
+token and needs the `eat` embedding; set `"masked_mean"` to average instead.
+
 ## Check it
 
 <!-- run -->
@@ -118,7 +141,32 @@ Positional encodings:
 | `learnable`, `sinusoidal`, `none` | |
 | `conv1d` | `kernel_size` |
 
-Clips longer than `max_t` patches fail while running. `transformer`, `conformer`,
+`max_t` must cover your longest clip, or the run fails with `time patch count 250 exceeds
+configured max_t 64` (here 250 is what you need). For `melspec` and `patchify` without overlap:
+
+<!-- file: max_t.py -->
+```python
+import math
+
+crop_seconds, sample_rate = 10.0, 16000  # from `data`
+hop_length, patch_time = 160, 16  # processor.hop_length, tokenizer.patch_shape[0]
+
+frames = round(crop_seconds * sample_rate) // hop_length + 1
+print(math.ceil(frames / patch_time))  # set max_t to at least this
+```
+
+<!-- run -->
+```bash
+python max_t.py
+```
+
+<!-- output -->
+```text
+63
+```
+
+`max_f` is `n_mels / patch_shape[1]`, and `max_time_patches` of `sinusoidal_2d` works like
+`max_t`. `transformer`, `conformer`,
 `branchformer` and `ebranchformer` also take `"positional_encoding": {"type": "rope"}` inside
 `encoder`.
 
@@ -328,6 +376,6 @@ incompatible with model capabilities
 | Message | Fix |
 |---|---|
 | `... is incompatible with model capabilities ...` / `requires model capabilities ...` | Use an encoder, embedding or processor the objective allows (table above) |
-| `checkpoint missing model_state: ...safetensors` | `init_from.checkpoint` needs a `.pt` checkpoint |
+| `checkpoint missing model_state: ...safetensors` | `init_from.checkpoint` points at `model.safetensors`. Point it at `<run folder>/checkpoints/last.pt` (or `best.pt`). `check --smoke none` does not catch this |
 | Missing or unexpected keys, or size mismatch, when loading | `train.model` differs from the source of the weights |
 | `AudioModel.pipeline expected AudioBatch while gradients are enabled` | Call a plain tensor model under `torch.no_grad()` |

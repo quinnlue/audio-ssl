@@ -41,9 +41,13 @@ You are responsible for loading a pretrained backbone before training (for examp
 ```python
 from audiossl.config import load_config
 from audiossl.pretrained import load_pretrained
-from audiotrainer import build_trainer, collate_labeled_fn
+from audiotrainer import build_trainer
+from audiotrainer.audio_data import AudioDataSource
 
 train_config = load_config("sft.json")
+# Labelled splits; docs/guide/data.md shows how to write them.
+data_module = AudioDataSource(train="data/train", val="data/val",
+                              sample_rate=16000, crop_seconds=10.0)
 model, _spec = load_pretrained("dasheng-base")  # architecture must match train_config.model
 trainer = build_trainer(train_config, data_module, model=model)
 trainer.fit()

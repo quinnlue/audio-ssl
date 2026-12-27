@@ -203,7 +203,7 @@ from torch import nn
 from audiossl.config import BatchConfig
 from audiossl.config.run import LoaderConfig
 from audiotrainer.evals import Eval, EvalContext, register_eval
-from audiotrainer.evals.data import build_data_source
+from audiotrainer.evals.data import build_data_source, eval_data_source
 
 
 @register_eval("mlp_probe")
@@ -212,7 +212,7 @@ class MLPProbe(Eval):
 
     resolve_data = True  # relative paths in `data` start at the config file
 
-    data: dict  # a data source entry with labels and a validation split
+    data: dict | None = None  # left out: the run's own data; needs labels and validation
     steps: int = 100
     lr: float = 0.01
 
@@ -221,10 +221,12 @@ class MLPProbe(Eval):
             raise ValueError(f"mlp_probe.steps must be >= 1, got {self.steps}")
 
     def fingerprint(self):  # changes when the data changes, so old results are not reused
+        if self.data is None:
+            return ""  # the run's data fingerprint is added for you
         return build_data_source(self.data, "mlp_probe.data").fingerprint()
 
     def run(self, model, ctx: EvalContext):
-        source = build_data_source(self.data, "mlp_probe.data")
+        source = eval_data_source(self.data, "mlp_probe.data", ctx)
         batch = BatchConfig(per_device_batch_size=8, shuffle=False, drop_last=False)
         seeded = torch.Generator().manual_seed(ctx.seed)
         train = source.make_train_loader(batch, LoaderConfig(), generator=seeded)
@@ -253,6 +255,10 @@ class MLPProbe(Eval):
         return {"accuracy": (predictions == val_y).float().mean(), "train_loss": loss}
 ```
 
+For an eval that uses the run's own data when `data` is left out, as here: declare
+`data: dict | None = None`, set `resolve_data = True` and call `eval_data_source`. The run's
+data fingerprint then counts toward the eval's, so changed data reruns it.
+
 Name the file in `plugins`. This config also runs it during training and keeps the
 checkpoint with the best accuracy:
 
@@ -263,8 +269,7 @@ import json
 config = json.load(open("mae.json"))
 config["name"] = "with-plugin"
 config["plugins"] = ["mlp_probe.py"]
-config["evals"] = [{"type": "mlp_probe", "name": "mlp", "every_n_steps": 4,
-                    "data": config["data"]}]
+config["evals"] = [{"type": "mlp_probe", "name": "mlp", "every_n_steps": 4}]  # no `data`
 config["run"] = {
     "evaluation": {"every_n_steps": 4},
     "checkpoint": {"save_best": True, "monitor": "val/mlp/accuracy", "mode": "max"},
@@ -301,12 +306,18 @@ it as you like. It is in training mode, so call `model.eval()` before using it d
 | `seed` | Seed for this eval. Random state is seeded with it and restored afterwards |
 | `out_dir` | `evals/<name>/step_<N>/`, for files you want to keep |
 | `run_dir`, `optimizer_step` | The run folder and the step being scored |
-| `run_spec` | The run's config, for example `run_spec.data` |
+| `run_spec` | The run's config: `run_spec.train`, `run_spec.data` |
 | `smoke` | True under `realssl check`; keep the work small |
 | `embed(model, loader, pooling="mean", max_batches=None, return_keys=False)` | `(embeddings, labels)` on the CPU. `labels` is None without labels. `return_keys=True` adds a list of keys |
 | `fit(model, objective=, trainer=, data=)` | Train `model` in place and get the trained objective; see below |
 | `save_predictions(rows)` | Write `predictions.parquet` in `out_dir`. Each row is a dict with string column names and a text `key` |
 | `load_objective()` | The trained objective, with its heads, for example to compute its loss |
+
+`run_spec.data` is a data source object, already built, not a dict: do not pass it to
+`build_data_source`. Call `make_train_loader(batch, ctx.loader_config(), generator=g)` and
+`make_val_loader(...)` (None without a validation split) on it, with a `BatchConfig` as
+`batch`. Loaders yield [`AudioBatch`](model.md#audiobatch)es. The
+[loop below](#train-with-your-own-loop) does this.
 
 Returned metric names may use letters, digits, `_ . @ -`. A value must be a finite number or
 a one-element tensor. Field names `type`, `name`, `every_n_steps` and `weights` are taken.
@@ -359,6 +370,84 @@ grep -A2 '"metrics"' runs/tiny-mae/evals/more_mae.json
 
 It writes only to `out_dir/fit`, uses one device, and stops after 2 steps under `realssl
 check`.
+
+### Train with your own loop
+
+Use `ctx.fit` when an objective does what you need (`sft` to classify, or the run's own): you
+get the trainer's schedule, mixed precision, gradient accumulation and logs. Write a loop when
+the loss or head is your own. This one fine-tunes the model with a linear head:
+
+<!-- file: own_loop.py -->
+```python
+import torch
+from torch import nn
+
+from audiossl.config import BatchConfig
+from audiotrainer.evals import Eval, register_eval
+from audiotrainer.evals.data import eval_data_source
+
+
+@register_eval("own_loop")
+class OwnLoop(Eval):
+    """Fine-tune the model and a linear head with a plain loop."""
+
+    resolve_data = True
+
+    classes: int
+    data: dict | None = None
+    epochs: int = 2
+    lr: float = 0.001
+
+    def run(self, model, ctx):
+        source = eval_data_source(self.data, "own_loop.data", ctx)
+        generator = torch.Generator().manual_seed(ctx.seed)
+        train = source.make_train_loader(
+            BatchConfig(per_device_batch_size=4), ctx.loader_config(), generator=generator)
+        val = source.make_val_loader(
+            BatchConfig(per_device_batch_size=4, shuffle=False, drop_last=False),
+            ctx.loader_config(), generator=generator)
+
+        head = nn.Linear(model.config.d_model, self.classes).to(ctx.device)
+        optimizer = torch.optim.AdamW([*model.parameters(), *head.parameters()], lr=self.lr)
+        model.train()
+        for _ in range(1 if ctx.smoke else self.epochs):
+            for batch in train:
+                batch = batch.to(ctx.device)
+                logits = head(model.get_cls(model(batch)))  # one vector per clip
+                loss = nn.functional.cross_entropy(logits, batch.labels)
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+                if ctx.smoke:  # realssl check: one step is enough
+                    break
+
+        model.eval()
+        correct = total = 0
+        with torch.no_grad():
+            for batch in val:
+                batch = batch.to(ctx.device)
+                predictions = head(model.get_cls(model(batch))).argmax(1)
+                correct += (predictions == batch.labels).sum().item()
+                total += len(predictions)
+        return {"accuracy": correct / total}
+```
+
+<!-- file: own_loop.json -->
+```json
+{"type": "own_loop", "classes": 2, "plugins": ["own_loop.py"]}
+```
+
+<!-- run -->
+```bash
+realssl eval runs/with-plugin --eval own_loop.json --cpu
+cat runs/with-plugin/evals/own_loop.json
+```
+
+<!-- output -->
+```text
+"accuracy": ...
+"state": "completed",
+```
 
 ### Using the objective
 

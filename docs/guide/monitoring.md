@@ -186,6 +186,10 @@ Paths are relative to the run folder, so you can copy a run folder elsewhere.
 
 One JSON object per line.
 
+Follow `train/loss` (and `val/loss` when there is validation). The `train/<objective type>/...`
+values are that method's diagnostics, such as the variance of predictions and targets, to help
+explain a loss that behaves oddly.
+
 - **Step rows**, one per optimizer step: `optimizer_step` (weight updates), `global_step`
   (batches, larger with gradient accumulation), `epoch`, `train/loss`, `train/lr` (the rate
   for the next step), `train/grad_norm`, `train/input_seconds`,

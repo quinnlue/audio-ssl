@@ -185,7 +185,7 @@ wav-mae: completed
   makes resumed runs continue in the same order, and pass it `rank` and `world_size` for
   multi-GPU runs.
 - `make_val_loader(...)` returns a loader, or None without a validation split.
-- Batches are `AudioBatch`es: build them with `collate_fn` (`{"x": [1-D float32 tensors]}`)
+- Batches are [`AudioBatch`es](model.md#audiobatch): build them with `collate_fn` (`{"x": [1-D float32 tensors]}`)
   or `collate_labeled_fn` (adds `"y": [ints]`). Clips of different lengths are padded and
   masked.
 - Random crops or augmentation in your dataset must depend only on the seed, epoch and index,

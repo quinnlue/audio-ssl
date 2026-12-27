@@ -32,7 +32,7 @@ integer 0 or 1; cast booleans and floats first). One JSONL line:
 ```
 
 Training is the usual shuffled epochs, over the kept rows only. Filters apply to `train`, not
-to `val`. A row's random crops are the same with and without a filter.
+to `val`: leave unwanted clips out when you write the validation split. A row's random crops are the same with and without a filter.
 
 ## A mixture
 
@@ -54,14 +54,20 @@ to `val`. A row's random crops are the same with and without a filter.
 | `seed` | no | Fixes the order. Default 0. The run's seed does not change the order, only the crops |
 | `val` | no | One split, used as it is |
 
+Filters do not apply to a mixture's `val` either. It is one folder, so write one validation
+split that holds the clips you want from all sources, with unique keys and, for labels, the
+sources' `label_names`.
+
 Weights are relative: `0.7, 0.3` and `7, 3` give the same order. The two units give very
 different mixes when clip lengths differ, so there is no default.
 
 A mixture requires `train.trainer.loop.max_steps`. Its order replaces shuffling, so
 `batch.shuffle` and `batch.drop_last` do nothing to a mixture run.
 
-Without the run preparation hook, a train loader makes one pass over the kept rows, with
-the usual batch settings. Set `batch.drop_last: false` to include the last partial batch.
+An eval that reads a mixture run's own data (`linear_probe` without `data`, or
+`run_spec.data` in [your own](evals.md#what-the-eval-gets)) does not get the weighted mix. Its
+train loader goes once over every kept row of every source, with the batch settings the eval
+passes (`drop_last: false` keeps the last partial batch). `make_val_loader` gives `val`.
 
 ### The order
 
@@ -113,7 +119,7 @@ ordinary sampler, including partial batches, gradient accumulation, and the conf
 - The run's data fingerprint covers the recipe, the content hash of each split, the hash of
   each filter file, mixture label names and the seed. The index is bound to the fingerprint.
   After editing a filter file, start a new run or restore the original file.
-- `linear_probe` on the run's own data uses the loader without the run preparation hook.
+- `linear_probe` on the run's own data reads every kept row once; weights do not apply.
 - Labels are used only if every source has a `label` column with the same `label_names`.
   Otherwise batches carry none, and an `sft` objective is refused.
 - Filter paths, like data paths, are read from the config file's folder.
