@@ -76,6 +76,13 @@ class InitFromPretrained:
 @dataclass(kw_only=True, frozen=True)
 class InitFromCheckpoint:
     checkpoint: str
+    resolved_checkpoint: str | None = None
+
+    @property
+    def path(self) -> Path:
+        if self.resolved_checkpoint is not None:
+            return Path(self.resolved_checkpoint)
+        return Path(self.checkpoint).expanduser()
 
 
 InitFrom = InitFromPretrained | InitFromCheckpoint
@@ -112,7 +119,8 @@ class RunSpec:
         """Resolved config for ``config.json`` (reloadable from another directory).
 
         File plugins are written as absolute source paths (normalized at load time).
-        Importable module names are unchanged.
+        Importable module names are unchanged. Checkpoint paths retain their original
+        spelling for identity and include the absolute path when different.
         """
 
         return {
@@ -360,7 +368,7 @@ def _parse_run_spec(
             data=data,
             evals=tuple(evals),
             run=dict(run_raw) if isinstance(run_raw, Mapping) else {},
-            init_from=_init_from_from_mapping(init_from_raw),
+            init_from=_init_from_from_mapping(init_from_raw, config_dir),
             devices=devices,
             plugin_entries=plugin_entries,
             plugins=plugin_records,
@@ -500,9 +508,9 @@ def _validate_init_from(value: Any, file_label: str) -> list[str]:
     if not isinstance(value, Mapping):
         return [f"{file_label}: init_from must be a mapping or null"]
     keys = set(value)
-    if keys - {"pretrained", "checkpoint"}:
-        extra = sorted(keys - {"pretrained", "checkpoint"})[0]
-        allowed = frozenset({"pretrained", "checkpoint"})
+    allowed = frozenset({"pretrained", "checkpoint", "resolved_checkpoint"})
+    if keys - allowed:
+        extra = sorted(keys - allowed)[0]
         hint = _suggest_key(extra, allowed)
         suffix = f"; did you mean {hint!r}?" if hint else ""
         return [f"{file_label}: unknown field init_from.{extra}{suffix}"]
@@ -512,6 +520,15 @@ def _validate_init_from(value: Any, file_label: str) -> list[str]:
         return [
             f"{file_label}: init_from must set exactly one of pretrained and checkpoint"
         ]
+    if "resolved_checkpoint" in value:
+        if not has_checkpoint:
+            return [f"{file_label}: init_from.resolved_checkpoint requires init_from.checkpoint"]
+        resolved = value["resolved_checkpoint"]
+        if not isinstance(resolved, str) or not Path(resolved).is_absolute():
+            return [
+                f"{file_label}: init_from.resolved_checkpoint must be an absolute path, "
+                f"got {resolved!r}"
+            ]
     if has_pretrained:
         name = value["pretrained"]
         if not isinstance(name, str):
@@ -531,7 +548,7 @@ def _validate_init_from(value: Any, file_label: str) -> list[str]:
     return []
 
 
-def _init_from_from_mapping(value: Any) -> InitFrom | None:
+def _init_from_from_mapping(value: Any, config_dir: Path) -> InitFrom | None:
     if value is None or value is _UNSET:
         return None
     if not isinstance(value, Mapping):
@@ -539,7 +556,11 @@ def _init_from_from_mapping(value: Any) -> InitFrom | None:
     if "pretrained" in value:
         return InitFromPretrained(pretrained=value["pretrained"])
     if "checkpoint" in value:
-        return InitFromCheckpoint(checkpoint=value["checkpoint"])
+        checkpoint = value["checkpoint"]
+        resolved = value.get("resolved_checkpoint")
+        if resolved is None:
+            resolved = str((config_dir / Path(checkpoint).expanduser()).absolute())
+        return InitFromCheckpoint(checkpoint=checkpoint, resolved_checkpoint=resolved)
     return None
 
 
@@ -802,7 +823,12 @@ def _init_from_identity_slice(init_from: InitFrom | None) -> Any:
 
 
 def _init_from_to_mapping(init_from: InitFrom | None) -> Any:
-    return _init_from_identity_slice(init_from)
+    payload = _init_from_identity_slice(init_from)
+    if isinstance(init_from, InitFromCheckpoint):
+        resolved = str(init_from.path.absolute())
+        if resolved != init_from.checkpoint:
+            payload["resolved_checkpoint"] = resolved
+    return payload
 
 
 def _train_to_mapping(config: AudioSSLTrainingConfig) -> dict[str, Any]:

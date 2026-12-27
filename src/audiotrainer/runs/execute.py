@@ -532,7 +532,7 @@ def _apply_init_weights(model: AudioModel, init_from, *, device: torch.device) -
         pretrained.load_fn(ckpt, model, map_location=device)
         return _sha256_file(ckpt)
     if isinstance(init_from, InitFromCheckpoint):
-        path = Path(init_from.checkpoint).expanduser()
+        path = init_from.path
         payload = torch.load(path, map_location=device, weights_only=False)
         state = payload.get("model_state")
         if state is None:
