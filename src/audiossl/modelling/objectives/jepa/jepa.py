@@ -156,7 +156,7 @@ class JEPAObjective(Objective):
         # encoder blocks as a *key* mask, so target-position queries still emit
         # outputs but can only attend to context positions.
         student_out = self.model.encode_tokens(
-            AudioBatch(x=masked_x, mask=pre_embedding_context_mask, keys=token_batch.keys),
+            AudioBatch(x=masked_x, mask=pre_embedding_context_mask),
             layout=layout,
         )
         prediction = self.predictor(student_out.z)
@@ -270,7 +270,7 @@ class JEPAObjective(Objective):
             raise RuntimeError("JEPAObjective._ema_teacher_output requires teacher_model")
         with torch.no_grad():
             teacher_model.eval()
-            return teacher_model.pipeline(AudioBatch(x=batch.x, mask=batch.mask, keys=batch.keys))
+            return teacher_model.pipeline(AudioBatch(x=batch.x, mask=batch.mask))
 
     def _apply_mask_token(self, x: torch.Tensor, target_mask: torch.Tensor) -> torch.Tensor:
         if x.shape[-1] != self.mask_token.shape[0]:

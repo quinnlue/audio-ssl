@@ -118,7 +118,6 @@ class UFOObjective(Objective):
             embedding.project(embedding.prepare(tokenized)),
             layout=layout,
         )
-        keys = positioned.keys
         patch_tokens = positioned.x
         patch_mask = positioned.mask
 
@@ -136,8 +135,6 @@ class UFOObjective(Objective):
         # learning signal per teacher pass (faithful to EAT's utterance cloning).
         num_masks = int(self.config.masking.num_masks)
         if num_masks > 1:
-            if keys is not None:
-                keys = tuple(key for key in keys for _ in range(num_masks))
             patch_tokens = patch_tokens.repeat_interleave(num_masks, dim=0)
             patch_mask = patch_mask.repeat_interleave(num_masks, dim=0)
             teacher_patch_targets = teacher_patch_targets.repeat_interleave(num_masks, dim=0)
@@ -160,9 +157,7 @@ class UFOObjective(Objective):
         kept_patches = torch.gather(patch_tokens, 1, ids_keep.unsqueeze(-1).expand(-1, -1, dim))
         kept_mask = torch.gather(patch_mask, 1, ids_keep)
         student_encoded = self.model.encode_embedded(
-            embedding.finalize(
-                AudioBatch(x=kept_patches, mask=kept_mask, positions=ids_keep, keys=keys)
-            )
+            embedding.finalize(AudioBatch(x=kept_patches, mask=kept_mask, positions=ids_keep))
         )
         num_prefix = student_encoded.num_prefix_tokens
         student_cls = student_encoded.z[:, 0]

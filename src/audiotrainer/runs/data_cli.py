@@ -24,7 +24,7 @@ def cmd_data_check(args: argparse.Namespace) -> int:
     for directory in args.directories:
         try:
             result = check_dataset(directory, sample=args.sample)
-        except (OSError, RuntimeError, ValueError) as exc:
+        except Exception as exc:  # noqa: BLE001 - one bad split must not hide the others
             # An exception from a codec can contain multiple lines.
             error = " ".join(str(exc).splitlines())
             if args.json:

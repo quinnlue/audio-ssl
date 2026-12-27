@@ -13,7 +13,7 @@ from audiossl.modelling.processors.kaldi_fbank import kaldi_frame_parameters
 from audiossl.runtime import derive_seed
 
 from .collate_fn import collate_fn, collate_labeled_fn
-from .decode import open_audio, crop_audio
+from .decode import crop_audio, open_audio
 from .format import open_dataset, read_manifest
 from .sampler import EpochIndex
 
@@ -29,7 +29,7 @@ def crop_sample_count(sample_rate: int, crop_seconds: float) -> int:
             f"data.crop_seconds={crop_seconds!r} at data.sample_rate={sample_rate}, "
             "expected a finite crop of at least one sample"
         )
-    return int(samples)
+    return round(samples)
 
 
 def validate_audio_processor(processor: object, sample_rate: int, crop_seconds: float) -> None:
@@ -55,8 +55,18 @@ def validate_audio_processor(processor: object, sample_rate: int, crop_seconds: 
             )
 
 
+def crop_generator(seed: int, epoch: int, index: int) -> torch.Generator:
+    """The random state of one train crop: nothing but its arguments decides it."""
+    return torch.Generator().manual_seed(derive_seed(seed, f"crop/{epoch}/{index}"))
+
+
 class AudioDataset(Dataset):
-    """Read one split with deterministic crops, using (row, epoch) indices."""
+    """One split as mono waveforms at ``sample_rate``, at most ``crop_seconds`` long.
+
+    Index with a row number or an :class:`EpochIndex`. With a ``crop_seed`` the
+    crop start is random and fixed by (seed, epoch, row); without one every
+    crop starts at the beginning.
+    """
 
     def __init__(
         self,
@@ -84,8 +94,7 @@ class AudioDataset(Dataset):
     def load_row(self, row: dict, row_index: int, epoch: int) -> dict:
         generator = None
         if self.crop_seed is not None:
-            seed = derive_seed(self.crop_seed, f"crop/{epoch}/{row_index}")
-            generator = torch.Generator().manual_seed(seed)
+            generator = crop_generator(self.crop_seed, epoch, row_index)
         key = row["key"]
         try:
             with open_audio(
@@ -95,7 +104,11 @@ class AudioDataset(Dataset):
                 channels=self.manifest.channels,
             ) as clip:
                 waveform = crop_audio(
-                    clip, self.audio_sample_rate, self.crop_samples, generator=generator
+                    clip,
+                    self.audio_sample_rate,
+                    self.crop_samples,
+                    frames=round(row["duration"] * row["sampling_rate"]),
+                    generator=generator,
                 )
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
             raise ValueError(f"{self.path}: key {key!r}: cannot decode or crop audio ({exc})") from exc

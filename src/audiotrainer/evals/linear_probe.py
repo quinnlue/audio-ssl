@@ -9,6 +9,7 @@ import torch
 from audiossl.config.json_loader import _build_dataclass
 from audiossl.config.run import LoaderConfig
 
+from audiotrainer.audio_data import AudioDataSource
 from audiotrainer.evals.context import EvalContext
 from audiotrainer.plugins import DATA_SOURCES, Eval, register_eval
 
@@ -37,6 +38,8 @@ def _data_source(payload: dict[str, Any] | None, ctx: EvalContext):
     from audiotrainer.runs.spec import load_run_spec_from_run_folder
 
     spec = load_run_spec_from_run_folder(ctx.run_dir)
+    if isinstance(source, AudioDataSource):
+        source.check_processor(spec.train.model.processor)
     return source, spec.train.trainer.batch
 
 

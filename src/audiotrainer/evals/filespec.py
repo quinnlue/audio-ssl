@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from audiotrainer.audio_data import resolve_eval_data
 from audiotrainer.plugins import load_plugins
 from audiotrainer.runs.spec import (
     EvalRequest,
@@ -56,6 +57,7 @@ def load_eval_file(path: str | Path) -> tuple[EvalRequest, tuple[str, ...]]:
         if callable(validate):
             try:
                 validate()
+                resolve_eval_data(request.eval, eval_path.parent)
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{file_label}: eval {request.name!r}: {exc}")
     if errors or request is None:

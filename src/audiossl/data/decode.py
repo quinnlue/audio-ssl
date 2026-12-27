@@ -1,4 +1,4 @@
-"""Decode embedded audio and read only the samples needed for a crop."""
+"""Decode embedded audio, reading only the cropped span where the codec allows it."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import io
 import math
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import BinaryIO
 
 import numpy as np
 import soundfile as sf
@@ -15,6 +14,14 @@ from torchaudio.functional import resample
 
 PCM_DTYPES = {"pcm_s16le": np.dtype("<i2"), "pcm_f32le": np.dtype("<f4")}
 DECODERS = ("soundfile", *PCM_DTYPES)
+# libsndfile subtypes where reading after a seek returns the same samples as
+# reading from the start. Vorbis and variable-bitrate MP3 do not (and the two
+# MP3 kinds cannot be told apart), and GSM and G.72x cannot seek at all.
+_EXACT_SEEK = frozenset({
+    "PCM_S8", "PCM_U8", "PCM_16", "PCM_24", "PCM_32", "FLOAT", "DOUBLE", "ULAW", "ALAW",
+    "IMA_ADPCM", "MS_ADPCM", "ALAC_16", "ALAC_20", "ALAC_24", "ALAC_32", "OPUS",
+})
+_BLOCK = 65536
 _FILTER_WIDTH = 6
 _ROLLOFF = 0.99
 
@@ -65,38 +72,35 @@ def open_audio(
         yield _PCM(payload, sampling_rate, channels, dtype)
 
 
-def _discard(clip: sf.SoundFile, frames: int) -> None:
-    while frames:
-        discarded = len(clip.read(min(frames, 65536), dtype="float32"))
-        if not discarded:
-            raise ValueError("audio ended before the requested crop")
-        frames -= discarded
-
-
 def _read_span(clip: sf.SoundFile | _PCM, start: int, count: int) -> np.ndarray:
+    """Read ``count`` frames at ``start`` from a freshly opened clip."""
     if isinstance(clip, _PCM):
         return clip.read_span(start, count)
-    if start:
-        try:
-            clip.seek(start)
-        except (RuntimeError, OSError):
-            # Reopen from frame zero when a codec cannot seek.
-            source: BinaryIO = clip.name
-            source.seek(0)
-            with sf.SoundFile(source) as sequential:
-                _discard(sequential, start)
-                return sequential.read(count, dtype="float32", always_2d=True)
+    if clip.subtype in _EXACT_SEEK and clip.seekable():
+        clip.seek(start)
+    else:
+        remaining = start
+        while remaining:
+            skipped = len(clip.read(min(remaining, _BLOCK), dtype="float32"))
+            if not skipped:
+                raise ValueError("audio ended before the requested crop")
+            remaining -= skipped
     return clip.read(count, dtype="float32", always_2d=True)
 
 
 def decoded_frame_count(clip: sf.SoundFile | _PCM) -> int:
-    """Read the full clip in bounded blocks to verify metadata against decoding."""
-    if isinstance(clip, _PCM):
-        for start in range(0, clip.frames, 65536):
-            if not np.isfinite(clip.read_span(start, min(65536, clip.frames - start))).all():
-                raise ValueError("expected finite PCM samples")
-        return clip.frames
-    return sum(len(block) for block in clip.blocks(blocksize=65536, dtype="float32"))
+    """Decode the whole clip in bounded blocks and return how many frames it holds."""
+    total = 0
+    while True:
+        if isinstance(clip, _PCM):
+            block = clip.read_span(total, min(_BLOCK, clip.frames - total))
+        else:
+            block = clip.read(_BLOCK, dtype="float32")
+        if not len(block):
+            return total
+        if not np.isfinite(block).all():
+            raise ValueError("expected finite samples, got NaN or infinity")
+        total += len(block)
 
 
 def crop_audio(
@@ -104,11 +108,18 @@ def crop_audio(
     sample_rate: int,
     crop_samples: int,
     *,
+    frames: int | None = None,
     generator: torch.Generator | None = None,
 ) -> torch.Tensor:
-    """Mix down, resample and crop on the output grid. None selects a fixed start."""
+    """Mix down to mono, resample and crop a freshly opened clip.
+
+    The result equals the same span of the whole resampled clip. ``frames`` is
+    the clip's decoded length when the caller knows it better than the header.
+    Without a ``generator`` the crop starts at the beginning.
+    """
     source_rate = clip.samplerate
-    output_frames = (clip.frames * sample_rate + source_rate - 1) // source_rate
+    frames = clip.frames if frames is None else frames
+    output_frames = (frames * sample_rate + source_rate - 1) // source_rate
     length = min(output_frames, crop_samples)
     if length < 1:
         raise ValueError("expected audio with at least one frame")
@@ -130,7 +141,7 @@ def crop_audio(
         source_start = start * input_period // output_period
         left = max(0, (source_start - context) // input_period) * input_period
         source_end = ((start + length) * input_period + output_period - 1) // output_period
-        right = min(clip.frames, source_end + context)
+        right = min(frames, source_end + context)
         offset = start - left // input_period * output_period
 
     samples = _read_span(clip, left, right - left)

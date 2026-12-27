@@ -32,7 +32,7 @@ class AudioBatch:
 
     ``labels`` optionally carries per-example class indices with shape ``(B,)``
     and dtype ``torch.long`` for supervised objectives such as SFT classification.
-    ``keys`` optionally identifies each example in batch order.
+    ``keys`` optionally names each example in batch order.
     """
 
     x: torch.Tensor
@@ -143,7 +143,6 @@ class EncoderOutput:
     cls: torch.Tensor | None = None
     hidden_states: tuple[torch.Tensor, ...] | None = None
     num_prefix_tokens: int = 0
-    keys: tuple[str, ...] | None = None
 
 
 @dataclass

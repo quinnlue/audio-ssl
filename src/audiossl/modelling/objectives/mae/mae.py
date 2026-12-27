@@ -116,7 +116,7 @@ class MAEObjective(Objective):
         kept_mask = kept_token_mask(mask, ids_restore, len_keep)
         ids_keep = torch.argsort(ids_restore, dim=1)[:, :len_keep]
         kept_batch = embedding.finalize(
-            AudioBatch(x=x_kept, mask=kept_mask, positions=ids_keep, keys=positioned.keys)
+            AudioBatch(x=x_kept, mask=kept_mask, positions=ids_keep)
         )
         encoder_out = strip_prefix(self.model.encode_embedded(kept_batch))
         prediction = self.decoder(

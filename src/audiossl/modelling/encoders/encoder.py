@@ -139,5 +139,4 @@ class Encoder(nn.Module):
             cls=None,
             hidden_states=tuple(hidden_states) if hidden_states is not None else None,
             num_prefix_tokens=batch.num_prefix_tokens,
-            keys=batch.keys,
         )
