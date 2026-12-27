@@ -503,16 +503,6 @@ def inspect_run(
         return RunPlan(Action.STOPPED, stop_request=request)
 
     action, error = _plan_action(spec, run_dir, status, retry_failed=retry_failed)
-    # A finished run can be accepted without its initial weights; a start or resume cannot.
-    # A folder already recorded without them (it had no inputs.json) carries on as before.
-    if (
-        "init_from.checkpoint" in changes and inputs["init_checkpoint_sha256"] == ""
-        and action in {Action.START, Action.RESUME}
-    ):
-        return RunPlan(Action.STALE, changes=changes, error=(
-            f"{spec.init_from.source_label}: the init_from.checkpoint file is unreadable: "
-            f"{spec.init_from.checkpoint!r}. Restore it or use a new name."
-        ))
     if (
         changes and "data fingerprint" in changes and action == Action.RESUME
         and (run_dir / "checkpoints" / "last.pt").is_file()

@@ -501,7 +501,7 @@ def test_eval_aggregator_is_eval_only_in_either_plugin_order(tmp_path, first):
     assert plugin_code_files(records, training_only=True) == ()
 
 
-def test_deleted_init_checkpoint_can_be_accepted_for_a_finished_run(tmp_path, monkeypatch):
+def test_deleted_init_checkpoint_can_be_accepted_unless_it_is_needed(tmp_path, monkeypatch):
     cfg = write_config(tmp_path / "config.json", name="deleted", max_steps=4)
     seed = tmp_path / "seed.pt"
     model = AudioModel(load_run_spec(cfg).train.model)
@@ -524,8 +524,12 @@ def test_deleted_init_checkpoint_can_be_accepted_for_a_finished_run(tmp_path, mo
     spec = load_run_spec(cfg)
 
     assert inspect_run(spec, finished).changes == ("init_from.checkpoint",)
-    blocked = inspect_run(spec, interrupted, accept_stale=True)
-    assert blocked.action == Action.STALE and "unreadable" in blocked.error
+    # last.pt already holds the weights, so an interrupted run needs the flag but not the file.
+    assert plan_run(spec, interrupted) == Action.STALE
+    assert plan_run(spec, interrupted, accept_stale=True) == Action.RESUME
+    never_started = tmp_path / "never_started"
+    failed, code = _run(cfg, never_started)
+    assert code != 0 and "seed.pt" in failed.error["message"], failed
     assert plan_run(spec, finished, accept_stale=True) == Action.SKIP
     assert main(["run", str(cfg), "--out", str(out), "--cpu", "--accept-stale"]) == 0
     assert _read(finished / "status.json")["state"] == "completed"
