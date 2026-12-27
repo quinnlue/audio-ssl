@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import signal
@@ -397,3 +398,18 @@ def test_stop_during_training_resume_matches_uninterrupted(tmp_path, devices, ca
     assert actual["model_state"].keys() == expected["model_state"].keys()
     for key, value in expected["model_state"].items():
         torch.testing.assert_close(actual["model_state"][key], value, rtol=0, atol=0)
+
+
+def test_relative_init_from_is_hashed_beside_its_config(tmp_path):
+    folder = tmp_path / "configs"
+    folder.mkdir()
+    cfg = write_config(folder / "config.json", max_steps=1)
+    model = AudioModel(load_run_spec(cfg).train.model)
+    torch.save({"model_state": model.state_dict()}, folder / "seed.pt")
+    _update(cfg, init_from={"checkpoint": "seed.pt"})
+    run_dir = tmp_path / "run"
+    result, code = _run(cfg, run_dir)
+    assert code == 0, result.error
+    digest = hashlib.sha256((folder / "seed.pt").read_bytes()).hexdigest()
+    assert _read(run_dir / "inputs.json")["init_checkpoint_sha256"] == digest
+    assert plan_run(load_run_spec(cfg), run_dir) == Action.SKIP

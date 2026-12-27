@@ -960,8 +960,12 @@ def execute_run(
         if inputs is not None:
             data_fingerprint = inputs["data_fingerprint"]
             if training_action and inputs["init_checkpoint_sha256"] == "":
-                path = spec.init_from.checkpoint
-                raise ValueError(f"{path}: init_from.checkpoint must reference a readable checkpoint")
+                init = spec.init_from
+                path = init.path  # Raises its own error for a path that cannot be resolved.
+                raise ValueError(
+                    f"{init.source_label}: init_from.checkpoint={init.checkpoint!r} could not be read "
+                    f"from {str(path)!r}. Set init_from.checkpoint to an existing file."
+                )
             if training_action or plan.changes:
                 write_json_atomic(run_dir / INPUTS_FILENAME, inputs)
         if action == Action.SKIP:

@@ -38,8 +38,8 @@ def capture_inputs(spec: RunSpec, run_dir: Path) -> dict[str, Any]:
     checkpoint = None
     if isinstance(init, InitFromCheckpoint):
         try:
-            checkpoint = checkpoint_sha256(Path(init.checkpoint).expanduser())
-        except OSError:
+            checkpoint = checkpoint_sha256(init.path)
+        except (OSError, ValueError):
             checkpoint = ""
     return {
         "schema_version": 1,
