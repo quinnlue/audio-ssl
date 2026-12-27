@@ -26,6 +26,7 @@ from audiotrainer.runs.execute import (
     _build_trainer,
     _with_device,
     _write_config,
+    check_publishable,
 )
 from audiotrainer.runs.ddp import (
     assert_devices_available,
@@ -320,6 +321,15 @@ def check_runs(
         check_gpu_mode(specs)
     except RunSpecValidationError as exc:
         raise QueueInputError(list(exc.messages)) from exc
+    unpublishable = []
+    # load_run_specs keeps the order of the files and refused any it could not load.
+    for spec, config_path in zip(specs, collect_config_paths(paths), strict=True):
+        try:
+            check_publishable(spec, str(config_path))
+        except (OSError, ValueError) as exc:
+            unpublishable.append(f"{config_path}: {exc}")
+    if unpublishable:
+        raise QueueInputError(unpublishable)
 
     device, slots = select_run_slots(
         specs,

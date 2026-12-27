@@ -23,6 +23,7 @@ from audiotrainer.runs.execute import (
     RunResult,
     _assert_identity,
     _write_config,
+    check_publishable,
     inspect_run,
     stop_queued_run,
 )
@@ -826,6 +827,15 @@ def run_queue(
     try:
         options = dict(retry_failed=retry_failed, accept_stale=accept_stale, resume_stopped=resume_stopped)
         plans = {spec.name: inspect_run(spec, out_dir / spec.name, **options) for spec in specs}
+        unpublishable = []
+        for spec, config_path in ((spec, path_by_name[spec.name]) for spec in specs):
+            if plans[spec.name].action in {Action.START, Action.RESUME}:
+                try:
+                    check_publishable(spec, str(config_path))
+                except (OSError, ValueError) as exc:
+                    unpublishable.append(f"{config_path}: {exc}")
+        if unpublishable:
+            raise QueueInputError(unpublishable)
         refusals = {
             name: plan for name, plan in plans.items() if plan.action in {Action.STALE, Action.INVALID}
         }

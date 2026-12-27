@@ -766,6 +766,25 @@ def _apply_init_weights(model: AudioModel, init_from, *, device: torch.device) -
     raise TypeError(f"unsupported init_from: {type(init_from)!r}")
 
 
+def check_publishable(spec: RunSpec, label: str) -> None:
+    """With ``run.hub`` set, fail before training if the run could never be uploaded."""
+    if spec.run.get("hub") is not None:
+        from audiotrainer.hub.format import preflight
+
+        preflight(spec, label)
+
+
+def _keep_plugin_sources(spec: RunSpec, run_dir: Path, attempt: int) -> None:
+    if spec.run.get("hub") is None:
+        return
+    from audiotrainer.hub.format import snapshot_plugins
+
+    try:
+        snapshot_plugins(run_dir, attempt, spec.plugins, spec.plugin_entries)
+    except Exception as exc:  # noqa: BLE001 — an upload problem never ends training
+        print(f"Hub upload could not copy the plugin sources ({type(exc).__name__})", file=sys.stderr)
+
+
 def _write_config(spec: RunSpec, run_dir: Path) -> None:
     payload = spec.to_json(resolved=True)
     payload["identity"] = run_identity(spec)
@@ -1162,6 +1181,8 @@ def execute_run(
                 reset_metrics(metrics_path)
                 _sync_eval_step_logs(run_dir, None)
 
+        if training_action:
+            check_publishable(spec, "run config")
         if action == Action.START:
             _write_config(spec, run_dir)
         elif action == Action.RESUME and not (run_dir / "config.json").exists():
@@ -1210,6 +1231,7 @@ def execute_run(
                     resumed_from_step=resumed_step,
                     init_checkpoint_sha256=init_ckpt_hash,
                 )
+                _keep_plugin_sources(spec, run_dir, attempt)
                 with tempfile.TemporaryDirectory(prefix=".rank-config-", dir=run_dir) as directory:
                     launch_cfg = Path(directory) / "config.json"
                     write_json_atomic(launch_cfg, spec.to_json())
@@ -1279,6 +1301,7 @@ def execute_run(
                         resumed_from_step=resumed_step,
                         init_checkpoint_sha256=init_ckpt_hash,
                     )
+                    _keep_plugin_sources(spec, run_dir, attempt)
                 checkpoint_cb = _bind_callbacks(trainer, interrupt_cb, status_cb, run_config, run_dir)
                 status["total_optimizer_steps"] = trainer._total_optimizer_steps
 
