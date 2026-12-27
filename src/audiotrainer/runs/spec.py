@@ -708,7 +708,9 @@ def build_eval_requests(
         if request is None:
             continue
         requests.append(request)
-        _check_eval(request.eval, file_label, "eval", errors, plugin_records, Path(base_dir))
+        _check_eval(
+            request.eval, file_label, request.eval.type_name, errors, plugin_records, Path(base_dir)
+        )
     if errors:
         raise RunSpecValidationError(errors)
     return requests
