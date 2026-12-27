@@ -114,7 +114,8 @@ def test_observers_do_not_change_the_trained_model(
 ) -> None:
     import wandb as wandb_module
 
-    monkeypatch.setattr(wandb_module, "init", Mock(return_value=Mock(spec=["log", "finish"])))
+    wandb_run = Mock(spec=["log", "define_metric", "finish"])
+    monkeypatch.setattr(wandb_module, "init", Mock(return_value=wandb_run))
     setup = observer(tmp_path)
     bare = DEFAULT_CASE.run(num_batches=4, max_epochs=2)
     bare_trace = bare.fit()
