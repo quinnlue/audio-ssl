@@ -31,6 +31,7 @@ from audiossl.runtime import configure_runtime
 
 from audiotrainer.build import build_trainer
 from audiotrainer.callbacks import Callback, Checkpoint
+from audiotrainer.callbacks.checkpoint import _atomic_save
 from audiotrainer.evals.launch import clear_work_folders
 from audiotrainer.fingerprint import config_fingerprint
 from audiotrainer.runs.ddp import (
@@ -48,6 +49,7 @@ from audiotrainer.runs.files import (
     truncate_metrics,
     write_attempt_record,
     write_json_atomic,
+    write_text_atomic,
 )
 from audiotrainer.runs.inputs import (
     INPUTS_FILENAME,
@@ -863,6 +865,74 @@ def _bind_callbacks(
     return checkpoint_cb
 
 
+def _reconcile_final_eval_metrics(
+    run_dir: Path, result: RunResult, spec: RunSpec, names: set[str], scored: dict[str, Any],
+) -> RunResult:
+    """Apply final periodic evals scored after the trainer closed its log."""
+    names &= scored.keys()
+    last = run_dir / "checkpoints" / "last.pt"
+    if not names or not last.is_file():
+        return result
+    payload = torch.load(last, map_location="cpu", weights_only=False)
+    step = payload["optimizer_step"]
+    if step != result.optimizer_steps:
+        return result
+
+    prefixes = tuple(f"val/{name}/" for name in names)
+    produced = {
+        f"val/{name}/{key}": value
+        for name in names for key, value in scored[name].get("metrics", {}).items()
+    }
+    path = run_dir / "metrics.jsonl"
+    previous = path.read_text(encoding="utf-8") if path.is_file() else ""
+    lines = []
+    for line in previous.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue  # A partial line left by a crash.
+        if row.get("event") == "validation" and row.get("optimizer_step") == step:
+            remaining = {key: value for key, value in row.items() if not key.startswith(prefixes)}
+            if remaining != row:
+                if any(key.startswith("val/") for key in remaining):
+                    lines.append(json.dumps(remaining, sort_keys=True))
+                continue
+        lines.append(line)
+    if produced:
+        lines.append(json.dumps({
+            "event": "validation", "epoch": payload["epoch"], "optimizer_step": step, **produced,
+        }, sort_keys=True))
+    text = "".join(f"{line}\n" for line in lines)
+    if text != previous:
+        write_text_atomic(path, text)
+
+    final_metrics = {
+        key: value for key, value in result.final_val_metrics.items() if not key.startswith(prefixes)
+    }
+    final_metrics.update(produced)
+    best = result.best
+    config = spec.run_config(run_dir).checkpoint
+    value = produced.get(config.monitor)
+    if config.save_best and value is not None:
+        current = best if best and best["metric"] == config.monitor else None
+        best_path = last.with_name("best.pt")
+        candidate = {"metric": config.monitor, "value": value, "optimizer_step": step}
+        if (
+            current is None or current["optimizer_step"] == step
+            or (value < current["value"] if config.mode == "min" else value > current["value"])
+        ):
+            if candidate != current or not best_path.is_file():
+                # Preserve the checkpoint's optimizer, scaler, RNG and epoch cursor.
+                payload["last_val_metrics"] = final_metrics
+                payload["best_metric"] = value
+                payload["best_optimizer_step"] = step
+                _atomic_save(payload, best_path)
+            best = candidate
+    return replace(
+        result, final_val_metrics=final_metrics, best=best, checkpoints=_checkpoint_rel_paths(run_dir),
+    )
+
+
 def run_eval_stage(
     spec: RunSpec,
     run_dir: Path,
@@ -910,6 +980,8 @@ def run_eval_stage(
             should_stop=lambda: stop_requested() or read_stop_request(run_dir) is not None,
         )
         summaries.update(scored)
+        periodic = {request.name for request in pending if request.every_n_steps is not None}
+        result = _reconcile_final_eval_metrics(run_dir, result, spec, periodic, scored)
     evals = {**result.evals, **summaries}
     if read_stop_request(run_dir) is not None:
         return replace(result, state="stopped", evals=evals)

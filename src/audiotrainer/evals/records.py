@@ -15,7 +15,7 @@ from typing import Any
 from audiotrainer.evals.rng import isolate_random_state
 from audiotrainer.evals.source import eval_source_record
 from audiotrainer.provenance import git_state
-from audiotrainer.runs.files import write_json_atomic
+from audiotrainer.runs.files import write_json_atomic, write_text_atomic
 from audiotrainer.runs.spec import EvalRequest, RunSpec
 
 SCHEMA_VERSION = 1
@@ -199,22 +199,18 @@ def read_step_row(run_dir: Path, name: str, step: int) -> dict[str, Any] | None:
 def write_step_row(run_dir: Path, name: str, row: dict[str, Any]) -> None:
     """Add ``row`` to the step log. It replaces a line for the same step."""
     path = steps_path(run_dir, name)
-    path.parent.mkdir(parents=True, exist_ok=True)
     lines: list[str] = []
-    if path.exists():
-        for line in path.read_text(encoding="utf-8").splitlines():
-            try:
-                if json.loads(line).get("optimizer_step") != row["optimizer_step"]:
-                    lines.append(line)
-            except (ValueError, AttributeError):
-                continue  # A line cut short by a crash.
+    previous = path.read_text(encoding="utf-8") if path.exists() else ""
+    for line in previous.splitlines():
+        try:
+            if json.loads(line).get("optimizer_step") != row["optimizer_step"]:
+                lines.append(line)
+        except (ValueError, AttributeError):
+            continue  # A line cut short by a crash.
     lines.append(json.dumps(row, sort_keys=True, default=str))
-    temporary = path.with_name(path.name + ".tmp")
-    with temporary.open("w", encoding="utf-8") as stream:
-        stream.write("\n".join(lines) + "\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    text = "\n".join(lines) + "\n"
+    if text != previous:
+        write_text_atomic(path, text)
 
 
 __all__ = [

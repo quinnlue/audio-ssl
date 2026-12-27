@@ -47,12 +47,16 @@ if hasattr(os, "register_at_fork"):
 def write_json_atomic(path: Path, payload: Any) -> None:
     """Write JSON via a tempfile, fsync, and ``os.replace``."""
 
+    write_text_atomic(path, json.dumps(payload, indent=2, sort_keys=True, default=str))
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    """Write text via a tempfile, fsync, and ``os.replace``."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    data = json.dumps(payload, indent=2, sort_keys=True, default=str)
-    with open(tmp, "w", encoding="utf-8") as fp:
-        fp.write(data)
+    with tmp.open("w", encoding="utf-8") as fp:
+        fp.write(text)
         fp.flush()
         os.fsync(fp.fileno())
     os.replace(tmp, path)
@@ -182,13 +186,7 @@ def truncate_metrics(path: Path, optimizer_step: int) -> None:
             continue
         if int(step) <= optimizer_step:
             lines.append(line)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    payload = ("\n".join(lines) + "\n") if lines else ""
-    with open(tmp, "w", encoding="utf-8") as fp:
-        fp.write(payload)
-        fp.flush()
-        os.fsync(fp.fileno())
-    os.replace(tmp, path)
+    write_text_atomic(path, "".join(f"{line}\n" for line in lines))
 
 
 def _git_root() -> Path:

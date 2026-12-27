@@ -183,9 +183,15 @@ def _gone(pid: int, timeout: float = 10.0) -> bool:
     return False
 
 
-def _worker(config: Path, run_dir: Path, module: str = "audiotrainer.runs.worker", **env: str):
+def _worker(
+    config: Path, run_dir: Path, module: str = "audiotrainer.runs.worker", *,
+    retry: bool = False, **env: str,
+):
+    command = [sys.executable, "-m", module, str(config), str(run_dir), "--device", "cpu"]
+    if retry:
+        command.append("--retry-failed")
     return subprocess.Popen(
-        [sys.executable, "-m", module, str(config), str(run_dir), "--device", "cpu"],
+        command,
         env=_env(**env), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
@@ -562,3 +568,49 @@ class UnfingerprintedProbe(ProbeEval):
     assert _steps(run_dir, "fails") == [(1, "failed")]
     assert _steps(run_dir, "uncached") == [(1, "completed")]
     assert not (run_dir / "evals" / "history").exists()
+
+
+@pytest.mark.parametrize("crash", [False, True])
+def test_retried_final_eval_repairs_validation_and_best(tmp_path: Path, crash: bool) -> None:
+    plugin = PROBE.replace('if self.mode == "raise":', 'if (ctx.run_dir / "fail-eval").exists():')
+    config = _config(
+        tmp_path / "retried", plugin=plugin, max_steps=1,
+        evals=[_probe("one", 1, scores=[0.9])],
+        data={"num_val_examples": 2}, run={
+            "evaluation": {"every_n_steps": 100, "at_train_end": False},
+            "checkpoint": {"save_best": True, "monitor": "val/one/score", "mode": "max"},
+        },
+    )
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    fail = run_dir / "fail-eval"
+    fail.touch()
+    assert _finish(_worker(config, run_dir)) == 3, _log(run_dir)
+    assert _steps(run_dir, "one") == [(1, "failed")]
+    fail.unlink()
+
+    if crash:
+        process = _worker(
+            config, run_dir, "tests.runs.signal_worker",
+            EXIT_AFTER_EVAL_RECORD="1", retry=True,
+        )
+        assert _finish(process) == 92
+        assert _read(run_dir / "evals" / "one.json")["state"] == "completed"
+        assert _steps(run_dir, "one") == [(1, "failed")]
+    assert _finish(_worker(config, run_dir, retry=True)) == 0, _log(run_dir)
+    assert _steps(run_dir, "one") == [(1, "completed")]
+    assert _logged(run_dir, "one") == [1]
+    result = _read(run_dir / "result.json")
+    assert result["final_val_metrics"]["val/one/score"] == 0.9
+    assert result["best"] == {"metric": "val/one/score", "value": 0.9, "optimizer_step": 1}
+    best_path = run_dir / result["checkpoints"]["best"]
+    best = torch.load(best_path, map_location="cpu", weights_only=False)
+    assert (best["optimizer_step"], best["best_metric"]) == (1, 0.9)
+    _assert_same(best["model_state"], _last(run_dir)["model_state"])
+    assert _calls(run_dir) == ["ok 1", "ok 1"]
+
+    paths = [best_path, run_dir / "metrics.jsonl", run_dir / "evals" / "one.steps.jsonl"]
+    before = [path.read_bytes() for path in paths]
+    assert _finish(_worker(config, run_dir, retry=True)) == 0
+    assert [path.read_bytes() for path in paths] == before
+    assert _calls(run_dir) == ["ok 1", "ok 1"]

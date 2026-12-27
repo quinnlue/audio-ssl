@@ -196,6 +196,11 @@ def run_evals_on_folder(
     meta = checkpoint_meta(run_dir, path)
     status = on_status or (lambda name: None)
     summaries: dict[str, Any] = {}
+    def collect(request: EvalRequest, record: dict[str, Any]) -> None:
+        if log_steps and request.every_n_steps is not None:
+            write_step_row(run_dir, request.name, step_row(record))
+        summaries[request.name] = summarize(record)
+
     todo = []
     for request in requests:
         record = stored_record(
@@ -204,13 +209,11 @@ def run_evals_on_folder(
         if record is None:
             todo.append(request)
         else:
-            summaries[request.name] = summarize(record)
+            collect(request, record)
 
     def save(request: EvalRequest, record: dict[str, Any]) -> None:
         write_result(run_dir, record)
-        if log_steps and request.every_n_steps is not None:
-            write_step_row(run_dir, request.name, step_row(record))
-        summaries[request.name] = summarize(record)
+        collect(request, record)
 
     current: list[str | None] = [None]
 
