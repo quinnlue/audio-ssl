@@ -1,0 +1,399 @@
+"""Stale input reporting and checkpoint-safe, file-based stops."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+
+from audiossl.modelling.model import AudioModel
+from audiotrainer.callbacks.validation import ValidationCallback
+from audiotrainer.plugins import load_plugins, plugin_code_files, plugin_code_hashes
+from audiotrainer.runs import execute, queue
+from audiotrainer.runs.cli import main
+from audiotrainer.runs.execute import Action, execute_run, inspect_run, plan_run
+from audiotrainer.runs.files import write_json_atomic
+from audiotrainer.runs.spec import load_run_spec
+from audiotrainer.runs.stop import request_stop
+
+from tests.runs.test_run_recovery import write_config
+
+
+def _read(path: Path):
+    return json.loads(path.read_text())
+
+
+def _update(path: Path, **changes):
+    payload = _read(path)
+    payload.update(changes)
+    write_json_atomic(path, payload)
+
+
+def _snapshot(path: Path):
+    return {file.relative_to(path): (file.stat().st_mtime_ns, file.read_bytes())
+            for file in path.rglob("*") if file.is_file()}
+
+
+def _run(config: Path, run_dir: Path, **flags):
+    return execute_run(load_run_spec(config), run_dir, device="cpu", **flags)
+
+
+def _cli(*args: str | Path) -> subprocess.CompletedProcess:
+    command = [sys.executable, "-m", "audiotrainer.runs.cli", *map(str, args)]
+    with subprocess.Popen(
+        command, env={**os.environ, "OMP_NUM_THREADS": "1"}, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=180)
+        except subprocess.TimeoutExpired:
+            process.send_signal(signal.SIGTERM)
+            try:
+                process.communicate(timeout=20)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate(timeout=10)
+            raise
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
+def _score_plugin(path: Path) -> Path:
+    path.write_text(
+        "from audiotrainer.evals import Eval, register_eval\n"
+        "from audiotrainer.runs.stop import request_stop\n"
+        "@register_eval('controlled_stop_score', overwrite=True)\n"
+        "class Score(Eval):\n"
+        "    def run(self, model, ctx):\n"
+        "        marker = ctx.run_dir / 'arm-stop'\n"
+        "        if marker.exists():\n"
+        "            marker.unlink()\n"
+        "            request_stop(ctx.run_dir, 'monitor threshold')\n"
+        "        return {'score': 1.0}\n"
+    )
+    return path
+
+
+def test_registry_classification_and_recursive_files(tmp_path, monkeypatch):
+    package = tmp_path / "issue14_package"
+    package.mkdir()
+    init = package / "__init__.py"
+    init.touch()
+    plugin = package / "plugin.py"
+    helper = package / "helper.py"
+    deeper = package / "deeper.py"
+    helper.write_text("from . import deeper\n")
+    deeper.write_text("from . import helper\n")
+    plugin.write_text(
+        "from audiotrainer.evals import Eval, register_eval\n"
+        "from audiossl.config import register_config\n"
+        "from audiossl.modelling.registry import OBJECTIVES\n"
+        "from dataclasses import dataclass\n"
+        "from typing import Literal\n"
+        "@register_config('objective')\n"
+        "@dataclass(frozen=True)\n"
+        "class ObjectiveConfig:\n"
+        "    type: Literal['issue14_local_objective'] = 'issue14_local_objective'\n"
+        "@OBJECTIVES.register('issue14_local_objective')\n"
+        "class Objective: pass\n"
+        "@register_eval('issue14_mixed')\n"
+        "class Mixed(Eval): pass\n"
+        "def local_import():\n"
+        "    from . import helper\n"
+    )
+    eval_plugin = _score_plugin(tmp_path / "issue14_eval_only.py")
+    passive = tmp_path / "issue14_passive.py"
+    passive.write_text("# Registers nothing\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    records = load_plugins(["issue14_package.plugin", eval_plugin.name, passive.name], tmp_path)
+    assert [record.eval_only for record in records] == [False, True, False]
+    assert set(plugin_code_files(records, training_only=True)) == {init, plugin, helper, deeper, passive}
+    before = plugin_code_hashes(records)
+    deeper.write_text("from . import helper\n# another edit\n")
+    after = plugin_code_hashes(records)
+    assert {path for path in before if before[path] != after[path]} == {deeper}
+
+
+def test_queue_reports_plugin_staleness_without_changing_folder(tmp_path, capsys):
+    plugin = tmp_path / "issue14_train_entry.py"
+    helper = tmp_path / "issue14_train_helper.py"
+    plugin.write_text("def deferred():\n    import issue14_train_helper\n")
+    helper.write_text("VALUE = 1\n")
+    eval_plugin = _score_plugin(tmp_path / "issue14_train_eval.py")
+    cfg = write_config(tmp_path / "train.json", name="train", max_steps=2)
+    _update(cfg, plugins=[plugin.name, eval_plugin.name])
+    out = tmp_path / "runs"
+    run_dir = out / "train"
+    assert _run(cfg, run_dir)[1] == 0
+    inputs = _read(run_dir / "inputs.json")
+    assert set(inputs["code"]) == {os.path.relpath(path, run_dir) for path in (plugin, helper)}
+
+    with eval_plugin.open("a") as fp:
+        fp.write("# eval edit\n")
+    assert plan_run(load_run_spec(cfg), run_dir) == Action.SKIP
+    legacy_inputs = run_dir / "inputs.json"
+    legacy_inputs.unlink()
+    plugin.write_text(plugin.read_text() + "# plugin edit\n")
+    assert plan_run(load_run_spec(cfg), run_dir) == Action.SKIP
+    write_json_atomic(legacy_inputs, inputs)
+    assert plan_run(load_run_spec(cfg), run_dir) == Action.STALE
+    helper.write_text("VALUE = 200\n")
+    before = _snapshot(run_dir)
+    other = write_config(tmp_path / "other.json", name="other", max_steps=1)
+    stale_run = _cli("run", cfg, other, "--out", out, "--cpu", "--json")
+    assert stale_run.returncode == 1, stale_run.stderr
+    rows = [json.loads(line) for line in stale_run.stdout.splitlines()]
+    stale = next(row for row in rows if row.get("state") == "stale")
+    expected = {f"plugin {os.path.relpath(path, run_dir)}" for path in (plugin, helper)}
+    assert set(stale["changes"]) == expected
+    summary = {row["name"]: row for row in _read(out / "queue.json")["runs"]}
+    assert set(summary["train"]["changes"]) == expected
+    assert summary["other"]["state"] == "completed"
+    assert _snapshot(run_dir) == before
+
+    assert main(["run", str(cfg), "--out", str(out), "--cpu"]) == 1
+    assert "train: stale" in capsys.readouterr().out
+    accepted = _cli("run", cfg, "--out", out, "--cpu", "--accept-stale")
+    assert accepted.returncode == 0, accepted.stderr
+    after = _snapshot(run_dir)
+    assert {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)} == {
+        Path("inputs.json")
+    }
+
+
+def test_checkpoint_and_data_changes_and_interrupted_acceptance(tmp_path, monkeypatch):
+    cfg = write_config(tmp_path / "seed.json", max_steps=1)
+    seed_dir = tmp_path / "seed"
+    assert _run(cfg, seed_dir)[1] == 0
+    checkpoint = seed_dir / "checkpoints" / "last.pt"
+    plugin = tmp_path / "issue14_fingerprint_source.py"
+    plugin.write_text(
+        "from pathlib import Path\n"
+        "from audiotrainer.plugins import register_data\n"
+        "from audiotrainer.synthetic_data import SyntheticDataSource\n"
+        "@register_data('issue14_fingerprint')\n"
+        "class Source(SyntheticDataSource):\n"
+        "    fingerprint_file: str\n"
+        "    def fingerprint(self):\n"
+        "        return Path(self.fingerprint_file).read_text()\n"
+    )
+    data_file = tmp_path / "fingerprint"
+    data_file.write_text("original fingerprint")
+    cfg = write_config(tmp_path / "init.json", max_steps=4)
+    data = _read(cfg)["data"] | {"type": "issue14_fingerprint", "fingerprint_file": str(data_file)}
+    _update(cfg, plugins=[plugin.name], init_from={"checkpoint": str(checkpoint)}, data=data)
+    finished = tmp_path / "finished"
+    interrupted = tmp_path / "interrupted"
+    assert _run(cfg, finished)[1] == 0
+    manifest = _read(finished / "inputs.json")
+    assert manifest["data_fingerprint"] == "original fingerprint"
+    assert _read(finished / "attempts" / "0001.json")["init_checkpoint_sha256"] == manifest["init_checkpoint_sha256"]
+    assert len(manifest["init_checkpoint_sha256"]) == 64
+
+    hook = execute._InterruptCallback.on_optimizer_step
+
+    def interrupt(callback, state, ctx):
+        callback._stop.requested = True
+        hook(callback, state, ctx)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(execute._InterruptCallback, "on_optimizer_step", interrupt)
+        assert _run(cfg, interrupted)[1] == 4
+
+    # A valid checkpoint at the same path, with identical model weights.
+    payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    torch.save(payload | {"extra_metadata": "replaced"}, checkpoint)
+    spec = load_run_spec(cfg)
+    assert inspect_run(spec, finished).changes == ("init_from.checkpoint",)
+    data_file.write_text("changed fingerprint")
+    before = _snapshot(interrupted)
+    blocked = inspect_run(spec, interrupted, accept_stale=True)
+    assert blocked.action == Action.STALE
+    assert blocked.changes == ("data fingerprint", "init_from.checkpoint")
+    assert "cannot resume" in blocked.error
+    assert _run(cfg, interrupted, accept_stale=True)[1] != 0
+    assert _snapshot(interrupted) == before
+
+    result, code = _run(cfg, finished, accept_stale=True)
+    assert code == 0 and result.data_fingerprint == "original fingerprint"
+    assert _read(finished / "inputs.json")["data_fingerprint"] == "changed fingerprint"
+    data_file.write_text("original fingerprint")
+    with plugin.open("a") as fp:
+        fp.write("# safe training code edit\n")
+    assert plan_run(spec, interrupted) == Action.STALE
+    assert _run(cfg, interrupted, accept_stale=True)[1] == 0
+    assert _read(interrupted / "attempts" / "0002.json")["resumed_from_optimizer_step"] == 1
+
+    data_file.write_text("")
+    _update(finished / "inputs.json", data_fingerprint="")
+    assert plan_run(spec, finished) == Action.STALE
+    assert plan_run(spec, finished, accept_stale=True) == Action.STALE
+    data_file.unlink()
+    assert plan_run(spec, finished) == Action.STALE
+
+
+def test_legacy_interrupted_and_unknown_state(tmp_path):
+    cfg = write_config(tmp_path / "config.json", max_steps=2)
+    run_dir = tmp_path / "run"
+    assert _run(cfg, run_dir)[1] == 0
+    (run_dir / "inputs.json").unlink()
+    (run_dir / "result.json").unlink()
+    _update(run_dir / "status.json", state="future-state")
+    before = _snapshot(run_dir)
+    assert plan_run(load_run_spec(cfg), run_dir) == Action.INVALID
+    assert _run(cfg, run_dir)[1] != 0
+    assert _snapshot(run_dir) == before
+    (run_dir / "checkpoints" / "model.safetensors").unlink()
+    _update(run_dir / "status.json", state="interrupted")
+    assert plan_run(load_run_spec(cfg), run_dir) == Action.RESUME
+    assert _run(cfg, run_dir)[1] == 0
+    assert _read(run_dir / "attempts" / "0002.json")["resumed_from_optimizer_step"] == 2
+
+
+@pytest.mark.parametrize("devices", [1, 2])
+def test_stop_before_queue_launch_and_resume(tmp_path, monkeypatch, devices):
+    cfg = write_config(tmp_path / "config.json", name="queued", max_steps=2)
+    _update(cfg, devices=devices)
+    out = tmp_path / "runs"
+    run_dir = out / "queued"
+    schedule = queue.run_jobs
+
+    def request_after_planning(jobs, slots, **kwargs):
+        assert len(jobs) == 1
+        assert main(["stop", str(run_dir), "--reason", "before launch"]) == 0
+        outcomes, signal = schedule(jobs, slots, **kwargs)
+        assert not outcomes[0].started
+        return outcomes, signal
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "run_jobs", request_after_planning)
+        # Even --resume-stopped must honor a new request after planning.
+        assert main(["run", str(cfg), "--out", str(out), "--cpu", "--resume-stopped"]) == 0
+    status = _read(run_dir / "status.json")
+    assert (status["state"], status["attempt"], status["stop_reason"]) == ("stopped", 0, "before launch")
+    assert not (run_dir / "attempts").exists()
+    before = _snapshot(run_dir)
+    assert main(["run", str(cfg), "--out", str(out), "--cpu"]) == 0
+    assert _snapshot(run_dir) == before
+
+    resumed = _cli("run", cfg, "--out", out, "--cpu", "--resume-stopped")
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    assert _read(run_dir / "status.json")["state"] == "completed"
+    assert not (run_dir / "stop_requested.json").exists()
+
+
+def test_stop_during_startup(tmp_path, monkeypatch):
+    cfg = write_config(tmp_path / "config.json")
+    run_dir = tmp_path / "run"
+    build = execute._build_trainer
+
+    def build_and_stop(*args, **kwargs):
+        trainer = build(*args, **kwargs)
+        request_stop(run_dir, "trainer startup")
+        return trainer
+
+    monkeypatch.setattr(execute, "_build_trainer", build_and_stop)
+    result, code = _run(cfg, run_dir)
+    assert code == 0 and result.state == "stopped" and result.optimizer_steps == 0
+    assert result.stop_reason == "trainer startup"
+    assert not (run_dir / "checkpoints" / "last.pt").exists()
+
+
+def test_stop_during_validation(tmp_path, monkeypatch):
+    cfg = write_config(tmp_path / "config.json", max_steps=5)
+    _update(cfg, data=_read(cfg)["data"] | {"num_val_examples": 4}, run={
+        "evaluation": {"every_n_steps": 2, "at_train_end": False},
+    })
+    run_dir = tmp_path / "run"
+    validate = ValidationCallback._run_validation
+
+    def validate_and_stop(callback, state):
+        request_stop(run_dir, "validation")
+        validate(callback, state)
+
+    monkeypatch.setattr(ValidationCallback, "_run_validation", validate_and_stop)
+    result, code = _run(cfg, run_dir)
+    assert code == 0 and result.state == "stopped"
+    assert result.optimizer_steps == 2 and result.final_val_metrics
+    assert (run_dir / "checkpoints" / "last.pt").is_file()
+
+
+def test_stop_during_final_evals_and_explicit_eval(tmp_path):
+    cfg = write_config(tmp_path / "config.json", name="evals", max_steps=2)
+    plugin = _score_plugin(tmp_path / "issue14_final_eval.py")
+    _update(cfg, plugins=[plugin.name], evals=[
+        {"type": "controlled_stop_score", "name": "first"},
+        {"type": "controlled_stop_score", "name": "second"},
+    ])
+    out = tmp_path / "runs"
+    run_dir = out / "evals"
+    run_dir.mkdir(parents=True)
+    (run_dir / "arm-stop").touch()
+    result, code = _run(cfg, run_dir)
+    assert code == 0 and result.state == "stopped"
+    assert set(result.evals) == {"first"}
+    assert not (run_dir / "evals" / "second.json").exists()
+    assert _read(run_dir / "status.json")["training_finished"]
+    checkpoint = (run_dir / "checkpoints" / "last.pt").read_bytes()
+    request = tmp_path / "eval.json"
+    write_json_atomic(request, {"type": "controlled_stop_score", "name": "manual", "plugins": [str(plugin)]})
+    manual = _cli("eval", run_dir, "--eval", request, "--cpu")
+    assert manual.returncode == 0, manual.stdout + manual.stderr
+    assert _read(run_dir / "status.json")["state"] == "stopped"
+    assert (run_dir / "evals" / "manual.json").is_file()
+    result, code = _run(cfg, run_dir, resume_stopped=True)
+    assert code == 0 and result.state == "completed"
+    assert set(result.evals) == {"first", "second", "manual"}
+    assert _read(run_dir / "status.json")["attempt"] == 1
+    assert (run_dir / "checkpoints" / "last.pt").read_bytes() == checkpoint
+
+
+@pytest.mark.parametrize("devices", [1, 2])
+def test_stop_during_training_resume_matches_uninterrupted(tmp_path, devices, capsys):
+    cfg = write_config(tmp_path / "config.json", name="resume", max_steps=5)
+    plugin = _score_plugin(tmp_path / f"issue14_ddp_score_{devices}.py")
+    _update(cfg, devices=devices, plugins=[plugin.name], evals=[
+        {"type": "controlled_stop_score", "name": "score", "every_n_steps": 2},
+    ])
+    if devices == 2:
+        initial = tmp_path / "initial.pt"
+        model = AudioModel(load_run_spec(cfg).train.model)
+        torch.save({"model_state": model.state_dict()}, initial)
+        _update(cfg, init_from={"checkpoint": str(initial)})
+    out = tmp_path / "stoppable"
+    run_dir = out / "resume"
+    run_dir.mkdir(parents=True)
+    (run_dir / "arm-stop").touch()
+    stopped = _cli("run", cfg, "--out", out, "--cpu")
+    assert stopped.returncode == 0, stopped.stdout + stopped.stderr
+    status = _read(run_dir / "status.json")
+    assert (status["state"], status["optimizer_step"], status["stop_reason"]) == (
+        "stopped", 2, "monitor threshold",
+    )
+    assert not (run_dir / "evals" / "score.json").exists()
+    if devices == 2:
+        digest = _read(run_dir / "inputs.json")["init_checkpoint_sha256"]
+        assert len(digest) == 64
+        assert _read(run_dir / "attempts" / "0001.json")["init_checkpoint_sha256"] == digest
+    assert main(["status", str(out), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "stopped"
+    resumed = _cli("run", cfg, "--out", out, "--cpu", "--resume-stopped")
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    assert _read(run_dir / "attempts" / "0002.json")["resumed_from_optimizer_step"] == 2
+    assert not (run_dir / "stop_requested.json").exists()
+
+    baseline = tmp_path / "uninterrupted"
+    full = _cli("run", cfg, "--out", baseline, "--cpu")
+    assert full.returncode == 0, full.stdout + full.stderr
+    actual = torch.load(run_dir / "checkpoints" / "last.pt", map_location="cpu", weights_only=False)
+    expected = torch.load(baseline / "resume/checkpoints/last.pt", map_location="cpu", weights_only=False)
+    assert actual["optimizer_step"] == expected["optimizer_step"] == 5
+    assert actual["config_fingerprint"] == expected["config_fingerprint"]
+    assert actual["model_state"].keys() == expected["model_state"].keys()
+    for key, value in expected["model_state"].items():
+        torch.testing.assert_close(actual["model_state"][key], value, rtol=0, atol=0)
