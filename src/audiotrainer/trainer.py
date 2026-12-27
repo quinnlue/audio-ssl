@@ -17,7 +17,6 @@ from typing import Any
 import torch
 from torch.utils.data import DataLoader
 
-from audiossl.data.sampler import EpochSampler
 from audiossl.config import (
     AudioSSLTrainingConfig,
     MixedPrecisionConfig,
@@ -25,6 +24,7 @@ from audiossl.config import (
 )
 from audiossl.config.batch_dataclasses import AudioBatch, ObjectiveOutput
 from audiossl.config.run import RunConfig
+from audiossl.data.sampler import EpochSampler
 from audiossl.distributed import (
     all_reduce_any,
     all_reduce_mean,

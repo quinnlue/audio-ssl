@@ -89,9 +89,10 @@ write_dataset([row], Path(__file__).parent / "data" / "pcm", decoder="pcm_s16le"
 | `sample_rate` | yes | Rate the model hears. A `melspec` or `kaldi_fbank` processor's `sr` must equal it |
 | `crop_seconds` | yes | Longest stretch of a clip used at once |
 
-- Relative paths are read from the config file's folder, in eval files too. `config.json` in
-  a run folder also records the absolute path as `resolved_train` and `resolved_val`. After
-  moving data, change `train` or `val` and delete the matching `resolved_` field.
+- Relative paths are read from the config file's folder, in eval files too. For those,
+  `config.json` in a run folder also records the absolute path as `resolved_train` and
+  `resolved_val`. If the data moves and you want to score that run again, put the new absolute
+  path there.
 - Each clip is decoded, mixed to mono, resampled and cropped. Shorter clips are padded and
   masked, not dropped.
 - A training crop's start is random and depends only on the run seed, the epoch and the row,
