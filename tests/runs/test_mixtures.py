@@ -605,3 +605,18 @@ def test_mixture_fingerprint_covers_source_label_names(root: Path) -> None:
 
     assert audio.fingerprint() == audio_before
     assert mixture.fingerprint() != mix_before
+
+
+def test_sft_eval_infers_the_shared_mixture_classes(root: Path) -> None:
+    evaluation = {
+        "type": "sft", "name": "tune", "data": _mixture(),
+        "trainer": {
+            "optimizer": {"type": "adamw", "lr": 0.001},
+            "scheduler": {"type": "constant"},
+            "batch": {"per_device_batch_size": 4},
+            "loop": {"max_steps": 1},
+        },
+    }
+    _write(root / "configs" / "run.json", _audio(), evals=[evaluation])
+    result = _realssl("check", "configs/run.json", "--cpu", cwd=root)
+    assert result.returncode == 0, result.stdout + result.stderr
