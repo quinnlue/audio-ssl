@@ -290,6 +290,29 @@ def test_result_is_reused_only_for_the_same_code_and_data(tmp_path: Path) -> Non
     assert plan_run(spec, run_dir) == Action.EVALS_ONLY
 
 
+def test_eval_data_without_a_fingerprint_still_works_but_is_never_reused(tmp_path: Path) -> None:
+    (tmp_path / "bare_data.py").write_text("""
+from audiotrainer.plugins import register_data
+from audiotrainer.synthetic_data import SyntheticDataSource
+
+
+@register_data("bare_data")
+class BareData(SyntheticDataSource):
+    def fingerprint(self):
+        raise NotImplementedError
+""")
+    config = write_config(tmp_path / "config.json", max_steps=1)
+    payload = json.loads(config.read_text())
+    payload["plugins"] = ["bare_data.py"]
+    data = {"type": "bare_data", "num_examples": 8, "num_val_examples": 4, "length": 640, "num_classes": 2}
+    payload["evals"] = [{"type": "linear_probe", "name": "probe", "data": data}]
+    config.write_text(json.dumps(payload))
+    spec = load_run_spec(config)
+    result, code = execute_run(spec, tmp_path / "run", device="cpu")
+    assert (code, result.evals["probe"]["state"]) == (0, "completed")
+    assert plan_run(spec, tmp_path / "run") == Action.EVALS_ONLY
+
+
 # --- loggers in the training process ------------------------------------------------------
 
 

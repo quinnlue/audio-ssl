@@ -17,6 +17,7 @@ import torch
 
 from audiossl.data import write_dataset
 from audiotrainer.fingerprint import experiment_payload
+from audiotrainer.runs.execute import Action, plan_run
 from audiotrainer.runs.spec import (
     RunSpecValidationError,
     load_run_spec,
@@ -183,6 +184,8 @@ def test_realssl_run_trains_and_probes(root: Path, objective) -> None:
     for name in ("probe", "own"):
         assert report["evals"][name]["state"] == "completed", report["evals"]
         assert 0.0 <= report["evals"][name]["metrics"]["accuracy"] <= 1.0
+
+    assert plan_run(load_run_spec(config), run_dir) == Action.SKIP  # The results are up to date.
 
     # ``realssl eval`` reads the eval file's data paths from the eval file's folder.
     later = root / "evals" / "later.json"
