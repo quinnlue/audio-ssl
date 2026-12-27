@@ -204,7 +204,7 @@ class WandBLoggerOfflineEndToEndTests(unittest.TestCase):
             # 4 batches -> 4 optimizer steps -> 2 log emissions at steps 2 and 4.
             run.trainer(capture).fit()
 
-            steps = [step for _, step in capture.log_calls]
+            steps = [payload["train/optimizer_step"] for payload, _ in capture.log_calls]
             self.assertEqual(steps, [2, 4])
             for payload, _ in capture.log_calls:
                 self.assertIn("train/loss", payload)

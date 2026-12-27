@@ -178,7 +178,7 @@ class EvalContext:
     def save_predictions(self, rows: Iterable[Mapping[str, Any]]) -> Path:
         """Write ``rows`` to ``out_dir/predictions.parquet`` and return its path.
 
-        Every row is a mapping with the same columns, one of them ``key``: the
+        Every row has the same string column names, including ``key`` with the
         example's key as text. Tensors become numbers or lists.
         """
         import pyarrow as pa
@@ -189,6 +189,11 @@ class EvalContext:
             raise ValueError("save_predictions needs at least one row")
         columns = set(table[0])
         for index, row in enumerate(table):
+            for name in row:
+                if not isinstance(name, str):
+                    raise ValueError(
+                        f"save_predictions: row {index} has column {name!r}, expected text"
+                    )
             if not isinstance(row.get("key"), str):
                 raise ValueError(
                     f"save_predictions: row {index} has key={row.get('key')!r}, expected text"

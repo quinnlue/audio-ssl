@@ -119,6 +119,10 @@ class WandBLogger(Callback):
             self._run_id = uuid.uuid4().hex
             init_kwargs["id"] = self._run_id
         self._run = wandb.init(**init_kwargs)
+        self._run.define_metric("train/optimizer_step")
+        self._run.define_metric("train/*", step_metric="train/optimizer_step")
+        self._run.define_metric("val/optimizer_step")
+        self._run.define_metric("val/*", step_metric="val/optimizer_step")
 
     def on_optimizer_step(self, state: TrainerState, ctx: StepContext) -> None:
         del ctx
@@ -148,7 +152,7 @@ class WandBLogger(Callback):
             self._agg_count.clear()
         else:
             payload = scalars
-        self._log(payload, step)
+        self._run.log({**payload, "train/optimizer_step": step})
         self._last_logged_step = step
 
     def on_checkpoint_written(self, state: TrainerState, path: Path) -> None:
@@ -180,17 +184,10 @@ class WandBLogger(Callback):
         if self._run is None or not produced:
             return
         step = state.optimizer_step
-        if self._provided_run is None and getattr(self._run, "step", None) == step + 1:
-            # A resumed W&B run starts after its last step and drops values for that step.
-            # An eval that the stop cut off would be lost, so show it one step later.
-            step += 1
-        self._log(dict(produced), step)
-
-    def _log(self, payload: dict[str, float], step: int) -> None:
-        if self._provided_run is None:
-            self._run.log(payload, step=step)
-        else:
-            self._run.log({**payload, "train/optimizer_step": step})
+        counters = {"val/optimizer_step": step}
+        if self._provided_run is not None:
+            counters["train/optimizer_step"] = step
+        self._run.log({**produced, **counters})
 
     def on_train_end(self, state: TrainerState) -> None:
         del state

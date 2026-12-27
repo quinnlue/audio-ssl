@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tempfile
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -14,12 +15,14 @@ from audiotrainer.evals.launch import run_eval_processes
 from audiotrainer.evals.records import (
     new_record,
     step_row,
-    stored_record,
+    stored_record as match_record,
     summarize,
     write_result,
     write_step_row,
 )
 from audiotrainer.evals.weights import read_checkpoint_step
+from audiotrainer.plugins import Eval
+from audiotrainer.runs.inputs import checkpoint_sha256
 from audiotrainer.runs.spec import (
     EvalRequest,
     RunSpec,
@@ -56,7 +59,52 @@ def checkpoint_meta(run_dir: Path, path: Path, step: int | None = None) -> dict[
     return {
         "path": path.relative_to(run_dir).as_posix(),
         "optimizer_step": read_checkpoint_step(path) if step is None else step,
+        "sha256": checkpoint_sha256(path),
     }
+
+
+def probe_fingerprint(
+    request: EvalRequest, spec: RunSpec, plugins: Sequence[str] | None = None, *,
+    should_stop: Callable[[], bool] = _never,
+) -> str | None:
+    """Check a cache candidate without executing custom fingerprint code here."""
+    eval_obj = request.eval
+    if (
+        getattr(type(eval_obj), "fingerprint", None) is Eval.fingerprint
+        and not (eval_obj.resolve_data and getattr(eval_obj, "data", None) is None)
+    ):
+        return ""
+    result = None
+
+    def receive(index: int, record: dict[str, Any]) -> None:
+        nonlocal result
+        result = record["fingerprint"]
+
+    # Run planning is read-only and can happen without holding the run lock.
+    with tempfile.TemporaryDirectory() as directory:
+        run_eval_processes(
+            [{"name": request.name, "eval": eval_entry(request)}],
+            job={
+                "plugins": list(spec.plugin_entries if plugins is None else plugins),
+                "spec": spec.to_json(), "run_dir": directory, "fingerprint_only": True,
+            },
+            run_dir=Path(directory), device=torch.device("cpu"), on_record=receive,
+            on_start=lambda index: None, on_death=lambda index, error: None,
+            should_stop=should_stop,
+        )
+    return result
+
+
+def stored_record(
+    run_dir: Path, request: EvalRequest, checkpoint: dict[str, Any], spec: RunSpec, *,
+    reuse_failed: bool = False, plugins: Sequence[str] | None = None,
+    should_stop: Callable[[], bool] = _never,
+) -> dict[str, Any] | None:
+    return match_record(
+        run_dir, request, checkpoint,
+        lambda: probe_fingerprint(request, spec, plugins, should_stop=should_stop),
+        reuse_failed=reuse_failed,
+    )
 
 
 def score_requests(
@@ -98,7 +146,7 @@ def score_requests(
         on_record(requests[index], record)
 
     def die(index: int, error: dict[str, Any]) -> None:
-        record = new_record(requests[index], checkpoint, spec)
+        record = new_record(requests[index], checkpoint)
         record["error"] = error
         record["seconds"] = time.monotonic() - started[0]
         finish(index, record)
@@ -153,19 +201,26 @@ def run_evals_on_folder(
     meta = checkpoint_meta(run_dir, path)
     status = on_status or (lambda name: None)
     summaries: dict[str, Any] = {}
-    todo = []
-    for request in requests:
-        record = stored_record(run_dir, request, meta, spec, reuse_failed=reuse_failed)
-        if record is None:
-            todo.append(request)
-        else:
-            summaries[request.name] = summarize(record)
 
-    def save(request: EvalRequest, record: dict[str, Any]) -> None:
-        write_result(run_dir, record)
+    def collect(request: EvalRequest, record: dict[str, Any]) -> None:
         if log_steps and request.every_n_steps is not None:
             write_step_row(run_dir, request.name, step_row(record))
         summaries[request.name] = summarize(record)
+
+    todo = []
+    for request in requests:
+        record = stored_record(
+            run_dir, request, meta, spec, reuse_failed=reuse_failed, plugins=plugins,
+            should_stop=should_stop,
+        )
+        if record is None:
+            todo.append(request)
+        else:
+            collect(request, record)
+
+    def save(request: EvalRequest, record: dict[str, Any]) -> None:
+        write_result(run_dir, record)
+        collect(request, record)
 
     current: list[str | None] = [None]
 

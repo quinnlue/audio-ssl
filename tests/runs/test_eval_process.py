@@ -72,12 +72,14 @@ class ProbeEval(Eval):
         if self.mode == "mess":
             torch.set_grad_enabled(False)
             torch.set_default_dtype(torch.float64)
+            torch.set_num_threads(2)
         weight = next(iter(model.state_dict().values()))
         result = {
             "weight": weight.detach().double().sum(),
             "draw": torch.rand(1, dtype=torch.float32),
             "grad": float(torch.is_grad_enabled()),
             "size": torch.ones(1).element_size(),
+            "threads": torch.get_num_threads(),
         }
         if self.scores:
             result["score"] = self.scores[step - 1]
@@ -181,9 +183,15 @@ def _gone(pid: int, timeout: float = 10.0) -> bool:
     return False
 
 
-def _worker(config: Path, run_dir: Path, module: str = "audiotrainer.runs.worker", **env: str):
+def _worker(
+    config: Path, run_dir: Path, module: str = "audiotrainer.runs.worker", *,
+    retry: bool = False, **env: str,
+):
+    command = [sys.executable, "-m", module, str(config), str(run_dir), "--device", "cpu"]
+    if retry:
+        command.append("--retry-failed")
     return subprocess.Popen(
-        [sys.executable, "-m", module, str(config), str(run_dir), "--device", "cpu"],
+        command,
         env=_env(**env), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
@@ -335,7 +343,7 @@ def test_broken_evals_do_not_stop_training_or_each_other(tmp_path: Path) -> None
     assert "output of exit at 2" in row["error"]["traceback_tail"]
     # An eval's global settings do not reach the next one.
     metrics = result["evals"]["ok"]["metrics"]
-    assert (metrics["grad"], metrics["size"]) == (1.0, 4.0)
+    assert (metrics["grad"], metrics["size"], metrics["threads"]) == (1.0, 4.0, 1.0)
     assert "output of" not in (run_dir / "stdout.log").read_text()
 
 
@@ -461,3 +469,171 @@ def test_best_checkpoint_follows_an_eval_across_a_crash(tmp_path: Path) -> None:
     assert _logged(run_dir, "one") == [2, 4, 6]
     weight = next(iter(best["model_state"].values())).double().sum().item()
     assert _rows(run_dir / "evals" / "one.steps.jsonl")[1]["metrics"]["weight"] == weight
+
+
+def test_a_fingerprint_that_exits_only_kills_its_eval(tmp_path: Path) -> None:
+    plugin = PROBE + """
+@register_eval("bad_fingerprint")
+class BadFingerprint(Eval):
+    def fingerprint(self):
+        print("fingerprint exit", flush=True)
+        os._exit(23)
+
+    def run(self, model, ctx):
+        raise AssertionError("unreachable")
+"""
+    config = _config(
+        tmp_path / "fingerprint", plugin=plugin, max_steps=2,
+        evals=[{"type": "bad_fingerprint", "name": "crash", "every_n_steps": 1}, _probe("ok", 1)],
+    )
+    run_dir = tmp_path / "run"
+    assert _finish(_worker(config, run_dir)) == 3, _log(run_dir)
+    assert _last(run_dir)["optimizer_step"] == 2
+    assert _steps(run_dir, "ok") == [(1, "completed"), (2, "completed")]
+    record = _read(run_dir / "evals" / "crash.json")
+    assert record["state"] == "failed"
+    assert record["fingerprint"] is None
+    assert "exited with code 23" in record["error"]["message"]
+    assert "fingerprint exit" in record["error"]["traceback_tail"]
+    assert "fingerprint exit" not in (run_dir / "stdout.log").read_text()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses /proc to check the process group")
+def test_a_blocked_eval_dataloader_dies_with_the_trainer(tmp_path: Path) -> None:
+    plugin = """
+import os
+import time
+from pathlib import Path
+
+from torch.utils.data import DataLoader, Dataset
+
+from audiotrainer.evals import Eval, register_eval
+
+
+class Blocked(Dataset):
+    def __len__(self):
+        return 1
+
+    def __getitem__(self, index):
+        Path(__file__).with_suffix(".tmp").write_text(str(os.getpid()))
+        Path(__file__).with_suffix(".tmp").rename(Path(__file__).with_suffix(".pid"))
+        while True:
+            time.sleep(0.05)
+
+
+@register_eval("blocked_data")
+class BlockedData(Eval):
+    def run(self, model, ctx):
+        next(iter(DataLoader(Blocked(), num_workers=1)))
+"""
+    config = _config(
+        tmp_path / "blocked_data", plugin=plugin, max_steps=2,
+        evals=[{"type": "blocked_data", "every_n_steps": 1}],
+    )
+    marker = next(config.parent.glob("*_plugin.py")).with_suffix(".pid")
+    process = _worker(config, tmp_path / "run")
+    worker_pid = None
+    try:
+        _wait(marker.exists, process)
+        worker_pid = int(marker.read_text())
+        process.kill()
+        assert _gone(worker_pid, timeout=4), "the eval's DataLoader worker survived the trainer"
+    finally:
+        _finish(process)
+        if worker_pid is not None and not _gone(worker_pid, timeout=0.1):
+            os.kill(worker_pid, signal.SIGKILL)
+
+
+def test_final_evals_run_once_in_config_order_even_when_retry_is_set(tmp_path: Path) -> None:
+    plugin = PROBE + """
+@register_eval("unfingerprinted_probe")
+class UnfingerprintedProbe(ProbeEval):
+    def fingerprint(self):
+        raise NotImplementedError
+"""
+    config = _config(
+        tmp_path / "final_order", plugin=plugin, max_steps=1,
+        evals=[
+            _probe("final_only", mode="final"),
+            _probe("fails", 1, mode="raise"),
+            {"type": "unfingerprinted_probe", "name": "uncached", "every_n_steps": 1,
+             "mode": "uncached"},
+        ],
+    )
+    out = tmp_path / "out"
+    run_dir = out / "run"
+    done = _run("run", config, "--out", out, "--cpu", "--retry-failed")
+    assert done.returncode == 1, done.stdout + _log(run_dir)
+    assert _calls(run_dir) == ["final 1", "raise 1", "uncached 1"]
+    assert _steps(run_dir, "fails") == [(1, "failed")]
+    assert _steps(run_dir, "uncached") == [(1, "completed")]
+    assert not (run_dir / "evals" / "history").exists()
+
+
+@pytest.mark.parametrize("crash", [False, True])
+def test_retried_final_eval_repairs_validation_and_best(tmp_path: Path, crash: bool) -> None:
+    plugin = PROBE.replace('if self.mode == "raise":', 'if (ctx.run_dir / "fail-eval").exists():')
+    config = _config(
+        tmp_path / "retried", plugin=plugin, max_steps=1,
+        evals=[_probe("one", 1, scores=[0.9])],
+        data={"num_val_examples": 2}, run={
+            "evaluation": {"every_n_steps": 100, "at_train_end": False},
+            "checkpoint": {"save_best": True, "monitor": "val/one/score", "mode": "max"},
+        },
+    )
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    fail = run_dir / "fail-eval"
+    fail.touch()
+    assert _finish(_worker(config, run_dir)) == 3, _log(run_dir)
+    assert _steps(run_dir, "one") == [(1, "failed")]
+    fail.unlink()
+
+    if crash:
+        process = _worker(
+            config, run_dir, "tests.runs.signal_worker",
+            EXIT_AFTER_EVAL_RECORD="1", retry=True,
+        )
+        assert _finish(process) == 92
+        assert _read(run_dir / "evals" / "one.json")["state"] == "completed"
+        assert _steps(run_dir, "one") == [(1, "failed")]
+    assert _finish(_worker(config, run_dir, retry=True)) == 0, _log(run_dir)
+    assert _steps(run_dir, "one") == [(1, "completed")]
+    assert _logged(run_dir, "one") == [1]
+    result = _read(run_dir / "result.json")
+    assert result["final_val_metrics"]["val/one/score"] == 0.9
+    assert result["best"] == {"metric": "val/one/score", "value": 0.9, "optimizer_step": 1}
+    best_path = run_dir / result["checkpoints"]["best"]
+    best = torch.load(best_path, map_location="cpu", weights_only=False)
+    assert (best["optimizer_step"], best["best_metric"]) == (1, 0.9)
+    _assert_same(best["model_state"], _last(run_dir)["model_state"])
+    assert _calls(run_dir) == ["ok 1", "ok 1"]
+
+    paths = [best_path, run_dir / "metrics.jsonl", run_dir / "evals" / "one.steps.jsonl"]
+    before = [path.read_bytes() for path in paths]
+    assert _finish(_worker(config, run_dir, retry=True)) == 0
+    assert [path.read_bytes() for path in paths] == before
+    assert _calls(run_dir) == ["ok 1", "ok 1"]
+
+
+def test_resuming_the_final_eval_keeps_the_checkpoint_epoch(tmp_path: Path) -> None:
+    config = _config(
+        tmp_path / "final_epoch", plugin=PROBE, max_steps=None, max_epochs=1,
+        evals=[_probe("one", 6, scores=[0, 0, 0, 0, 0, 0.9])],
+        data={"num_val_examples": 2}, run={
+            "evaluation": {"every_n_steps": 100, "at_train_end": False},
+            "checkpoint": {"save_best": True, "monitor": "val/one/score", "mode": "max"},
+        },
+    )
+    run_dir = tmp_path / "run"
+    assert _finish(_worker(
+        config, run_dir, "tests.runs.signal_worker", EXIT_AFTER_EVAL_RECORD="1",
+    )) == 92
+    assert _last(run_dir)["epoch"] == 0
+    assert _steps(run_dir, "one") == []
+    assert _finish(_worker(config, run_dir)) == 0, _log(run_dir)
+    assert _calls(run_dir) == ["ok 6"]
+    row, = [row for row in _rows(run_dir / "metrics.jsonl") if "val/one/score" in row]
+    assert (row["optimizer_step"], row["epoch"]) == (6, 0)
+    best = torch.load(run_dir / "checkpoints" / "best.pt", map_location="cpu", weights_only=False)
+    assert (best["optimizer_step"], best["epoch"]) == (6, 0)

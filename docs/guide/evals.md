@@ -183,7 +183,7 @@ metrics or to W&B. To fine-tune during training too, put the same entry in the r
 |---|---|---|
 | `trainer` | required | Optimizer, scheduler, batch, loop, `mixed_precision`, `augmentor` |
 | `data` | the run's `data` | A data source with labels and a validation split |
-| `freeze_backbone` | false | Train only the classification head |
+| `freeze_backbone` | false | Train only the classification head and keep the backbone in eval mode |
 | `backbone_lr_scale` | 1.0 | Learning rate of the backbone, relative to the head's |
 | `label_smoothing` | 0.0 | As in the `sft` objective |
 | `head` | one linear layer | `depth`, `hidden_dim` and so on, as in the `sft` objective |
@@ -305,7 +305,7 @@ it as you like. It is in training mode, so call `model.eval()` before using it d
 | `smoke` | True under `realssl check`; keep the work small |
 | `embed(model, loader, pooling="mean", max_batches=None, return_keys=False)` | `(embeddings, labels)` on the CPU. `labels` is None without labels. `return_keys=True` adds a list of keys |
 | `fit(model, objective=, trainer=, data=)` | Train `model` in place and get the trained objective; see below |
-| `save_predictions(rows)` | Write `predictions.parquet` in `out_dir`. Each row is a dict with a text `key` |
+| `save_predictions(rows)` | Write `predictions.parquet` in `out_dir`. Each row is a dict with string column names and a text `key` |
 | `load_objective()` | The trained objective, with its heads, for example to compute its loss |
 
 Returned metric names may use letters, digits, `_ . @ -`. A value must be a finite number or
@@ -406,21 +406,22 @@ grep -A2 '"metrics"' runs/tiny-mae/evals/clip_loss.json
 
 ## When evals run
 
-- After training, every eval in the config scores `last.pt`. The state is `evaluating`, then
-  `completed` or `evals_failed`. Training is not repeated on a rerun.
+- Final evals score `last.pt` in config order. Runs with only final evals enter `evaluating`
+  before scoring. The terminal state is `completed` or `evals_failed`.
 - With `every_n_steps`, the eval also runs every N steps and once at the end. The run saves
   `last.pt`, waits for the eval process, and goes on. Weights, optimizer and random state are
   the same as without evals.
 - Those values go to `evals/<name>.steps.jsonl`, to W&B, and to `metrics.jsonl` as
-  `val/<name>/<metric>`. The result at the last step is also the final result.
-- Each step is scored once, also when the run is stopped or killed and then resumed.
+  `val/<name>/<metric>`. W&B plots validation against `val/optimizer_step`, including
+  evals completed after a resume. The result at the last step is also the final result.
+- On resume, evals without a reusable result for the saved step run again.
 - To monitor `val/<name>/<metric>` with `save_best`, `run.evaluation` must be set too, so the
   data needs a validation split.
 - Adding an eval to a finished run's config and rerunning `realssl run` runs only that eval.
 
 Training waits during an eval, so mind the cost: a few seconds to start the process, plus the
-eval itself. Evals due at the same step share one process. The eval uses the first of the
-run's GPUs, where the training still holds its memory.
+eval itself. Each eval uses the first of the run's GPUs. During training, the trainer
+still holds its memory there.
 
 If an eval fails, the error and the end of its traceback are recorded, and training goes on.
 `realssl stop` and Ctrl-C give a running eval 2 seconds, then end it; it runs again when you
@@ -429,8 +430,10 @@ resume.
 ## When results are reused
 
 A completed result is kept as long as nothing that decides it has changed: the eval's fields,
-its source file and the helper files it imports, the weights, the checkpoint, and
-`fingerprint()`. Otherwise the eval runs again and the old result moves to `evals/history/`.
+its source file and the helper files it imports, the weights choice, the checkpoint's
+SHA-256, and `fingerprint()`. Otherwise the eval runs again and the old result moves to
+`evals/history/`. Older results without a checkpoint hash can be reused when the
+fingerprint is empty.
 
 `linear_probe` and `sft` cover the data they read, also the run's own data. If your eval
 reads files, return something from `fingerprint()` that changes with them, as `mlp_probe`
