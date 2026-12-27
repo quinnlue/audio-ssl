@@ -71,7 +71,11 @@ class HubUploads:
         self, path: Path, step: int, should_stop: Callable[[], bool], *, verify: bool = False,
     ) -> tuple[bool, bool]:
         def work(stop: Callable[[], bool]) -> tuple[bool, bool]:
-            return self._upload(path, step, stop, verify=verify)
+            try:
+                return self._upload(path, step, stop, verify=verify)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                print(f"Hub upload could not update hub.json ({type(exc).__name__})", file=sys.stderr)
+                return False, stop()
 
         return run_on_main(work, directory=self.run, stop_requested=should_stop)
 
@@ -103,7 +107,10 @@ class HubUploads:
         return state == "completed", state == "interrupted" or should_stop()
 
     def retain_pending(self, excess: list[Path]) -> set[Path]:
-        ledger = self._read()
+        try:
+            ledger = self._read()
+        except (OSError, ValueError):
+            return set(excess[-KEEP_PENDING:])
         pending = [
             path for path in excess
             if ledger["steps"].get(ledger["snapshots"].get(path.name), {}).get("state") != "completed"

@@ -11,6 +11,7 @@ from audiotrainer.evals.weights import checkpoint_step
 from audiotrainer.hub.format import (
     CONFIG,
     META,
+    WEIGHTS,
     HubError,
     build_bundle,
     json_object,
@@ -31,13 +32,11 @@ def _visible(revision: Revision | None, config: HubConfig) -> Revision:
 
 def checked_files(hub: Hub, repo: str, commit: str, step: str) -> set[str]:
     paths = hub.files(repo, commit, step)
-    names = {path.removeprefix(f"{step}/") for path in paths}
-    from audiotrainer.hub.format import WEIGHTS
-
-    if any(
-        path not in {f"{step}/{name}" for name in names}
-        for path in paths
-    ) or any(name not in {CONFIG, META, WEIGHTS} and not plugin_file(name) for name in names):
+    prefix = f"{step}/"
+    names = {path.removeprefix(prefix) for path in paths}
+    if any(not path.startswith(prefix) for path in paths) or any(
+        name not in {CONFIG, META, WEIGHTS} and not plugin_file(name) for name in names
+    ):
         raise HubError("the checkpoint folder contains unexpected or unsafe file paths")
     return names
 
@@ -55,7 +54,7 @@ def publish(hub: Hub, cfg: HubConfig, run: Path, checkpoint: Path, target: Path,
             read_manifest(hub.download(cfg.repo_id, revision.commit, f"{step}/{META}"), step)
             if META in files else None
         )
-    except (HubError, OSError, ValueError):
+    except (OSError, ValueError):
         manifest = None
     if manifest is not None:
         if manifest["identity"] != json_object(run / CONFIG).get("identity"):

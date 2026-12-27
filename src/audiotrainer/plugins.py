@@ -388,6 +388,10 @@ def _import_plugin_file(path: Path) -> PluginRecord:
     if cached is not None:
         return cached
 
+    bundled = (
+        resolved.parent.parent.name == "plugins"
+        and re.fullmatch(r"file-[0-9]+", resolved.parent.name) is not None
+    )
     module_name = path.stem
     if "." in module_name:
         raise ImportError(f"Cannot load plugin {path}: rename it to remove dots from its module name")
@@ -410,7 +414,10 @@ def _import_plugin_file(path: Path) -> PluginRecord:
 
     parent = str(resolved.parent)
     if parent not in sys.path:
-        sys.path.append(parent)
+        if bundled:
+            sys.path.insert(0, parent)
+        else:
+            sys.path.append(parent)
 
     if spec is None:
         _ensure_plugin_file_origin(resolved, module_name)

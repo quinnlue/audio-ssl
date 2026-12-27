@@ -133,15 +133,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     run_dir = args.run_dir.expanduser().resolve()
-    from audiotrainer.hub.download import verify_downloaded_run
-    from audiotrainer.hub.format import HubError
+    from audiotrainer.hub.download import MARKER
 
     requests: list[EvalRequest] = []
     plugins: list[str] = []
     spec = None
     try:
-        if verify_downloaded_run(run_dir, trust_code=args.trust_code):
-            spec = load_run_spec_from_run_folder(run_dir)
+        if (run_dir / MARKER).is_file():
+            spec = load_run_spec_from_run_folder(run_dir, trust_code=args.trust_code)
             plugins.extend(spec.plugin_entries)
         for eval_path in args.evals:
             request, entries = load_eval_file(
@@ -151,9 +150,6 @@ def main(argv: list[str] | None = None) -> int:
             plugins.extend(entry for entry in entries if entry not in plugins)
     except RunSpecValidationError as exc:
         print("\n".join(exc.messages), file=sys.stderr)
-        return 2
-    except (HubError, OSError) as exc:
-        print(str(exc), file=sys.stderr)
         return 2
     if len({request.name for request in requests}) != len(requests):
         print("duplicate eval names in --eval files", file=sys.stderr)

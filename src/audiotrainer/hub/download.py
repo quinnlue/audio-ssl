@@ -20,7 +20,6 @@ from audiotrainer.hub.format import (
     read_manifest,
     safe_parts,
     sha256,
-    step_name,
     validate_config,
 )
 from audiotrainer.hub.publish import checked_files

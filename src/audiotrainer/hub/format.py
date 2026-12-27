@@ -5,10 +5,12 @@ from __future__ import annotations
 import ast
 import getpass
 import hashlib
+import io
 import json
 import math
 import platform
 import re
+import tokenize
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
@@ -22,9 +24,7 @@ _DIGEST = re.compile(r"[a-f0-9]{64}")
 _STEP = re.compile(r"step_[0-9]{8,}")
 _FILE_PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
 _CREDENTIAL = re.compile(r"hf_[A-Za-z0-9]{20,}|(?:password|api[_-]?key|access[_-]?token)\s*=", re.I)
-_LOCAL_LITERAL = re.compile(
-    r"(?<![\w:/])/(?:home|Users|tmp|srv|mnt|var|root|etc|opt|run|workspace|data)/"
-)
+_LOCAL_LITERAL = re.compile(r"(?<![\w:/.])/(?:[\w.-]+/)+[\w.-]+")
 
 
 class HubError(ValueError):
@@ -105,6 +105,9 @@ def validate_config(config: dict, files: set[str]) -> list[str]:
             or (field.endswith(" key") and value.lower() in {"token", "password", "api_key", "secret"})
         ):
             raise HubError(f"{field} contains a local path or a credential field")
+    run = config.get("run") or {}
+    if isinstance(run, dict) and {"hub", "loggers", "run_dir"} & run.keys():
+        raise HubError("config.json contains local run settings")
     if "identity" in config and not _DIGEST.fullmatch(str(config["identity"])):
         raise HubError("config.json identity must be a SHA-256 digest")
     return entries
@@ -175,13 +178,11 @@ def _private_text() -> re.Pattern:
                       + r")(?![\w])")
 
 
-def _check_source(source: Path, content: bytes, name: str, private: re.Pattern) -> None:
+def _check_source(content: bytes, name: str, private: re.Pattern) -> None:
     try:
         tree = ast.parse(content)
-        import tokenize
-
-        with tokenize.open(source) as stream:
-            text = stream.read()
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(content).readline)
+        text = content.decode(encoding)
     except (SyntaxError, UnicodeError, ValueError) as exc:
         raise HubError(f"{name} is not a readable Python source file") from exc
     if private.search(text) or _CREDENTIAL.search(text) or _LOCAL_LITERAL.search(text):
@@ -234,7 +235,7 @@ def _plugins(
                 known = inputs.get("code", {}).get(f"{record.module}:{relative}")
                 if known and known != digest:
                     raise HubError(f"{name} changed since the run recorded its inputs")
-            _check_source(source, content, name, private)
+            _check_source(content, name, private)
             dest = target / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(content)
