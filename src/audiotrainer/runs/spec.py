@@ -17,6 +17,7 @@ from typing import Any, Literal, get_type_hints
 from audiossl.config import AudioSSLTrainingConfig, load_config, validate_config
 from audiossl.config.json_loader import _build_dataclass, _build_value
 from audiossl.config.run import CheckpointConfig, RunConfig
+from audiossl.data.dataset import validate_audio_teacher
 from audiossl.pretrained.registry import get_pretrained_spec
 
 from audiotrainer.audio_data import AudioDataSource, resolve_eval_data
@@ -381,6 +382,8 @@ def _parse_run_spec(
         try:
             if isinstance(data, AudioDataSource):
                 data.prepare(config_dir, processor)
+                if train is not None:
+                    validate_audio_teacher(train.objective, data.sample_rate)
             data_validate()
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{file_label}: data: {exc}")

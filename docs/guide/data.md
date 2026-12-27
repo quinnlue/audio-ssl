@@ -86,7 +86,7 @@ write_dataset([row], Path(__file__).parent / "data" / "pcm", decoder="pcm_s16le"
 |---|---|---|
 | `train` | yes | Folder of the training split |
 | `val` | no | Folder of the validation split |
-| `sample_rate` | yes | Rate the model hears. A `melspec` or `kaldi_fbank` processor's `sr` must equal it |
+| `sample_rate` | yes | Rate the model hears. The processor's `sr`, if it has one, must equal it, and so must a HuBERT teacher's `target_sample_rate` |
 | `crop_seconds` | yes | Longest stretch of a clip used at once |
 
 - Relative paths are read from the config file's folder, in eval files too. For those,

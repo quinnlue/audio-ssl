@@ -152,6 +152,18 @@ def test_fingerprint_reads_manifests_not_audio(root: Path) -> None:
             {"model": c.model(processor=c.kaldi_fbank()), "objective": c.sft_objective(num_classes=2)},
             "data.crop_seconds=1.0 yields 98 Kaldi frames",
         ),
+        (
+            {"sample_rate": 8_000},
+            {"model": c.wav2vec2_model(), "objective": c.hubert_objective()},
+            "data.sample_rate=8000, expected train.model.processor.sr=16000",
+        ),
+        (
+            {},
+            {"model": c.wav2vec2_model(), "objective": c.hubert_objective(
+                teacher=replace(c.hubert_objective().teacher, target_sample_rate=8_000)
+            )},
+            "data.sample_rate=16000, expected train.objective.teacher.target_sample_rate=8000",
+        ),
     ],
 )
 def test_bad_data_config_is_refused_before_training(
