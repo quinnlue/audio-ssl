@@ -22,6 +22,7 @@ from audiotrainer.runs.execute import (
     RunPlan,
     RunResult,
     _assert_identity,
+    _write_config,
     inspect_run,
     stop_queued_run,
 )
@@ -335,9 +336,7 @@ def _read_json(path: Path) -> dict[str, Any] | None:
 
 def _write_pending_run(spec: RunSpec, run_dir: Path) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
-    payload = spec.to_json()
-    payload["identity"] = run_identity(spec)
-    write_json_atomic(run_dir / "config.json", payload)
+    _write_config(spec, run_dir)
     write_json_atomic(
         run_dir / "status.json",
         {

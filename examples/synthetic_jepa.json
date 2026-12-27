@@ -1,0 +1,43 @@
+{
+  "name": "run-jepa",
+  "train": {
+    "model": {
+      "d_model": 16,
+      "processor": {
+        "type": "melspec",
+        "n_mels": 8,
+        "n_fft": 64,
+        "win_length": 64,
+        "hop_length": 16,
+        "f_max": 8000.0,
+        "log_mel": true,
+        "batch_norm": true
+      },
+      "tokenizer": {"type": "patchify", "patch_shape": [2, 4], "padding_strategy": "truncate"},
+      "embedding": {
+        "type": "linear",
+        "positional_encoding": {"type": "learnable_2d", "max_t": 128, "max_f": 2}
+      },
+      "encoder": {
+        "type": "transformer",
+        "mha": {"num_heads": 2},
+        "mlp": {"d_ff": 32},
+        "num_layers": 2,
+        "final_norm": true
+      }
+    },
+    "objective": {
+      "type": "jepa",
+      "loss_style": "mse",
+      "mask_token_init_scale": 0.02,
+      "predictor_config": {"d_ff": 32}
+    },
+    "trainer": {
+      "optimizer": {"type": "adamw", "lr": 0.001},
+      "scheduler": {"type": "constant"},
+      "batch": {"per_device_batch_size": 2},
+      "loop": {"max_steps": 3}
+    }
+  },
+  "data": {"type": "synthetic", "num_examples": 16, "length": 896}
+}

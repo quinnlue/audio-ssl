@@ -261,8 +261,11 @@ class InTrainingEvals(Callback):
         fingerprint = probe_fingerprint(request, self._spec, should_stop=should_stop)
         if saved_hash is None and fingerprint != "":
             return None
-        if "result_key" in row and row["result_key"] != result_key(describe(request, fingerprint)):
-            return None
+        if "result_key" in row:
+            description = describe(request, fingerprint)
+            key = row["result_key"]
+            if key != result_key(description) and key != result_key(description, legacy=True):
+                return None
         return row
 
     def _logged_names(self, step: int) -> set[str]:

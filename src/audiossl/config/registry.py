@@ -23,7 +23,7 @@ Validators receive keyword context from the parent (encoders get
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from types import MappingProxyType
+from types import MappingProxyType, NoneType
 from typing import Any, Literal, get_args, get_origin, get_type_hints
 
 from . import config as _config
@@ -35,7 +35,9 @@ CONFIG_CATEGORIES: Mapping[str, Any] = MappingProxyType(
         "tokenizer": _config.TokenizerConfig,
         "embedding": _config.EmbeddingConfig,
         "positional_encoding": _config.EmbeddingPositionalEncodingConfig,
-        "per_block_positional_encoding": _config.PerBlockPositionalEncodingConfig,
+        "per_block_positional_encoding": get_type_hints(_config.TransformerEncoderConfig)[
+            "positional_encoding"
+        ],
         "encoder": _config.EncoderConfig,
         "objective": _config.ObjectiveConfig,
         "masking_strategy": _config.MaskingStrategyConfig,
@@ -65,7 +67,7 @@ def _type_value(cls: type) -> str:
 
 def _union_members(union: Any) -> tuple[type, ...]:
     args = get_args(union)
-    return args if args else (union,)
+    return tuple(arg for arg in args if arg is not NoneType) if args else (union,)
 
 
 def register_config(category: str, *, overwrite: bool = False) -> Callable[[type], type]:
@@ -100,6 +102,31 @@ def register_validator(config_cls: type, validator: Validator | None = None) -> 
 def registered_configs(category: str) -> Mapping[str, type]:
     """Plug-in config classes registered for ``category``, keyed by ``type``."""
     return MappingProxyType(_CONFIGS[category])
+
+
+def discriminator_values(cls: type) -> tuple[Any, ...]:
+    """Return the literal values declared by a dataclass's type field."""
+    hint = get_type_hints(cls).get("type")
+    return get_args(hint) if get_origin(hint) is Literal else ()
+
+
+def config_choices(
+    candidates: tuple[type, ...], *, exact_categories: bool = False
+) -> dict[Any, type]:
+    """Resolve JSON discriminator values, using the loader's built-in precedence."""
+    choices = {name: cls for cls in candidates for name in discriminator_values(cls)}
+    selected = set(candidates)
+    for category, union in CONFIG_CATEGORIES.items():
+        members = set(_union_members(union))
+        if (members == selected if exact_categories else bool(members & selected)):
+            for name, cls in registered_configs(category).items():
+                choices.setdefault(name, cls)
+    return choices
+
+
+def config_types(category: str) -> dict[str, type]:
+    """JSON discriminator strings and their config classes for a category."""
+    return config_choices(_union_members(CONFIG_CATEGORIES[category]), exact_categories=True)
 
 
 def resolve_registered_config(candidates: tuple[type, ...], type_name: str) -> type | None:
@@ -142,6 +169,7 @@ def restore(state: tuple[dict[str, dict[str, type]], dict[type, Validator]]) -> 
 
 __all__ = [
     "CONFIG_CATEGORIES",
+    "config_types",
     "in_category",
     "is_registered_config",
     "register_config",

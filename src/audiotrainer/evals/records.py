@@ -16,7 +16,7 @@ from audiotrainer.evals.rng import isolate_random_state
 from audiotrainer.evals.source import eval_source_record
 from audiotrainer.provenance import git_state
 from audiotrainer.runs.files import write_json_atomic, write_text_atomic
-from audiotrainer.runs.spec import EvalRequest, RunSpec
+from audiotrainer.runs.spec import EvalRequest, RunSpec, resolved_eval_params
 
 SCHEMA_VERSION = 1
 
@@ -65,9 +65,21 @@ def describe(request: EvalRequest, fingerprint: str | None = None) -> dict[str, 
     }
 
 
-def result_key(description: dict[str, Any]) -> str:
+def _comparison_params(type_name: str, params: Any) -> Any:
+    if isinstance(params, dict):
+        try:
+            return resolved_eval_params(type_name, params)
+        except (KeyError, TypeError, ValueError):
+            # Older records may contain parameters the current config no longer accepts.
+            pass
+    return params
+
+
+def result_key(description: dict[str, Any], *, legacy: bool = False) -> str:
     """One digest of :func:`describe`, or of a record, for a line in the step log."""
     fields = {key: description[key] for key in ("type", "params", "weights", "source", "fingerprint")}
+    if not legacy:
+        fields["params"] = _comparison_params(fields["type"], fields["params"])
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
@@ -129,8 +141,13 @@ def stored_record(
     expected = {key: value for key, value in checkpoint.items() if not legacy or key != "sha256"}
     if saved_checkpoint != expected or record.get("weights") != request.weights:
         return None
-    if record.get("params") != eval_params(request.eval):
-        return None
+    params = eval_params(request.eval)
+    stored_params = record.get("params")
+    if stored_params != params:
+        cls = type(request.eval)
+        type_name = getattr(cls, "type_name", cls.__name__)
+        if _comparison_params(type_name, stored_params) != _comparison_params(type_name, params):
+            return None
     current = describe(request)
     source = record.get("source") or {}
     if (

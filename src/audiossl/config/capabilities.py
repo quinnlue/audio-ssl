@@ -10,7 +10,10 @@ component configs and new components plug in by declaring capabilities.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
+
+from .validation_paths import field_values_error
 
 RECONSTRUCTION_TARGET = "reconstruction_target"
 """Processor exposes ``reconstruction_target(batch)`` feature targets."""
@@ -57,9 +60,10 @@ def check_objective_compatibility(model_config: Any, objective_config: Any) -> N
 
     missing = sorted(required - provided)
     if missing:
-        raise ValueError(
+        raise field_values_error(
             f"{objective_name} requires model capabilities {missing}, which no component "
-            f"provides; model provides {_describe(by_component, model_config)}"
+            f"provides; model provides {_describe(by_component, model_config)}",
+            _type_locations(model_config, objective_config, _MODEL_COMPONENTS),
         )
     conflicts = sorted(incompatible & provided)
     if conflicts:
@@ -69,7 +73,23 @@ def check_objective_compatibility(model_config: Any, objective_config: Any) -> N
             for name, caps in by_component.items()
             if capability in caps
         ]
-        raise ValueError(f"{objective_name} is incompatible with model capabilities: {sources}")
+        sources_of_conflict = [
+            name for name, caps in by_component.items() if caps & set(conflicts)
+        ]
+        raise field_values_error(
+            f"{objective_name} is incompatible with model capabilities: {sources}",
+            _type_locations(model_config, objective_config, sources_of_conflict),
+        )
+
+
+def _type_locations(
+    model_config: Any, objective_config: Any, components: Iterable[str]
+) -> dict[str, Any]:
+    """Field paths, from the training config, of the types that do not fit."""
+    locations = {"objective.type": getattr(objective_config, "type", None)}
+    for name in components:
+        locations[f"model.{name}.type"] = getattr(getattr(model_config, name), "type", None)
+    return locations
 
 
 def _describe(by_component: dict[str, frozenset[str]], model_config: Any) -> str:
