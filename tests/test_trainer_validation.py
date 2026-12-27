@@ -63,10 +63,12 @@ def test_val_metrics_are_prefixed_into_state_and_logged_to_wandb(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     logged: list[tuple[dict, int | None]] = []
+    axes: dict[str, str | None] = {}
     import wandb as wandb_module
 
     handle = SimpleNamespace(
         log=lambda payload, step=None: logged.append((dict(payload), step)),
+        define_metric=lambda name, step_metric=None: axes.update({name: step_metric}),
         finish=lambda **kwargs: None,
     )
     monkeypatch.setattr(wandb_module, "init", lambda **kwargs: handle)
@@ -83,7 +85,10 @@ def test_val_metrics_are_prefixed_into_state_and_logged_to_wandb(
     state = run.trainer(ValidationCallback(FakeEvaluator(values=[3.25]))).fit()
 
     assert state.last_val_metrics == {"val/loss": 3.25, "val/custom": 4.25}
-    assert ({"val/loss": 3.25, "val/custom": 4.25}, state.optimizer_step) in logged
+    # The optimizer step is the x axis of the validation metrics, not W&B's own step.
+    assert axes["val/*"] == "val/optimizer_step"
+    row = {"val/loss": 3.25, "val/custom": 4.25, "val/optimizer_step": state.optimizer_step}
+    assert (row, None) in logged
 
 
 @pytest.mark.parametrize(

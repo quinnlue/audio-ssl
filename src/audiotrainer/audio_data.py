@@ -98,7 +98,7 @@ class AudioDataSource(DataSource):
             "crop_seconds": float(self.crop_seconds),
         }
         for split in _SPLITS:
-            path = self._path(split)
+            path = self._open_split(split)
             manifest = None if path is None else read_manifest(path)
             fields[split] = manifest and (
                 manifest.decoder, manifest.channels, manifest.content_sha256
@@ -177,10 +177,8 @@ def resolve_eval_data(
     *,
     must_exist: bool = True,
 ) -> None:
-    """Treat an ``audio`` source inside a ``linear_probe`` like the run's own data."""
-    from audiotrainer.evals.linear_probe import LinearProbe
-
-    if not isinstance(eval_obj, LinearProbe):
+    """Treat an ``audio`` source in an eval's ``data`` field like the run's own data."""
+    if not getattr(eval_obj, "resolve_data", False):
         return
     payload = eval_obj.data
     if not isinstance(payload, dict) or payload.get("type") != "audio":

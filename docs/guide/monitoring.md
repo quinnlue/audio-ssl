@@ -22,9 +22,9 @@ Read `status.json` to see when the worker has handled it.
   validation already in progress and writes `checkpoints/last.pt` before
   recording the stop. All distributed ranks stop together. A request seen at
   an epoch boundary lets the epoch hooks finish before the checkpoint is saved.
-- After training, the worker checks before launching each eval and after the
-  eval stage. An eval already running finishes and keeps its result. Remaining
-  evals wait until the run is explicitly resumed.
+- During an eval, in training or after it, the eval gets 2 seconds to finish and
+  is then ended. Results it already has are kept. The other evals wait until the
+  run is explicitly resumed.
 - A run that already ended as `completed`, `failed` or `evals_failed` keeps its
   state, error and exit code: there is nothing to stop. The request stays in the
   folder. It applies if the run is later queued with work to do, such as a

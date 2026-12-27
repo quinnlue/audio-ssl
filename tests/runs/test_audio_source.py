@@ -16,7 +16,9 @@ import pytest
 import torch
 
 from audiossl.config.run import LoaderConfig
+from audiossl.data import write_dataset
 from audiotrainer.fingerprint import experiment_payload
+from audiotrainer.runs.execute import Action, plan_run
 from audiotrainer.runs.spec import (
     RunSpecValidationError,
     load_run_spec,
@@ -24,7 +26,7 @@ from audiotrainer.runs.spec import (
     run_identity,
 )
 from testkit import configs as c
-from testkit.audio import write_tones
+from testkit.audio import tone_rows, write_tones
 
 TIMEOUT = 180.0
 
@@ -273,12 +275,57 @@ def test_realssl_run_trains_and_probes(root: Path, objective) -> None:
         assert report["evals"][name]["state"] == "completed", report["evals"]
         assert 0.0 <= report["evals"][name]["metrics"]["accuracy"] <= 1.0
 
+    assert plan_run(load_run_spec(config), run_dir) == Action.SKIP  # The results are up to date.
+
     # ``realssl eval`` reads the eval file's data paths from the eval file's folder.
     later = root / "evals" / "later.json"
     later.parent.mkdir()
     later.write_text(json.dumps({**own, "name": "later"}), encoding="utf-8")
     result = _realssl("eval", run_dir, "--eval", "evals/later.json", "--cpu", cwd=root)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_evals_run_again_when_their_data_was_rewritten(root: Path) -> None:
+    """Same paths, same config, other labels: the stored results are stale."""
+    data = {"type": "audio", "train": "../data/train", "val": "../data/val",
+            "sample_rate": 16_000, "crop_seconds": 0.05}
+    fit = _train(c.mae_objective(), max_steps=3)["trainer"]
+    files = []
+    for entry in (
+        {"type": "linear_probe", "name": "probe_named", "data": data},
+        {"type": "linear_probe", "name": "probe_run"},
+        {"type": "sft", "name": "sft_named", "data": data, "trainer": fit},
+        {"type": "sft", "name": "sft_run", "trainer": fit},
+    ):
+        path = root / "evals" / f"{entry['name']}.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(entry), encoding="utf-8")
+        files += ["--eval", path]
+    _write(root / "configs" / "run.json", max_steps=1)
+    result = _realssl("run", "configs/run.json", "--out", "runs", "--cpu", cwd=root)
+    assert result.returncode == 0, result.stdout + result.stderr
+    run_dir = root / "runs" / "audio-run"
+
+    def score() -> dict[str, dict]:
+        done = _realssl("eval", run_dir, *files, "--cpu", cwd=root)
+        assert done.returncode == 0, done.stdout + done.stderr
+        records = [json.loads(path.read_text()) for path in (run_dir / "evals").glob("*.json")]
+        return {record["name"]: record for record in records}
+
+    first = score()
+    assert len(first) == 4
+    assert first["probe_named"]["metrics"]["accuracy"] == 1.0
+    assert score() == first  # Nothing changed, so nothing ran.
+
+    shutil.rmtree(root / "data" / "val")
+    flipped = ({**row, "label": 1 - row["label"]} for row in tone_rows(6, source="held"))
+    write_dataset(flipped, root / "data" / "val", label_names=["low", "high"])
+    second = score()
+    for name, record in first.items():
+        assert second[name]["fingerprint"] != record["fingerprint"], name
+        # The same model, scored on the opposite labels.
+        accuracy = record["metrics"]["accuracy"]
+        assert second[name]["metrics"]["accuracy"] == pytest.approx(1 - accuracy), name
 
 
 def test_resume_in_the_middle_of_an_epoch_matches_uninterrupted(root: Path) -> None:

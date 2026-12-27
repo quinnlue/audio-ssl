@@ -41,16 +41,27 @@ class PluginRecord:
 class Eval:
     """One eval: dataclass fields plus :meth:`run`.
 
-    The library loads weights, isolates random state, checks the returned
+    Each eval runs in its own process on a saved checkpoint, also during
+    training. The library loads weights, seeds random state, checks the returned
     metrics, and writes ``evals/<name>.json``. Authors implement fields and
     :meth:`run` only. ``run`` may train or otherwise mutate ``model``; it
     always receives its own copy.
+
+    Set ``resolve_data`` when the ``data`` field holds a data source entry: its
+    relative paths are then read from the config file's folder, and without it the
+    fingerprint covers the run's own data.
     """
 
     operational_fields: ClassVar[frozenset[str]] = frozenset()
+    resolve_data: ClassVar[bool] = False
 
     def validate(self) -> None:
         return None
+
+    def fingerprint(self) -> str:
+        """Identify the data this eval reads. A stored result is reused only if it is equal."""
+
+        return ""
 
     def run(self, model, ctx):
         """Score ``model`` and return a non-empty metric mapping."""

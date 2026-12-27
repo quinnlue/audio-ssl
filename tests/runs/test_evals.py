@@ -162,7 +162,7 @@ def test_plugin_eval_from_run_config_and_realssl_eval(tmp_path: Path) -> None:
     assert _worker(cfg, run_dir) == 0
     result = json.loads((run_dir / "result.json").read_text(encoding="utf-8"))
     assert result["evals"]["outside"]["metrics"]["score"] == 0.25
-    assert (run_dir / "evals" / "outside" / "note.txt").read_text(encoding="utf-8") == "ok"
+    assert (run_dir / "evals" / "outside" / "step_00000004" / "note.txt").read_text(encoding="utf-8") == "ok"
 
     eval_file = tmp_path / "eval.json"
     eval_file.write_text(
@@ -676,6 +676,10 @@ def test_rerun_completed_run_without_checkpoints_keeps_completed(tmp_path: Path)
     )
     run_dir = tmp_path / "run"
     assert _worker(cfg, run_dir) == 0
+    score_path = run_dir / "evals" / "score.json"
+    old = json.loads(score_path.read_text(encoding="utf-8"))
+    del old["checkpoint"]["sha256"]
+    score_path.write_text(json.dumps(old), encoding="utf-8")
     shutil.rmtree(run_dir / "checkpoints")
     assert _worker(cfg, run_dir) == 0
     status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))

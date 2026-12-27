@@ -8,7 +8,7 @@ import os
 import re
 import traceback
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field, fields, is_dataclass
+from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from difflib import get_close_matches
 from itertools import dropwhile
 from pathlib import Path, PurePosixPath
@@ -649,6 +649,47 @@ def _validate_devices(value: Any, file_label: str) -> list[str]:
     return []
 
 
+def build_eval_requests(
+    entries: Sequence[Mapping[str, Any]],
+    file_label: str,
+    plugin_records: tuple[PluginRecord, ...],
+    *,
+    base_dir: str | Path = "/",
+) -> list[EvalRequest]:
+    """Build and validate eval entries outside a run config, or raise every error at once."""
+
+    errors = _validate_evals_json(list(entries), file_label)
+    requests = []
+    for entry in entries:
+        request = _build_eval_request(entry, file_label, "eval", errors, plugin_records)
+        if request is None:
+            continue
+        requests.append(request)
+        validate = getattr(request.eval, "validate", None)
+        if callable(validate):
+            try:
+                validate()
+                resolve_eval_data(request.eval, Path(base_dir))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{file_label}: eval {request.name!r}: {exc}")
+    if errors:
+        raise RunSpecValidationError(errors)
+    return requests
+
+
+def eval_entry(request: EvalRequest) -> dict[str, Any]:
+    """The JSON entry that builds ``request`` again."""
+
+    return _eval_request_to_mapping(request)
+
+
+def with_device(train: AudioSSLTrainingConfig, device: Any) -> AudioSSLTrainingConfig:
+    """Return ``train`` with its model placed on ``device``."""
+
+    runtime = replace(train.model.runtime, device=str(device))
+    return replace(train, model=replace(train.model, runtime=runtime))
+
+
 def _validate_evals_json(evals: list[Any], file_label: str) -> list[str]:
     errors: list[str] = []
     names: set[str] = set()
@@ -946,11 +987,15 @@ __all__ = [
     "InitFromPretrained",
     "RunSpec",
     "RunSpecValidationError",
+    "build_eval_requests",
+    "eval_entry",
     "load_run_spec",
     "load_run_spec_from_mapping",
     "load_run_spec_from_run_folder",
     "load_run_specs",
     "run_identity",
+    "with_device",
 ]
 
 import audiotrainer.evals.linear_probe  # noqa: E402,F401 — register built-in evals
+import audiotrainer.evals.sft  # noqa: E402,F401

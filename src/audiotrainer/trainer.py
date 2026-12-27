@@ -822,6 +822,7 @@ class Trainer:
             if isinstance(callback, Checkpoint):
                 # last.pt already holds this step; a no-op resume must not rewrite it.
                 callback._last_last_pt_optimizer_step = loaded_step
+                callback._last_is_current = True
 
         rng_by_rank = payload.get("rng_by_rank")
         if rng_by_rank is not None:
