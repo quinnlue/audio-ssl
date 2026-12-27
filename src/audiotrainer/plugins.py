@@ -161,7 +161,11 @@ def _local_sources(path: Path, module: str) -> tuple[Path, ...]:
         parent = ".".join(filter(None, (prefix, *relative.parts[:-1])))
         if source.suffix != ".py":
             return
-        for node in ast.walk(ast.parse(source.read_bytes(), filename=str(source))):
+        try:
+            tree = ast.parse(target.read_bytes(), filename=str(source))
+        except (SyntaxError, ValueError):
+            return  # Hashed all the same. If it were really imported, loading would fail.
+        for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     find(alias.name)

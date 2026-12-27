@@ -557,3 +557,16 @@ def test_identical_code_in_another_checkout_is_not_stale(tmp_path):
     changed = _cli("run", configs[1], "--out", out, "--cpu")
     assert changed.returncode == 1
     assert "plugin issue14_checkout_entry:issue14_checkout_helper.py" in changed.stdout + changed.stderr
+
+
+def test_unimported_local_file_with_a_syntax_error_is_hashed_not_parsed(tmp_path):
+    broken = tmp_path / "issue14_broken_helper.py"
+    broken.write_text("import issue14_behind_broken\ndef half(:\n")
+    (tmp_path / "issue14_behind_broken.py").write_text("VALUE = 1\n")
+    plugin = tmp_path / "issue14_broken_entry.py"
+    plugin.write_text("def never_called():\n    import issue14_broken_helper\n")
+    records = load_plugins([plugin.name], tmp_path)
+    before = plugin_code_hashes(records, training_only=True)
+    assert set(before) == {plugin, broken}
+    broken.write_text("def still_broken(:\n")
+    assert plugin_code_hashes(records, training_only=True)[broken] != before[broken]

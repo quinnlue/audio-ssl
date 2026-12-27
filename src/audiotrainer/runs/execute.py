@@ -479,7 +479,7 @@ def inspect_run(
         try:
             inputs = capture_inputs(spec)
             changes = input_changes(manifest, inputs)
-        except (OSError, ValueError, SyntaxError) as exc:
+        except (OSError, ValueError) as exc:
             return RunPlan(Action.INVALID, error=f"{manifest}: {exc}")
         if changes:
             error = "Changed inputs: " + ", ".join(changes)
