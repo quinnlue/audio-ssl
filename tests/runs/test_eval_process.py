@@ -614,3 +614,26 @@ def test_retried_final_eval_repairs_validation_and_best(tmp_path: Path, crash: b
     assert _finish(_worker(config, run_dir, retry=True)) == 0
     assert [path.read_bytes() for path in paths] == before
     assert _calls(run_dir) == ["ok 1", "ok 1"]
+
+
+def test_resuming_the_final_eval_keeps_the_checkpoint_epoch(tmp_path: Path) -> None:
+    config = _config(
+        tmp_path / "final_epoch", plugin=PROBE, max_steps=None, max_epochs=1,
+        evals=[_probe("one", 6, scores=[0, 0, 0, 0, 0, 0.9])],
+        data={"num_val_examples": 2}, run={
+            "evaluation": {"every_n_steps": 100, "at_train_end": False},
+            "checkpoint": {"save_best": True, "monitor": "val/one/score", "mode": "max"},
+        },
+    )
+    run_dir = tmp_path / "run"
+    assert _finish(_worker(
+        config, run_dir, "tests.runs.signal_worker", EXIT_AFTER_EVAL_RECORD="1",
+    )) == 92
+    assert _last(run_dir)["epoch"] == 0
+    assert _steps(run_dir, "one") == []
+    assert _finish(_worker(config, run_dir)) == 0, _log(run_dir)
+    assert _calls(run_dir) == ["ok 6"]
+    row, = [row for row in _rows(run_dir / "metrics.jsonl") if "val/one/score" in row]
+    assert (row["optimizer_step"], row["epoch"]) == (6, 0)
+    best = torch.load(run_dir / "checkpoints" / "best.pt", map_location="cpu", weights_only=False)
+    assert (best["optimizer_step"], best["epoch"]) == (6, 0)

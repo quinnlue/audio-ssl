@@ -84,13 +84,16 @@ class InTrainingEvals(Callback):
         first, self._first_epoch = self._first_epoch, False
         if not first or state.optimizer_step == 0:
             return
-        # Resumed from last.pt: its step may have evals that never ran.
-        due = self._due_at(state.optimizer_step)
+        self._run_resumed(state, self._due_at(state.optimizer_step))
+
+    def _run_resumed(
+        self, state: TrainerState, requests: Sequence[EvalRequest], *, final: bool = False,
+    ) -> None:
         epoch = state.epoch
         if self._ends_epoch(state):
             state.epoch -= 1  # The loop has moved on to the epoch after the checkpoint's.
         try:
-            self._run(state, due, resumed=True)
+            self._run(state, requests, final=final, resumed=True)
         finally:
             state.epoch = epoch
 
@@ -112,8 +115,12 @@ class InTrainingEvals(Callback):
 
     def on_train_end(self, state: TrainerState) -> None:
         self._due = []
-        if state.optimizer_step > 0:
-            self._run(state, self._requests, final=True, resumed=self._first_epoch)
+        if state.optimizer_step == 0:
+            return
+        if self._first_epoch:
+            self._run_resumed(state, self._requests, final=True)
+        else:
+            self._run(state, self._requests, final=True)
 
     def _due_at(self, step: int) -> list[EvalRequest]:
         return [
