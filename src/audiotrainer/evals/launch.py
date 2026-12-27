@@ -131,89 +131,58 @@ def run_eval_processes(
     should_stop: Callable[[], bool],
     on_wait: Callable[[], None] | None = None,
 ) -> bool:
-    """Run ``entries`` in order and report each result as it arrives.
-
-    One process runs them all, to pay its startup once. When an eval takes the
-    process down, only that eval is reported to ``on_death`` and a new process runs
-    the rest. Returns false when ``should_stop`` ended the work early.
-    """
+    """Run each entry in a fresh process, in order. Return false after a stop."""
     gc.collect()
-    if torch.cuda.is_initialized():
-        torch.cuda.empty_cache()
-    work = Path(tempfile.mkdtemp(prefix=WORK_PREFIX, dir=run_dir))
-    try:
-        first = 0
-        while first < len(entries):
-            if should_stop():
-                return False
-            pending = first
-            first = _run_process(
-                entries, first, work=work, job=job, run_dir=run_dir, device=device,
-                on_start=on_start, on_record=on_record, on_death=on_death,
-                should_stop=should_stop, on_wait=on_wait,
-            )
-            if first < 0:
-                return False
-            assert first > pending, "an eval process made no progress"
-        return True
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
-
-
-def _run_process(
-    entries, first, *, work, job, run_dir, device, on_start, on_record, on_death, should_stop, on_wait,
-) -> int:
-    """Run one process and return the next entry to run, or -1 after a stop."""
     evals_dir = run_dir / "evals"
     evals_dir.mkdir(parents=True, exist_ok=True)
-    logs = [evals_dir / f"{entry['name']}.log" for entry in entries]
-    starts = [log.stat().st_size if log.exists() else 0 for log in logs]
-    stop_file = work / "stop"
-    job_path = work / f"job-{first}.json"
-    write_json_atomic(job_path, {
-        **job, "work": str(work), "first": first,
-        "evals": [{**entry, "log": str(log)} for entry, log in zip(entries, logs, strict=True)],
-    })
-    on_start(first)
+    with tempfile.TemporaryDirectory(prefix=WORK_PREFIX, dir=run_dir) as directory:
+        work = Path(directory)
+        for index, entry in enumerate(entries):
+            if should_stop():
+                return False
+            if torch.cuda.is_initialized():
+                torch.cuda.empty_cache()
+            result_path = work / "result.json"
+            result_path.unlink(missing_ok=True)
+            log = evals_dir / f"{entry['name']}.log"
+            start = log.stat().st_size if log.exists() else 0
+            job_path = work / "job.json"
+            write_json_atomic(job_path, {**job, "eval": entry["eval"], "result": str(result_path)})
+            on_start(index)
+            code = _run_process(job_path, result_path, log, device, should_stop, on_wait)
+            if result_path.exists():
+                on_record(index, json.loads(result_path.read_text(encoding="utf-8")))
+            elif should_stop():
+                return False
+            else:
+                on_death(index, code if isinstance(code, dict) else _died(code, log, start))
+    return True
+
+
+def _run_process(job_path, result_path, log, device, should_stop, on_wait) -> int | dict | None:
     try:
-        with logs[first].open("ab") as stream:
+        with log.open("ab") as stream:
             process = subprocess.Popen(
                 [sys.executable, "-c", _BOOTSTRAP, str(os.getpid()), str(job_path)],
                 stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
                 env=eval_environment(device), start_new_session=True,
             )
     except (OSError, RuntimeError) as exc:
-        on_death(first, {
+        return {
             "type": type(exc).__name__, "message": f"could not start the eval process: {exc}",
             "traceback_tail": "",
-        })
-        return first + 1
+        }
 
-    current = first
-    deadline: float | None = None
-    stopping = False
+    deadline = None
     last_wait = time.monotonic()
     try:
-        while True:
-            code = _exit_code(process)  # Before the results: they are complete once it is set.
-            restart = False
-            while current < len(entries) and (work / f"{current}.json").exists():
-                result = json.loads((work / f"{current}.json").read_text(encoding="utf-8"))
-                on_record(current, result["record"])
-                restart = result["restart"]
-                current += 1
-                if current < len(entries) and not restart and not stopping:
-                    on_start(current)
-            finished = current == len(entries) or restart
-            if code is not None:
-                break
+        while (code := _exit_code(process)) is None:
             now = time.monotonic()
-            if finished and deadline is None:
-                deadline = now + _EXIT_GRACE_SECONDS
-            if not finished and not stopping and should_stop():
-                stopping = True
-                stop_file.touch()
-                deadline = now + _STOP_GRACE_SECONDS
+            if deadline is None:
+                if result_path.exists():
+                    deadline = now + _EXIT_GRACE_SECONDS
+                elif should_stop():
+                    deadline = now + _STOP_GRACE_SECONDS
             if deadline is not None and now >= deadline:
                 break
             if on_wait is not None and now - last_wait >= _WAIT_CALLBACK_SECONDS:
@@ -222,20 +191,12 @@ def _run_process(
             time.sleep(_POLL_SECONDS)
     finally:
         _end(process)
-
-    if finished:
-        return current
-    if code is not None and code < 0 and not stopping:
+    if code is not None and code < 0 and not result_path.exists():
         # A signal sent to all processes can reach the eval just before this one.
         limit = time.monotonic() + 1.0
-        while not (stopping := should_stop()) and time.monotonic() < limit:
+        while not should_stop() and time.monotonic() < limit:
             time.sleep(_POLL_SECONDS)
-    if stopping:
-        return -1
-    if current == first or (work / f"{current}.started").exists():
-        on_death(current, _died(code, logs[current], starts[current]))
-        return current + 1
-    return current  # It left between two evals: no one to blame, and one is done.
+    return code
 
 
 __all__ = ["clear_work_folders", "eval_environment", "run_eval_processes"]

@@ -1,12 +1,10 @@
-"""The process that runs evals on one saved checkpoint. Started by ``evals.launch``."""
+"""Score one saved checkpoint in a fresh process. Started by ``evals.launch``."""
 
 from __future__ import annotations
 
 import faulthandler
-import gc
 import json
 import logging
-import os
 import shutil
 import sys
 import time
@@ -41,24 +39,6 @@ from audiotrainer.runs.spec import (
 logger = logging.getLogger(__name__)
 
 
-def _redirect(log: str) -> None:
-    """Send this process's output, also from native code, to ``log``."""
-    sys.stdout.flush()
-    sys.stderr.flush()
-    descriptor = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o666)
-    os.dup2(descriptor, 1)
-    os.dup2(descriptor, 2)
-    os.close(descriptor)
-
-
-def _reset_process(train_config) -> None:
-    """Undo global settings an earlier eval in this process may have changed."""
-    torch.set_grad_enabled(True)
-    torch.set_default_dtype(torch.float32)
-    torch.use_deterministic_algorithms(False)
-    apply_global_runtime(train_config.model.runtime)
-
-
 def _clear_outputs(out_dir: Path) -> None:
     """Remove library-written files of an earlier attempt at this step."""
     (out_dir / PREDICTIONS_FILENAME).unlink(missing_ok=True)
@@ -83,7 +63,7 @@ def _score(request: EvalRequest, job: dict[str, Any], spec: RunSpec, train_confi
                 print("the eval's data has no fingerprint(), so this result is never reused")
         out_dir = step_folder(run_dir, request.name, checkpoint["optimizer_step"])
         _clear_outputs(out_dir)
-        _reset_process(train_config)
+        apply_global_runtime(train_config.model.runtime)
         model = build_model(train_config, device)
         load_eval_weights(
             model, payload, weights=request.weights, checkpoint_path=Path(job["checkpoint_path"]),
@@ -117,35 +97,17 @@ def main(job_path: str) -> None:
     faulthandler.enable()
     sys.stdout.reconfigure(line_buffering=True)
     job = json.loads(Path(job_path).read_text(encoding="utf-8"))
-    work = Path(job["work"])
-    entries = job["evals"]
-    # In the order the parent loaded them, so both name the same source files.
-    records = load_plugins(job["plugins"], "/")
     # The run's own data may be gone; an eval that reads it fails with its own message.
+    records = load_plugins(job["plugins"], "/")
     spec = load_run_spec_from_mapping(
         job["spec"], job["run_dir"], source_label="run config", data_must_exist=False
     )
-    requests = build_eval_requests([entry["eval"] for entry in entries], "eval", records)
-    device = torch.device(job["device"])
-    train_config = with_device(spec.train, device)
+    request, = build_eval_requests([job["eval"]], "eval", records)
+    step = job["checkpoint"]["optimizer_step"]
+    print(f"=== {request.name}: step {step}, {datetime.now(UTC):%Y-%m-%d %H:%M:%S} UTC")
+    train_config = with_device(spec.train, torch.device(job["device"]))
     payload = load_checkpoint_payload(Path(job["checkpoint_path"]))
-
-    for index in range(job["first"], len(entries)):
-        if (work / "stop").exists():
-            return
-        (work / f"{index}.started").touch()
-        _redirect(entries[index]["log"])
-        step = job["checkpoint"]["optimizer_step"]
-        print(f"=== {requests[index].name}: step {step}, {datetime.now(UTC):%Y-%m-%d %H:%M:%S} UTC")
-        record = _score(requests[index], job, spec, train_config, payload)
-        gc.collect()
-        if torch.cuda.is_initialized():
-            torch.cuda.empty_cache()
-        # A failure on the GPU can leave the whole process unusable for the next eval.
-        restart = record["state"] == "failed" and device.type == "cuda"
-        write_json_atomic(work / f"{index}.json", {"record": record, "restart": restart})
-        if restart:
-            return
+    write_json_atomic(Path(job["result"]), _score(request, job, spec, train_config, payload))
 
 
 __all__ = ["main"]

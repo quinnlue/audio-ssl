@@ -419,8 +419,8 @@ grep -A2 '"metrics"' runs/tiny-mae/evals/clip_loss.json
 - Adding an eval to a finished run's config and rerunning `realssl run` runs only that eval.
 
 Training waits during an eval, so mind the cost: a few seconds to start the process, plus the
-eval itself. Evals due at the same step share one process. The eval uses the first of the
-run's GPUs, where the training still holds its memory.
+eval itself. Each eval uses the first of the run's GPUs. During training, the trainer
+still holds its memory there.
 
 If an eval fails, the error and the end of its traceback are recorded, and training goes on.
 `realssl stop` and Ctrl-C give a running eval 2 seconds, then end it; it runs again when you

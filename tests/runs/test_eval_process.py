@@ -72,12 +72,14 @@ class ProbeEval(Eval):
         if self.mode == "mess":
             torch.set_grad_enabled(False)
             torch.set_default_dtype(torch.float64)
+            torch.set_num_threads(2)
         weight = next(iter(model.state_dict().values()))
         result = {
             "weight": weight.detach().double().sum(),
             "draw": torch.rand(1, dtype=torch.float32),
             "grad": float(torch.is_grad_enabled()),
             "size": torch.ones(1).element_size(),
+            "threads": torch.get_num_threads(),
         }
         if self.scores:
             result["score"] = self.scores[step - 1]
@@ -335,7 +337,7 @@ def test_broken_evals_do_not_stop_training_or_each_other(tmp_path: Path) -> None
     assert "output of exit at 2" in row["error"]["traceback_tail"]
     # An eval's global settings do not reach the next one.
     metrics = result["evals"]["ok"]["metrics"]
-    assert (metrics["grad"], metrics["size"]) == (1.0, 4.0)
+    assert (metrics["grad"], metrics["size"], metrics["threads"]) == (1.0, 4.0, 1.0)
     assert "output of" not in (run_dir / "stdout.log").read_text()
 
 
