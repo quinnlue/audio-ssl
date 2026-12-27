@@ -664,3 +664,59 @@ def test_schema_hides_operational_data_fields(data_type):
     fields = config_schema("data", data_type)["fields"]
     assert "val" in fields
     assert not {"resolved_train", "resolved_val", "resolved_sources", "resolved_filters"} & fields.keys()
+
+
+def test_show_resolves_nested_eval_defaults_and_preserves_reuse(payload, tmp_path, capsys):
+    from audiotrainer.evals.records import describe, result_key, stored_record, write_result
+    from testkit.audio import write_tones
+
+    write_tones(tmp_path / "split", count=2)
+    payload["evals"] = [
+        {"type": "sft", "trainer": payload["train"]["trainer"]},
+        {
+            "type": "linear_probe",
+            "data": {
+                "type": "mixture", "sample_rate": 16000, "crop_seconds": 0.02,
+                "sources": [{"path": "split", "weight": 1}], "weight_unit": "examples",
+            },
+        },
+    ]
+    path = tmp_path / "eval-defaults.json"
+    path.write_text(json.dumps(payload))
+    before = load_run_spec(path)
+
+    assert main(["show", str(path)]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    trainer = shown["evals"][0]["trainer"]
+    assert trainer["batch"]["gradient_accumulation_steps"] == 1
+    mixture = shown["evals"][1]["data"]
+    assert mixture["seed"] == 0
+    assert mixture["sources"][0]["filters"] is None
+    assert mixture["resolved_sources"] == [str(tmp_path / "split")]
+
+    other = tmp_path / "other"
+    other.mkdir()
+    copy = other / "config.json"
+    copy.write_text(json.dumps(shown))
+    after = load_run_spec(copy)
+    assert run_identity(before) == run_identity(after)
+    assert config_fingerprint(before.train, data_fingerprint=before.data.fingerprint()) == (
+        config_fingerprint(after.train, data_fingerprint=after.data.fingerprint())
+    )
+    assert after.to_json(resolved=True) == shown
+
+    checkpoint = {"optimizer_step": 2}
+    for original, resolved in zip(before.evals, after.evals, strict=True):
+        record = {
+            **describe(original, before), "name": original.name, "state": "completed",
+            "checkpoint": checkpoint,
+        }
+        assert record["fingerprint"] is not None
+        write_result(tmp_path, record)
+        assert stored_record(tmp_path, resolved, checkpoint, after) == record
+        assert result_key(record) == result_key(describe(resolved, after))
+
+    mixture["seed"] = 1
+    copy.write_text(json.dumps(shown))
+    changed = load_run_spec(copy)
+    assert stored_record(tmp_path, changed.evals[1], checkpoint, changed) is None

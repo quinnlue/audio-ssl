@@ -14,7 +14,7 @@ from itertools import dropwhile
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, get_type_hints
 
-from audiossl.config import AudioSSLTrainingConfig, load_config, validate_config
+from audiossl.config import AudioSSLTrainingConfig, TrainerConfig, load_config, validate_config
 from audiossl.config.json_loader import _build_dataclass, _build_value, error_messages
 from audiossl.config.run import CheckpointConfig, RunConfig
 from audiossl.config.validation_paths import validation_message
@@ -1032,8 +1032,29 @@ def _needs_implicit_default(field: Field, annotation: Any, value: Any) -> bool:
     return json.dumps(_json_safe_tree(default), sort_keys=True) == encoded
 
 
+def resolved_eval_params(type_name: str, params: dict[str, Any]) -> dict[str, Any]:
+    """Fill in the dataclass defaults inside built-in evals' JSON mappings."""
+    if type_name not in {"sft", "linear_probe"}:
+        return params
+
+    resolved = dict(params)
+    if type_name == "sft":
+        trainer = _build_dataclass(TrainerConfig, params["trainer"], "trainer", strict_scalars=True)
+        resolved["trainer"] = _json_config_tree(trainer)
+
+    payload = params.get("data")
+    if payload is not None:
+        source_cls = DATA_SOURCES[payload["type"]]
+        fields = {key: value for key, value in payload.items() if key != "type"}
+        data = _build_dataclass(source_cls, fields, "data", strict_scalars=True)
+        resolved["data"] = _plugin_instance_to_mapping(data)
+    return resolved
+
+
 def _eval_request_to_mapping(request: EvalRequest, *, resolved: bool) -> dict[str, Any]:
     mapping = _plugin_instance_to_mapping(request.eval)
+    if resolved:
+        mapping = resolved_eval_params(mapping["type"], mapping)
     mapping["name"] = request.name
     if resolved or request.every_n_steps is not None:
         mapping["every_n_steps"] = request.every_n_steps
@@ -1059,6 +1080,7 @@ __all__ = [
     "load_run_spec_from_mapping",
     "load_run_spec_from_run_folder",
     "load_run_specs",
+    "resolved_eval_params",
     "run_identity",
     "with_device",
 ]

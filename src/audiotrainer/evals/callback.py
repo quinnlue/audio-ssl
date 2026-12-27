@@ -235,8 +235,11 @@ class InTrainingEvals(Callback):
         row = read_step_row(self._run_dir, request.name, checkpoint["optimizer_step"])
         if row is None or row.get("state") not in {"completed", "failed"}:
             return None
-        if "result_key" in row and row["result_key"] != result_key(describe(request, self._spec)):
-            return None
+        if "result_key" in row:
+            description = describe(request, self._spec)
+            key = row["result_key"]
+            if key != result_key(description) and key != result_key(description, legacy=True):
+                return None
         return row
 
     def _logged_names(self, step: int) -> set[str]:
