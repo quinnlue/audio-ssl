@@ -380,11 +380,11 @@ def test_config_traversal_is_rejected_before_plugin_download(tmp_path, fake, mon
         download_step(fake, URL, tmp_path / "out", trust_code=True)
     assert not (tmp_path / "out").exists()
 
-    source.write_text(f"LOCAL_FILE = {str(tmp_path / 'private-data')!r}\n")
+    source.write_text("LOCAL_FILE = '/home/somebody/private-data'\n")
     record = json_object(run / "attempts" / "0001.json")
     record["plugins"][0]["sha256"] = sha256(source)
     _write(run / "attempts" / "0001.json", record)
-    with pytest.raises(HubError, match="local identifying information|absolute path"):
+    with pytest.raises(HubError, match="line 1: contains a home directory path"):
         build_bundle(
             run, {"objective_state": {"model.a": torch.zeros(1)}, "optimizer_step": 2}, bundle,
         )
