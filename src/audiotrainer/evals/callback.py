@@ -16,6 +16,7 @@ from audiotrainer.evals.records import (
     read_step_row,
     result_key,
     step_row,
+    summarize,
     write_result,
     write_step_row,
 )
@@ -46,9 +47,12 @@ class InTrainingEvals(Callback):
         spec: RunSpec,
         run_dir: str | Path,
         device: torch.device | str,
+        retry_failed: bool = False,
     ) -> None:
         super().__init__()
-        self._requests = [request for request in requests if request.every_n_steps is not None]
+        self._requests = list(requests)
+        self._retry_failed = retry_failed
+        self.final_summaries: dict[str, dict[str, Any]] = {}
         self._spec = spec
         self._run_dir = Path(run_dir).resolve()
         self._device = torch.device(device)
@@ -112,7 +116,10 @@ class InTrainingEvals(Callback):
             self._run(state, self._requests, final=True, resumed=self._first_epoch)
 
     def _due_at(self, step: int) -> list[EvalRequest]:
-        return [request for request in self._requests if step % request.every_n_steps == 0]
+        return [
+            request for request in self._requests
+            if request.every_n_steps is not None and step % request.every_n_steps == 0
+        ]
 
     def _ends_epoch(self, state: TrainerState) -> bool:
         return state.global_step % self._batches_per_epoch == 0
@@ -181,8 +188,10 @@ class InTrainingEvals(Callback):
         def save(request: EvalRequest, record: dict[str, Any]) -> None:
             if final:
                 write_result(self._run_dir, record)
+                self.final_summaries[request.name] = summarize(record)
             rows[request.name] = step_row(record)
-            write_step_row(self._run_dir, request.name, rows[request.name])
+            if request.every_n_steps is not None:
+                write_step_row(self._run_dir, request.name, rows[request.name])
             already_logged.discard(request.name)
             self._records[request.name] = record
 
@@ -205,7 +214,7 @@ class InTrainingEvals(Callback):
         return {
             "results": [
                 (request.name, rows[request.name]["metrics"], request.name in already_logged)
-                for request in requests if request.name in rows
+                for request in requests if request.every_n_steps is not None and request.name in rows
             ],
             # After the last step there is nothing left to stop, only evals to finish.
             "stopped": not done or (not final and should_stop()),
@@ -219,17 +228,20 @@ class InTrainingEvals(Callback):
         if record is not None and record["checkpoint"] == checkpoint:
             if final:
                 write_result(self._run_dir, record)
+                self.final_summaries[request.name] = summarize(record)
             return step_row(record)
         if not resumed:
             return None
         if final:
             record = stored_record(
-                self._run_dir, request, checkpoint, self._spec, reuse_failed=True
+                self._run_dir, request, checkpoint, self._spec, reuse_failed=not self._retry_failed,
             )
             if record is None:
                 return None
-            row = {**step_row(record), "result_key": self._result_key(request)}
-            write_step_row(self._run_dir, request.name, row)
+            self.final_summaries[request.name] = summarize(record)
+            row = step_row(record)
+            if request.every_n_steps is not None:
+                write_step_row(self._run_dir, request.name, row)
             return row
         row = read_step_row(self._run_dir, request.name, checkpoint["optimizer_step"])
         if row is None or row.get("state") not in {"completed", "failed"}:

@@ -536,3 +536,29 @@ class BlockedData(Eval):
         _finish(process)
         if worker_pid is not None and not _gone(worker_pid, timeout=0.1):
             os.kill(worker_pid, signal.SIGKILL)
+
+
+def test_final_evals_run_once_in_config_order_even_when_retry_is_set(tmp_path: Path) -> None:
+    plugin = PROBE + """
+@register_eval("unfingerprinted_probe")
+class UnfingerprintedProbe(ProbeEval):
+    def fingerprint(self):
+        raise NotImplementedError
+"""
+    config = _config(
+        tmp_path / "final_order", plugin=plugin, max_steps=1,
+        evals=[
+            _probe("final_only", mode="final"),
+            _probe("fails", 1, mode="raise"),
+            {"type": "unfingerprinted_probe", "name": "uncached", "every_n_steps": 1,
+             "mode": "uncached"},
+        ],
+    )
+    out = tmp_path / "out"
+    run_dir = out / "run"
+    done = _run("run", config, "--out", out, "--cpu", "--retry-failed")
+    assert done.returncode == 1, done.stdout + _log(run_dir)
+    assert _calls(run_dir) == ["final 1", "raise 1", "uncached 1"]
+    assert _steps(run_dir, "fails") == [(1, "failed")]
+    assert _steps(run_dir, "uncached") == [(1, "completed")]
+    assert not (run_dir / "evals" / "history").exists()

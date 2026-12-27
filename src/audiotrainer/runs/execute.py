@@ -822,12 +822,24 @@ def _release_trainer_for_evals(
     trainer.callbacks.clear()
 
 
-def _in_training_evals(spec: RunSpec, run_dir: Path, device: torch.device) -> list[Callback]:
+def _in_training_evals(
+    spec: RunSpec, run_dir: Path, device: torch.device, *, retry_failed: bool,
+) -> list[Callback]:
     if all(request.every_n_steps is None for request in spec.evals):
         return []
     from audiotrainer.evals.callback import InTrainingEvals
 
-    return [InTrainingEvals(spec.evals, spec=spec, run_dir=run_dir, device=device)]
+    return [InTrainingEvals(
+        spec.evals, spec=spec, run_dir=run_dir, device=device, retry_failed=retry_failed,
+    )]
+
+
+def _final_training_evals(trainer: Any) -> dict[str, Any]:
+    from audiotrainer.evals.callback import InTrainingEvals
+
+    return next(
+        (cb.final_summaries for cb in trainer.callbacks if isinstance(cb, InTrainingEvals)), {},
+    )
 
 
 def _bind_callbacks(
@@ -859,6 +871,7 @@ def run_eval_stage(
     device: str | torch.device | None = None,
     stop_requested: Callable[[], bool] = lambda: False,
     retry_failed: bool = False,
+    training_action: bool = False,
 ) -> RunResult:
     """Run the evals that have no result for the final checkpoint yet.
 
@@ -880,18 +893,23 @@ def run_eval_stage(
         status["updated_at"] = _utc_now()
         write_json_atomic(run_dir / "status.json", status)
 
-    show(None)
-    summaries, done = run_evals_on_folder(
-        run_dir,
-        spec.evals,
-        device=device if device is not None else spec.train.model.runtime.device,
-        checkpoint="last",
-        spec=spec,
-        reuse_failed=not retry_failed,
-        log_steps=True,
-        on_status=show,
-        should_stop=lambda: stop_requested() or read_stop_request(run_dir) is not None,
-    )
+    summaries = dict(result.evals) if training_action else {}
+    pending = [request for request in spec.evals if request.name not in summaries]
+    done = True
+    if pending:
+        show(None)
+        scored, done = run_evals_on_folder(
+            run_dir,
+            pending,
+            device=device if device is not None else spec.train.model.runtime.device,
+            checkpoint="last",
+            spec=spec,
+            reuse_failed=not retry_failed,
+            log_steps=True,
+            on_status=show,
+            should_stop=lambda: stop_requested() or read_stop_request(run_dir) is not None,
+        )
+        summaries.update(scored)
     evals = {**result.evals, **summaries}
     if read_stop_request(run_dir) is not None:
         return replace(result, state="stopped", evals=evals)
@@ -1156,7 +1174,7 @@ def execute_run(
                         extra_callbacks=[
                             status_cb,
                             interrupt_cb,
-                            *_in_training_evals(spec, run_dir, device_obj),
+                            *_in_training_evals(spec, run_dir, device_obj, retry_failed=retry_failed),
                         ],
                     )
                 finally:
@@ -1198,6 +1216,7 @@ def execute_run(
                     progress=trainer.state,
                     train_seconds=status_cb.training_seconds,
                 )
+                result = replace(result, evals=_final_training_evals(trainer))
                 write_json_atomic(run_dir / "result.json", result.to_json())
                 status["state"] = "evaluating"
                 status["optimizer_step"] = trainer.state.optimizer_step
@@ -1242,7 +1261,7 @@ def execute_run(
 
         final = run_eval_stage(
             spec, run_dir, result, device=device_obj, stop_requested=lambda: stop.requested,
-            retry_failed=retry_failed,
+            retry_failed=retry_failed, training_action=training_action,
         )
         if (request := read_stop_request(run_dir)) is not None:
             return _persist_stopped(spec, run_dir, request, status=status, result=final), 0
@@ -1338,7 +1357,6 @@ def _execute_ddp_rank(
 ) -> tuple[RunResult | None, int]:
     """Train on one DDP rank. The parent worker owns the lock, evals, and CLI status."""
 
-    del retry_failed
     _assert_identity(spec, run_dir)
     device_obj = rank_device(device)
     init_rank_process_group(device_obj)
@@ -1372,7 +1390,7 @@ def _execute_ddp_rank(
             extra_callbacks=[
                 status_cb,
                 interrupt_cb,
-                *_in_training_evals(spec, run_dir, device_obj),
+                *_in_training_evals(spec, run_dir, device_obj, retry_failed=retry_failed),
             ],
         )
         _bind_callbacks(trainer, interrupt_cb, status_cb)
@@ -1402,6 +1420,7 @@ def _execute_ddp_rank(
                 progress=trainer.state,
                 train_seconds=status_cb.training_seconds,
             )
+            result = replace(result, evals=_final_training_evals(trainer))
             write_json_atomic(run_dir / "result.json", result.to_json())
             status["state"] = "evaluating"
             status["optimizer_step"] = trainer.state.optimizer_step
