@@ -27,6 +27,7 @@ from audiotrainer.evals.records import (
 )
 from audiotrainer.evals.rng import isolate_random_state
 from audiotrainer.evals.weights import build_model, load_checkpoint_payload, load_eval_weights
+from audiotrainer.hub.trust import trust_folder
 from audiotrainer.plugins import load_plugins
 from audiotrainer.runs.files import write_json_atomic
 from audiotrainer.runs.spec import (
@@ -98,6 +99,8 @@ def main(job_path: str) -> None:
     faulthandler.enable()
     sys.stdout.reconfigure(line_buffering=True)
     job = json.loads(Path(job_path).read_text(encoding="utf-8"))
+    for folder in job.get("trusted", ()):
+        trust_folder(folder)
     # The run's own data may be gone; an eval that reads it fails with its own message.
     records = load_plugins(job["plugins"], "/")
     spec = load_run_spec_from_mapping(

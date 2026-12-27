@@ -118,6 +118,7 @@ def _eval_worker_command(
     *,
     device: str,
     checkpoint: str,
+    trust_code: bool,
 ) -> list[str]:
     cmd = [
         sys.executable,
@@ -131,7 +132,35 @@ def _eval_worker_command(
     ]
     for path in eval_files:
         cmd.extend(["--eval", str(path)])
+    if trust_code:
+        cmd.append("--trust-code")
     return cmd
+
+
+def cmd_push(args: argparse.Namespace) -> int:
+    from audiotrainer.hub.uploads import push_run
+    from audiotrainer.runs.execute import _StopController
+    from audiotrainer.runs.files import RunLock
+
+    run = args.run_dir.expanduser().resolve()
+    if not (run / "config.json").is_file():
+        _print_input_errors([f"{run}: missing config.json"], json_output=False)
+        return 2
+    stop = _StopController()
+    stop.install()
+    try:
+        with RunLock(run):
+            ok = push_run(run, lambda: stop.requested)
+    except (RuntimeError, OSError, ValueError, TypeError) as exc:
+        _print_input_errors([f"{run}: {exc}"], json_output=False)
+        return 2
+    finally:
+        stop.restore()
+    if not ok:
+        print(f"{run}: some checkpoints were not published. See hub.json.", file=sys.stderr)
+        return 4 if stop.requested else 1
+    print(f"{run}: checkpoints published")
+    return 0
 
 
 def cmd_eval(args: argparse.Namespace) -> int:
@@ -140,18 +169,45 @@ def cmd_eval(args: argparse.Namespace) -> int:
     from audiotrainer.runs.files import RunLock
 
     eval_files = [Path(item).expanduser().resolve() for item in args.eval]
-    run_dirs = list(dict.fromkeys(Path(item).expanduser().resolve() for item in args.run_dirs))
+    from audiotrainer.hub.download import MARKER, download_step
+    from audiotrainer.hub.format import HubError
+    from audiotrainer.hub.transport import open_hub
+
     errors: list[str] = []
-    requests = []
-    for path in eval_files:
+    run_dirs: list[Path] = []
+    downloaded: set[Path] = set()
+    for item in dict.fromkeys(args.run_dirs):
+        if not item.startswith("hf://"):
+            run_dirs.append(Path(item).expanduser().resolve())
+            continue
+        if args.out is None or args.checkpoint != "last":
+            errors.append("hf:// eval requires --out and uses the named step as the last checkpoint")
+            continue
         try:
-            request, _plugins = load_eval_file(path)
-            requests.append(request)
-        except RunSpecValidationError as exc:
-            errors.extend(exc.messages)
-    names = [request.name for request in requests]
-    if len(names) != len(set(names)):
-        errors.append("duplicate eval names in --eval files")
+            path = download_step(
+                open_hub(), item, args.out.expanduser(), trust_code=args.trust_code,
+            )
+        except HubError as exc:
+            errors.append(str(exc))
+        except Exception as exc:
+            errors.append(f"Hub checkpoint download failed ({type(exc).__name__})")
+        else:
+            run_dirs.append(path)
+            downloaded.add(path)
+    run_dirs = list(dict.fromkeys(run_dirs))
+    # Hub plugins can define the requested eval. Those eval files are built only
+    # in their worker, after the downloaded sources pass the trust check.
+    if any(not (path / MARKER).is_file() for path in run_dirs):
+        requests = []
+        for path in eval_files:
+            try:
+                request, _plugins = load_eval_file(path)
+                requests.append(request)
+            except RunSpecValidationError as exc:
+                errors.extend(exc.messages)
+        names = [request.name for request in requests]
+        if len(names) != len(set(names)):
+            errors.append("duplicate eval names in --eval files")
 
     prepared: list[Path] = []
     skipped: list[dict] = []
@@ -226,6 +282,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     eval_files,
                     device=device,
                     checkpoint=args.checkpoint,
+                    trust_code=args.trust_code,
                 ),
                 run_dir=run_dir,
                 log_path=run_dir / "stdout.log",
@@ -252,6 +309,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
         }
         results.append(row)
         if code != 0:
+            if run_dir in downloaded:
+                message = (f"{run_dir}: see stdout.log and evals/*.log for the error. "
+                           "The Hub checkpoint does not contain datasets. If the eval needs data, "
+                           "set data in the eval JSON to local datasets.")
+                row["message"] = message
+                if not args.json:
+                    print(message, file=sys.stderr)
             if code == 3:
                 exit_code = 3
             elif exit_code == 0:
@@ -304,7 +368,9 @@ def main(argv: list[str] | None = None) -> int:
     status.set_defaults(func=cmd_status)
 
     ev = sub.add_parser("eval", help="Score existing checkpoints")
-    ev.add_argument("run_dirs", nargs="+", type=Path)
+    ev.add_argument("run_dirs", nargs="+")
+    ev.add_argument("--out", type=Path, help="Destination for pinned Hub checkpoint evals")
+    ev.add_argument("--trust-code", action="store_true", help="Allow downloaded Hub plugins")
     ev.add_argument("--eval", dest="eval", action="append", required=True)
     ev.add_argument("--checkpoint", choices=("last", "best"), default="last")
     ev.add_argument("--cpu", action="store_true")
@@ -312,6 +378,10 @@ def main(argv: list[str] | None = None) -> int:
     ev.add_argument("--gpus", type=str, default=None)
     ev.add_argument("--json", action="store_true")
     ev.set_defaults(func=cmd_eval)
+
+    push = sub.add_parser("push", help="Publish saved checkpoints to the configured Hub repo")
+    push.add_argument("run_dir", type=Path)
+    push.set_defaults(func=cmd_push)
 
     add_data_parser(sub)
 

@@ -50,6 +50,7 @@ def execute_eval(
     plugins: list[str],
     device: str,
     checkpoint: str,
+    spec: RunSpec | None = None,
 ) -> int:
     lock = RunLock(run_dir)
     try:
@@ -72,7 +73,7 @@ def execute_eval(
             return 3
 
         clear_work_folders(run_dir)
-        spec = load_run_spec_from_run_folder(run_dir)
+        spec = spec or load_run_spec_from_run_folder(run_dir)
         before = read_stop_request(run_dir)  # A stopped run can still be scored.
 
         def show(name: str | None) -> None:
@@ -128,21 +129,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--eval", dest="evals", action="append", required=True)
     parser.add_argument("--device", required=True)
     parser.add_argument("--checkpoint", choices=("last", "best"), default="last")
+    parser.add_argument("--trust-code", action="store_true")
     args = parser.parse_args(argv)
 
     run_dir = args.run_dir.expanduser().resolve()
+    from audiotrainer.hub.download import MARKER
+
     requests: list[EvalRequest] = []
     plugins: list[str] = []
+    spec = None
     try:
+        if (run_dir / MARKER).is_file():
+            spec = load_run_spec_from_run_folder(run_dir, trust_code=args.trust_code)
+            plugins.extend(spec.plugin_entries)
         for eval_path in args.evals:
-            request, entries = load_eval_file(eval_path)
+            request, entries = load_eval_file(
+                eval_path, run_plugins=spec.plugins if spec else (),
+            )
             requests.append(request)
             plugins.extend(entry for entry in entries if entry not in plugins)
     except RunSpecValidationError as exc:
         print("\n".join(exc.messages), file=sys.stderr)
         return 2
+    if len({request.name for request in requests}) != len(requests):
+        print("duplicate eval names in --eval files", file=sys.stderr)
+        return 2
     return execute_eval(
-        run_dir, requests, plugins=plugins, device=args.device, checkpoint=args.checkpoint
+        run_dir, requests, plugins=plugins, device=args.device, checkpoint=args.checkpoint, spec=spec
     )
 
 

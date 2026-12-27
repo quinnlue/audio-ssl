@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -94,6 +95,22 @@ class Checkpoint(Callback):
         self._last_is_current = False
         self._callback_states_provider: Any = None
         self._scaler_state_provider: Any = None
+        self._upload: Callable[[TrainerState, Path], None] | None = None
+        self._retain_pending: Callable[[list[Path]], set[Path]] | None = None
+        self._written: Callable[[int, Path], None] | None = None
+
+    def bind_snapshot_upload(
+        self,
+        upload: Callable[[TrainerState, Path], None],
+        retain_pending: Callable[[list[Path]], set[Path]],
+    ) -> None:
+        """Publish periodic and final snapshots before rotating local files."""
+        self._upload = upload
+        self._retain_pending = retain_pending
+
+    def bind_snapshot_record(self, written: Callable[[int, Path], None] | None) -> None:
+        """Call ``written(optimizer_step, path)`` for each checkpoint that can be published."""
+        self._written = written
 
     def on_optimizer_step(self, state: TrainerState, ctx) -> None:
         del ctx
@@ -123,6 +140,8 @@ class Checkpoint(Callback):
     def on_train_end(self, state: TrainerState) -> None:
         if state.optimizer_step != self._last_last_pt_optimizer_step:
             self._write_last(state)
+        if self._upload is not None:
+            self._upload(state, self.save_dir / "last.pt")
 
     def on_validation_end(self, state: TrainerState) -> None:
         self._last_is_current = False
@@ -154,7 +173,12 @@ class Checkpoint(Callback):
             return
         last_path = self.save_dir / "last.pt"
         _atomic_save(payload, last_path)
+        self._record(state, last_path)
         self.emit("checkpoint_written", path=last_path)
+
+    def _record(self, state: TrainerState, path: Path) -> None:
+        if self._written is not None:
+            self._written(state.optimizer_step, path)
 
     def write_last(self, state: TrainerState) -> Path:
         """Atomically write ``last.pt`` (for cooperative shutdown without ``on_train_end``)."""
@@ -170,15 +194,19 @@ class Checkpoint(Callback):
         payload = self._payload(state)
         self._last_last_pt_optimizer_step = state.optimizer_step
         self._last_is_current = True
-        if not is_main():
-            return
-        last_path = self.save_dir / "last.pt"
-        _atomic_save(payload, last_path)
-        self.emit("checkpoint_written", path=last_path)
         snapshot_path = self.save_dir / snapshot_name
-        _atomic_save(payload, snapshot_path)
-        self.emit("checkpoint_written", path=snapshot_path)
-        self._prune_rotated(snapshot_path.name.split("_", maxsplit=1)[0])
+        if is_main():
+            last_path = self.save_dir / "last.pt"
+            _atomic_save(payload, last_path)
+            self._record(state, last_path)
+            self.emit("checkpoint_written", path=last_path)
+            _atomic_save(payload, snapshot_path)
+            self._record(state, snapshot_path)
+            self.emit("checkpoint_written", path=snapshot_path)
+        if self._upload is not None:
+            self._upload(state, snapshot_path)
+        if is_main():
+            self._prune_rotated(snapshot_path.name.split("_", maxsplit=1)[0])
 
     def _maybe_write_best(self, state: TrainerState) -> None:
         metric = self._read_metric(state)
@@ -197,7 +225,11 @@ class Checkpoint(Callback):
     def _prune_rotated(self, prefix: str) -> None:
         snapshots = sorted(self.save_dir.glob(f"{prefix}_*.pt"))
         excess = len(snapshots) - self.config.keep_last_n
-        for stale in snapshots[: max(excess, 0)]:
+        candidates = snapshots[: max(excess, 0)]
+        retained = self._retain_pending(candidates) if self._retain_pending else set()
+        for stale in candidates:
+            if stale in retained:
+                continue
             try:
                 stale.unlink()
             except FileNotFoundError:

@@ -176,6 +176,8 @@ def load_run_spec(path: str | Path, *, allow_stored_identity: bool = False) -> R
     """Load one run JSON file."""
 
     config_path = Path(path).expanduser().resolve()
+    if config_path.name == "config.json":
+        _check_downloaded_run(config_path.parent)
     raw, read_error = _read_json_object(config_path)
     if read_error is not None:
         raise RunSpecValidationError([read_error]) from None
@@ -207,10 +209,23 @@ def load_run_spec_from_mapping(
 
 
 
-def load_run_spec_from_run_folder(run_dir: str | Path) -> RunSpec:
+def _check_downloaded_run(run_dir: Path, *, trust_code: bool = False) -> None:
+    if (run_dir / "hub-source.json").is_file():
+        from audiotrainer.hub.download import verify_downloaded_run
+
+        try:
+            verify_downloaded_run(run_dir.resolve(), trust_code=trust_code)
+        except (OSError, ValueError) as exc:
+            raise RunSpecValidationError([str(exc)]) from exc
+
+
+def load_run_spec_from_run_folder(
+    run_dir: str | Path, *, trust_code: bool = False,
+) -> RunSpec:
     """Load ``config.json`` from a run folder, ignoring the stored identity hash."""
 
     run_dir = Path(run_dir)
+    _check_downloaded_run(run_dir, trust_code=trust_code)
     config_path = run_dir / "config.json"
     raw, read_error = _read_json_object(config_path)
     if read_error is not None:

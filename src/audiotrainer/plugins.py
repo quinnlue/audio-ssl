@@ -6,6 +6,8 @@ import ast
 import hashlib
 import importlib
 import importlib.util
+import os
+import re
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
@@ -19,6 +21,7 @@ from audiossl.modelling.registry import ComponentRegistry
 from . import registry as trainer_registry
 
 from .data import DataSource
+from .hub.trust import check_code_origin
 
 DATA_SOURCES: ComponentRegistry = ComponentRegistry("data source")
 EVALS: ComponentRegistry = ComponentRegistry("eval")
@@ -36,6 +39,7 @@ class PluginRecord:
     sha256: str
     eval_only: bool = False
     module: str = ""
+    source_path: str | None = None  # Lexical module path when the source is a symlink.
 
 
 class Eval:
@@ -132,16 +136,25 @@ _TRAINING_MAPS = (
 )
 
 
-def _local_sources(path: Path, module: str) -> tuple[Path, ...]:
+def _local_sources(
+    path: Path, module: str, *, package_root: Path | None = None,
+) -> tuple[Path, ...]:
     """Resolve static imports under the entry's source directory without importing them."""
-    root = path.parent
-    prefix = module if path.name == "__init__.py" else module.rpartition(".")[0]
+    root = package_root if package_root is not None else path.parent
+    prefix = "" if package_root is not None else (
+        module if path.name == "__init__.py" else module.rpartition(".")[0]
+    )
+    package_scope = path.relative_to(root).parts[0] if path.parent != root else None
     # Link target -> the name under ``root`` that reached it. A symlink may point
     # elsewhere, so names are checked unresolved and only contents are resolved.
     visited: dict[Path, Path] = {}
+    aliases: set[Path] = set()
 
     def find(name: str) -> None:
-        if name.split(".")[0] in {"audiossl", "audiotrainer"}:
+        first = name.partition(".")[0]
+        if first in {"audiossl", "audiotrainer"} or (
+            package_scope is not None and first != package_scope
+        ):
             return
         if prefix and (name == prefix or name.startswith(prefix + ".")):
             name = name[len(prefix):].lstrip(".")
@@ -161,11 +174,14 @@ def _local_sources(path: Path, module: str) -> tuple[Path, ...]:
     def visit(source: Path) -> None:
         target = source.resolve()
         if (
-            target in visited
-            or not source.is_relative_to(root)
+            not source.is_relative_to(root)
             or any(target.is_relative_to(library) for library in _LIBRARY_ROOTS)
             or not target.is_file()
         ):
+            return
+        if target in visited:
+            if package_root is not None:
+                aliases.add(source)
             return
         visited[target] = source
         relative = source.relative_to(root)
@@ -196,9 +212,14 @@ def _local_sources(path: Path, module: str) -> tuple[Path, ...]:
                             find(f"{name}.{alias.name}")
 
     visit(path)
+    if package_root is not None:
+        for parent in path.parents:
+            if parent == root:
+                break
+            visit(parent / "__init__.py")
     if prefix:
         visit(root / "__init__.py")
-    return tuple(sorted(visited.values()))
+    return tuple(sorted(set(visited.values()) | aliases))
 
 
 def plugin_code_files(records: tuple[PluginRecord, ...], *, training_only: bool = False) -> tuple[Path, ...]:
@@ -221,6 +242,23 @@ def plugin_code_hashes(records: tuple[PluginRecord, ...], *, training_only: bool
         path: hashlib.sha256(path.read_bytes()).hexdigest()
         for path in plugin_code_files(records, training_only=training_only)
     }
+
+
+def plugin_bundle_layout(
+    record: PluginRecord, *, module_entry: bool,
+) -> tuple[Path, Path, tuple[Path, ...]]:
+    """Return the import root, entry and source files needed to relocate a plugin."""
+    path = Path(record.source_path or record.path)
+    root = path.parent
+    if module_entry:
+        module_parts = record.module.split(".")
+        if path.name != "__init__.py":
+            module_parts.pop()
+        for part in reversed(module_parts):
+            if root.name != part:
+                raise ValueError("module plugin source does not match its package layout")
+            root = root.parent
+    return root, path, _local_sources(path, record.module, package_root=root)
 
 
 @dataclass
@@ -297,6 +335,7 @@ def _record_for_path(
     return PluginRecord(
         path=str(resolved), sha256=hashlib.sha256(resolved.read_bytes()).hexdigest(),
         module=module, eval_only=eval_only,
+        source_path=str(path) if resolved != path else None,
     )
 
 
@@ -354,29 +393,48 @@ def _import_plugin_file(path: Path) -> PluginRecord:
     if cached is not None:
         return cached
 
+    bundled = (
+        resolved.parent.parent.name == "plugins"
+        and re.fullmatch(r"file-[0-9]+", resolved.parent.name) is not None
+    )
     module_name = path.stem
     if "." in module_name:
         raise ImportError(f"Cannot load plugin {path}: rename it to remove dots from its module name")
     existing_path = _module_path(module_name)
+    spec = None
     if existing_path is not None:
         if existing_path == resolved:
             record = _record_for_path(resolved, module_name, _Registrations(), already_imported=True)
             _LOADED_RECORDS[key] = record
             return record
-        raise ImportError(
-            f"Cannot load plugin {path}: module name {module_name!r} is already "
-            f"imported from {existing_path}. Rename the plugin file."
-        )
+        if not any(record.path == str(existing_path) for record in _LOADED_RECORDS.values()):
+            raise ImportError(
+                f"Cannot load plugin {path}: module name {module_name!r} is already "
+                f"imported from {existing_path}. Rename the plugin file."
+            )
+        # File plugins with the same basename still need separate module globals.
+        unique = hashlib.sha256(os.fsencode(resolved)).hexdigest()[:16]
+        module_name = f"_realssl_{module_name}_{unique}"
+        spec = importlib.util.spec_from_file_location(module_name, resolved)
 
     parent = str(resolved.parent)
     if parent not in sys.path:
-        sys.path.append(parent)
+        if bundled:
+            sys.path.insert(0, parent)
+        else:
+            sys.path.append(parent)
 
-    _ensure_plugin_file_origin(resolved, module_name)
+    if spec is None:
+        _ensure_plugin_file_origin(resolved, module_name)
 
     with _track_registrations() as registered:
         try:
-            importlib.import_module(module_name)
+            if spec is None:
+                importlib.import_module(module_name)
+            else:
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[module_name] = module
+                spec.loader.exec_module(module)
         except Exception as exc:
             sys.modules.pop(module_name, None)
             raise ImportError(f"Failed to import plugin file {path}") from exc
@@ -413,10 +471,40 @@ def _import_plugin_module(module_name: str) -> PluginRecord:
             raise ImportError(
                 f"Plugin module {module_name!r} has no filesystem source to fingerprint."
             )
-    record = _record_for_path(loaded_path, module_name, registered, already_imported=had_module)
+    path = Path(sys.modules[module_name].__file__).absolute()
+    record = _record_for_path(path, module_name, registered, already_imported=had_module)
     _PLUGIN_REGISTRATIONS.update(dict.fromkeys((*registered.evals, *registered.data), record.path))
     _LOADED_RECORDS[key] = record
     return record
+
+
+def _bundled_module(path: Path) -> PluginRecord | None:
+    # Module entries keep their original package tree in a dedicated import root.
+    for root in path.parents:
+        if root.parent.name != "plugins" or re.fullmatch(r"module-[0-9]+", root.name) is None:
+            continue
+        parts = list(path.relative_to(root).with_suffix("").parts)
+        if parts[-1] == "__init__":
+            parts.pop()
+        if not parts or not all(part.isidentifier() for part in parts):
+            raise ImportError(f"Invalid bundled module path {path}")
+        # Refuse to satisfy the bundle using an already-imported package elsewhere.
+        for count in range(1, len(parts) + 1):
+            name = ".".join(parts[:count])
+            module = sys.modules.get(name)
+            expected = root.joinpath(*parts[:count])
+            if module is not None and (
+                _module_path(name) not in (expected.with_suffix(".py"), expected / "__init__.py")
+                and tuple(getattr(module, "__path__", ())) != (str(expected),)
+            ):
+                raise ImportError(f"Bundled plugin {path} conflicts with imported module {name}")
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        record = _import_plugin_module(".".join(parts))
+        if Path(record.path) != path:
+            raise ImportError(f"Bundled plugin {path} did not load from its own source")
+        return record
+    return None
 
 
 def load_plugins(entries: tuple[str, ...] | list[str], base_dir: str | Path) -> tuple[PluginRecord, ...]:
@@ -430,13 +518,18 @@ def load_plugins(entries: tuple[str, ...] | list[str], base_dir: str | Path) -> 
 
     base = Path(base_dir).resolve()
     records: list[PluginRecord] = []
+    if entries:
+        # Every way of loading a config or eval file imports its plugins through here.
+        check_code_origin(
+            [base, *((base / entry).resolve() for entry in entries if entry.endswith(".py"))]
+        )
 
     for entry in entries:
         if entry.endswith(".py"):
             path = (base / entry).resolve()
             if not path.is_file():
                 raise FileNotFoundError(f"Plugin file not found: {path}")
-            records.append(_import_plugin_file(path))
+            records.append(_bundled_module(path) or _import_plugin_file(path))
         else:
             records.append(_import_plugin_module(entry))
 

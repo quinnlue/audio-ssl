@@ -11,7 +11,7 @@ import tempfile
 import time
 import traceback
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
@@ -625,6 +625,10 @@ class _StatusCallback(Callback):
         self._previous_seconds = 0.0
 
     @property
+    def attempt(self) -> int:
+        return int(self._status.get("attempt", 0))
+
+    @property
     def training_seconds(self) -> float:
         current = time.monotonic() - self._started if self._started is not None else 0.0
         return self._previous_seconds + current
@@ -766,10 +770,65 @@ def _apply_init_weights(model: AudioModel, init_from, *, device: torch.device) -
     raise TypeError(f"unsupported init_from: {type(init_from)!r}")
 
 
+def check_publishable(spec: RunSpec, label: str) -> None:
+    """With ``run.hub`` set, fail before training if the run could never be uploaded."""
+    if spec.run.get("hub") is not None:
+        from audiotrainer.hub.format import preflight
+
+        preflight(spec, label)
+
+
+def _keep_plugin_sources(spec: RunSpec, run_dir: Path, attempt: int) -> None:
+    if spec.run.get("hub") is None:
+        return
+    from audiotrainer.hub.format import snapshot_plugins
+
+    try:
+        snapshot_plugins(run_dir, attempt, spec.plugins, spec.plugin_entries)
+    except Exception as exc:  # noqa: BLE001 — an upload problem never ends training
+        print(f"Hub upload could not copy the plugin sources ({type(exc).__name__})", file=sys.stderr)
+
+
 def _write_config(spec: RunSpec, run_dir: Path) -> None:
     payload = spec.to_json(resolved=True)
     payload["identity"] = run_identity(spec)
     write_json_atomic(run_dir / "config.json", payload)
+
+
+def _hub_update(spec: RunSpec, run_dir: Path) -> dict[str, Any] | None:
+    """The run folder's config.json with today's ``run.hub``, or None if it has it.
+
+    ``realssl push`` reads these settings, so a run that became private must say so there.
+    Nothing else of the stored config changes.
+    """
+    try:
+        stored = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+        run = stored.get("run") or {}
+        hub = spec.run_config(run_dir).hub
+        wanted = None if hub is None else asdict(hub)
+        if run.get("hub") == wanted:
+            return None
+        return {**stored, "run": {**run, "hub": wanted}}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None  # No config yet, or one that is reported elsewhere.
+
+
+def _write_hub_update(spec: RunSpec, run_dir: Path) -> None:
+    """The caller holds the run lock."""
+    if (updated := _hub_update(spec, run_dir)) is not None:
+        write_json_atomic(run_dir / "config.json", updated)
+
+
+def update_hub_settings(spec: RunSpec, run_dir: Path) -> None:
+    """For a run that gets no worker. A run that is busy is left to its own worker."""
+    if _hub_update(spec, run_dir) is None:
+        return
+    lock = RunLock(run_dir)
+    if _acquire_run_lock(lock):
+        try:
+            _write_hub_update(spec, run_dir)
+        finally:
+            lock.release()
 
 
 def _checkpoint_rel_paths(run_dir: Path) -> dict[str, str]:
@@ -847,6 +906,7 @@ def _final_training_evals(trainer: Any) -> dict[str, Any]:
 
 def _bind_callbacks(
     trainer: Any, interrupt_cb: _InterruptCallback, status_cb: _StatusCallback,
+    run_config: RunConfig, run_dir: Path,
 ) -> Checkpoint:
     """Connect the run's callbacks to the checkpoint writer of the built trainer."""
     from audiotrainer.evals.callback import InTrainingEvals
@@ -856,6 +916,21 @@ def _bind_callbacks(
         raise RuntimeError("run worker expected Checkpoint callback to be attached")
     batches = len(trainer.train_loader)
     interrupt_cb.bind_checkpoint(checkpoint_cb, batches)
+    from audiotrainer.hub.format import snapshot_recorder
+
+    # Also without run.hub: it may be added later, and then push needs to know.
+    checkpoint_cb.bind_snapshot_record(snapshot_recorder(run_dir, status_cb.attempt))
+    if run_config.hub is not None:
+        from audiotrainer.hub.uploads import HubUploads
+
+        hub = HubUploads(run_dir, run_config.hub)
+
+        def upload(state: TrainerState, path: Path) -> None:
+            _, stopped = hub.upload(path, state.optimizer_step, interrupt_cb.requested)
+            if stopped:
+                interrupt_cb.stop(state, save=False)
+
+        checkpoint_cb.bind_snapshot_upload(upload, hub.retain_pending)
     for callback in trainer.callbacks:
         if isinstance(callback, InTrainingEvals):
             callback.bind(
@@ -1044,9 +1119,10 @@ def execute_run(
         return None, WORKER_REFUSED_EXIT
     if plan.action == Action.BUSY:
         return None, 5
-    if plan.action == Action.SKIP and not plan.changes and plan.stop_request is None:
+    outdated = _hub_update(spec, run_dir) is not None  # Written below, under the lock.
+    if plan.action == Action.SKIP and not plan.changes and plan.stop_request is None and not outdated:
         return RunResult.load(run_dir), 0
-    if plan.action == Action.NEEDS_RETRY_FLAG:
+    if plan.action == Action.NEEDS_RETRY_FLAG and not outdated:
         status = _read_status(run_dir) or {}
         result = RunResult.load(run_dir) if (run_dir / "result.json").is_file() else None
         return result, 1 if status.get("state") == "failed" else 3
@@ -1088,6 +1164,7 @@ def execute_run(
             return None, WORKER_REFUSED_EXIT
         if action == Action.BUSY:
             return None, 5
+        _write_hub_update(spec, run_dir)
         if action == Action.NEEDS_RETRY_FLAG:
             prior = _read_status(run_dir) or {}
             loaded = RunResult.load(run_dir) if (run_dir / "result.json").is_file() else None
@@ -1150,6 +1227,8 @@ def execute_run(
                 reset_metrics(metrics_path)
                 _sync_eval_step_logs(run_dir, None)
 
+        if training_action:
+            check_publishable(spec, "run config")
         if action == Action.START:
             _write_config(spec, run_dir)
         elif action == Action.RESUME and not (run_dir / "config.json").exists():
@@ -1198,6 +1277,7 @@ def execute_run(
                     resumed_from_step=resumed_step,
                     init_checkpoint_sha256=init_ckpt_hash,
                 )
+                _keep_plugin_sources(spec, run_dir, attempt)
                 with tempfile.TemporaryDirectory(prefix=".rank-config-", dir=run_dir) as directory:
                     launch_cfg = Path(directory) / "config.json"
                     write_json_atomic(launch_cfg, spec.to_json())
@@ -1267,7 +1347,8 @@ def execute_run(
                         resumed_from_step=resumed_step,
                         init_checkpoint_sha256=init_ckpt_hash,
                     )
-                checkpoint_cb = _bind_callbacks(trainer, interrupt_cb, status_cb)
+                    _keep_plugin_sources(spec, run_dir, attempt)
+                checkpoint_cb = _bind_callbacks(trainer, interrupt_cb, status_cb, run_config, run_dir)
                 status["total_optimizer_steps"] = trainer._total_optimizer_steps
 
                 interrupt_cb.check_startup()
@@ -1471,7 +1552,7 @@ def _execute_ddp_rank(
                 *_in_training_evals(spec, run_dir, device_obj, retry_failed=retry_failed),
             ],
         )
-        _bind_callbacks(trainer, interrupt_cb, status_cb)
+        _bind_callbacks(trainer, interrupt_cb, status_cb, run_config, run_dir)
         status["total_optimizer_steps"] = trainer._total_optimizer_steps
         interrupt_cb.check_startup()
         _assert_training_data(run_dir, trainer.state, data_fingerprint)

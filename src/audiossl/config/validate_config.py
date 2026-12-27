@@ -91,7 +91,7 @@ from .config import (
 )
 from .logging import WandBConfig
 from .registry import config_types, in_category, registered_configs, validator_for
-from .run import CheckpointConfig, EvaluationConfig, LoaderConfig, RunConfig
+from .run import CheckpointConfig, EvaluationConfig, HubConfig, LoaderConfig, RunConfig
 from .validation_paths import field_values_error, validate_child, width_field
 from .logging import LoggerConfig
 
@@ -2327,6 +2327,9 @@ def _validate_logger(config: LoggerConfig) -> None:
 
 
 def _validate_run(config: RunConfig) -> None:
+    if config.hub is not None:
+        _require_type("RunConfig.hub", config.hub, HubConfig)
+        config.hub.validate()
     if config.run_dir is not None:
         _require_str("RunConfig.run_dir", config.run_dir)
     _require_type("RunConfig.loader", config.loader, LoaderConfig)
