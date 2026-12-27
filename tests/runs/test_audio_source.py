@@ -257,3 +257,12 @@ def test_throughput_counts_seconds_at_the_datas_rate(root: Path) -> None:
     seconds = [row["train/input_seconds"] for row in map(json.loads, lines)
                if "train/input_seconds" in row]
     assert seconds == pytest.approx([0.4, 0.4])
+
+
+def test_two_ranks_train_from_relative_paths(root: Path) -> None:
+    """DDP ranks load a copy of the config from inside the run folder."""
+    config = _write(root / "configs" / "run.json", max_steps=2, batch_size=2)
+    payload = json.loads(config.read_text(encoding="utf-8"))
+    config.write_text(json.dumps({**payload, "devices": 2}), encoding="utf-8")
+    result = _realssl("run", "configs/run.json", "--out", "runs", "--cpu", cwd=root)
+    assert result.returncode == 0, result.stdout + result.stderr
