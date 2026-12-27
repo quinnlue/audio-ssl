@@ -11,7 +11,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -32,16 +33,41 @@ _LAUNCHER_VARIABLES = frozenset({
 })
 _LAUNCHER_PREFIXES = ("TORCHELASTIC_", "PET_", "REALSSL_DDP_")
 
-# Bound to the parent before the slow imports, so no orphan is left at any point.
+# The group leader watches a pipe held only by the trainer. It can kill the group
+# even while the eval is blocked in Python or native code.
+_WATCH_PARENT = """\
+import os, signal, sys
+os.read(int(sys.argv[1]), 1)
+os.killpg(os.getpgrp(), signal.SIGKILL)
+"""
 _BOOTSTRAP = """\
-import ctypes, os, sys
-if sys.platform == "linux":
-    ctypes.CDLL(None).prctl(1, 9, 0, 0, 0)  # PR_SET_PDEATHSIG, SIGKILL
+import os, sys
 if os.getppid() != int(sys.argv[1]):
     sys.exit("the process that started this eval has exited")
 from audiotrainer.evals.child import main
 main(sys.argv[2])
 """
+
+
+@contextmanager
+def _eval_group() -> Iterator[int]:
+    reader, writer = os.pipe()
+    try:
+        guard = subprocess.Popen(
+            [sys.executable, "-c", _WATCH_PARENT, str(reader)],
+            stdin=subprocess.DEVNULL, pass_fds=(reader,), process_group=0,
+        )
+        try:
+            yield guard.pid
+        finally:
+            try:
+                os.killpg(guard.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            guard.wait()
+    finally:
+        os.close(reader)
+        os.close(writer)
 
 
 def eval_environment(device: torch.device) -> dict[str, str]:
@@ -82,17 +108,6 @@ def _exit_code(process: subprocess.Popen) -> int | None:
     if info is None:
         return None
     return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
-
-
-def _end(process: subprocess.Popen) -> None:
-    """Kill the eval process and everything it started."""
-    if process.returncode is not None:
-        return
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        process.kill()
-    process.wait()
 
 
 def _tail(log: Path, start: int) -> str:
@@ -160,42 +175,49 @@ def run_eval_processes(
 
 
 def _run_process(job_path, result_path, log, device, should_stop, on_wait) -> int | dict | None:
+    process = None
     try:
-        with log.open("ab") as stream:
+        with _eval_group() as group, log.open("ab") as stream:
             process = subprocess.Popen(
                 [sys.executable, "-c", _BOOTSTRAP, str(os.getpid()), str(job_path)],
                 stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
-                env=eval_environment(device), start_new_session=True,
+                env=eval_environment(device), process_group=group,
             )
+            code = _wait_for_process(process, result_path, should_stop, on_wait)
     except (OSError, RuntimeError) as exc:
+        if process is not None:
+            raise
         return {
             "type": type(exc).__name__, "message": f"could not start the eval process: {exc}",
             "traceback_tail": "",
         }
-
-    deadline = None
-    last_wait = time.monotonic()
-    try:
-        while (code := _exit_code(process)) is None:
-            now = time.monotonic()
-            if deadline is None:
-                if result_path.exists():
-                    deadline = now + _EXIT_GRACE_SECONDS
-                elif should_stop():
-                    deadline = now + _STOP_GRACE_SECONDS
-            if deadline is not None and now >= deadline:
-                break
-            if on_wait is not None and now - last_wait >= _WAIT_CALLBACK_SECONDS:
-                on_wait()
-                last_wait = now
-            time.sleep(_POLL_SECONDS)
     finally:
-        _end(process)
+        if process is not None:
+            process.wait()
     if code is not None and code < 0 and not result_path.exists():
         # A signal sent to all processes can reach the eval just before this one.
         limit = time.monotonic() + 1.0
         while not should_stop() and time.monotonic() < limit:
             time.sleep(_POLL_SECONDS)
+    return code
+
+
+def _wait_for_process(process, result_path, should_stop, on_wait) -> int | None:
+    deadline = None
+    last_wait = time.monotonic()
+    while (code := _exit_code(process)) is None:
+        now = time.monotonic()
+        if deadline is None:
+            if result_path.exists():
+                deadline = now + _EXIT_GRACE_SECONDS
+            elif should_stop():
+                deadline = now + _STOP_GRACE_SECONDS
+        if deadline is not None and now >= deadline:
+            break
+        if on_wait is not None and now - last_wait >= _WAIT_CALLBACK_SECONDS:
+            on_wait()
+            last_wait = now
+        time.sleep(_POLL_SECONDS)
     return code
 
 

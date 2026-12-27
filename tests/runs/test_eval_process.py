@@ -490,3 +490,49 @@ class BadFingerprint(Eval):
     assert "exited with code 23" in record["error"]["message"]
     assert "fingerprint exit" in record["error"]["traceback_tail"]
     assert "fingerprint exit" not in (run_dir / "stdout.log").read_text()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses /proc to check the process group")
+def test_a_blocked_eval_dataloader_dies_with_the_trainer(tmp_path: Path) -> None:
+    plugin = """
+import os
+import time
+from pathlib import Path
+
+from torch.utils.data import DataLoader, Dataset
+
+from audiotrainer.evals import Eval, register_eval
+
+
+class Blocked(Dataset):
+    def __len__(self):
+        return 1
+
+    def __getitem__(self, index):
+        Path(__file__).with_suffix(".tmp").write_text(str(os.getpid()))
+        Path(__file__).with_suffix(".tmp").rename(Path(__file__).with_suffix(".pid"))
+        while True:
+            time.sleep(0.05)
+
+
+@register_eval("blocked_data")
+class BlockedData(Eval):
+    def run(self, model, ctx):
+        next(iter(DataLoader(Blocked(), num_workers=1)))
+"""
+    config = _config(
+        tmp_path / "blocked_data", plugin=plugin, max_steps=2,
+        evals=[{"type": "blocked_data", "every_n_steps": 1}],
+    )
+    marker = next(config.parent.glob("*_plugin.py")).with_suffix(".pid")
+    process = _worker(config, tmp_path / "run")
+    worker_pid = None
+    try:
+        _wait(marker.exists, process)
+        worker_pid = int(marker.read_text())
+        process.kill()
+        assert _gone(worker_pid, timeout=4), "the eval's DataLoader worker survived the trainer"
+    finally:
+        _finish(process)
+        if worker_pid is not None and not _gone(worker_pid, timeout=0.1):
+            os.kill(worker_pid, signal.SIGKILL)
