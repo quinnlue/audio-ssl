@@ -8,6 +8,7 @@ so it may change freely between a run and its resume.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -52,6 +53,27 @@ class CheckpointConfig:
 
 
 @dataclass(kw_only=True, frozen=True)
+class HubConfig:
+    """Publish portable checkpoints to a Hugging Face model repository."""
+
+    repo_id: str
+    private: bool = True
+
+    def validate(self) -> None:
+        part = r"[A-Za-z0-9_](?:[A-Za-z0-9._-]{0,94}[A-Za-z0-9_])?"
+        value = self.repo_id
+        if (
+            not isinstance(value, str)
+            or re.fullmatch(f"{part}/{part}", value) is None
+            or any(text in value for text in ("--", ".."))
+            or value.endswith(".git")
+        ):
+            raise ValueError(f"hub.repo_id={value!r}; expected 'owner/name' on Hugging Face")
+        if type(self.private) is not bool:
+            raise TypeError(f"hub.private={self.private!r}; expected true or false")
+
+
+@dataclass(kw_only=True, frozen=True)
 class RunConfig:
     """Operational settings for one training run.
 
@@ -71,9 +93,10 @@ class RunConfig:
     loggers: tuple[LoggerConfig, ...] = ()
     require_clean_git: bool = False
     provenance_mismatch: Literal["warn", "raise"] = "warn"
+    hub: HubConfig | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "loggers", tuple(self.loggers))
 
 
-__all__ = ["CheckpointConfig", "EvaluationConfig", "LoaderConfig", "RunConfig"]
+__all__ = ["CheckpointConfig", "EvaluationConfig", "HubConfig", "LoaderConfig", "RunConfig"]

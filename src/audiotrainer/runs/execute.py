@@ -834,6 +834,7 @@ def _in_training_evals(spec: RunSpec, run_dir: Path, device: torch.device) -> li
 
 def _bind_callbacks(
     trainer: Any, interrupt_cb: _InterruptCallback, status_cb: _StatusCallback,
+    run_config: RunConfig, run_dir: Path,
 ) -> Checkpoint:
     """Connect the run's callbacks to the checkpoint writer of the built trainer."""
     from audiotrainer.evals.callback import InTrainingEvals
@@ -843,6 +844,17 @@ def _bind_callbacks(
         raise RuntimeError("run worker expected Checkpoint callback to be attached")
     batches = len(trainer.train_loader)
     interrupt_cb.bind_checkpoint(checkpoint_cb, batches)
+    if run_config.hub is not None:
+        from audiotrainer.hub.uploads import HubUploads
+
+        hub = HubUploads(run_dir, run_config.hub)
+
+        def upload(state: TrainerState, path: Path) -> None:
+            _, stopped = hub.upload(path, state.optimizer_step, interrupt_cb.requested)
+            if stopped:
+                interrupt_cb.stop(state, save=False)
+
+        checkpoint_cb.bind_snapshot_upload(upload, hub.retain_pending)
     for callback in trainer.callbacks:
         if isinstance(callback, InTrainingEvals):
             callback.bind(
@@ -1179,7 +1191,7 @@ def execute_run(
                         resumed_from_step=resumed_step,
                         init_checkpoint_sha256=init_ckpt_hash,
                     )
-                checkpoint_cb = _bind_callbacks(trainer, interrupt_cb, status_cb)
+                checkpoint_cb = _bind_callbacks(trainer, interrupt_cb, status_cb, run_config, run_dir)
                 status["total_optimizer_steps"] = trainer._total_optimizer_steps
 
                 interrupt_cb.check_startup()
@@ -1383,7 +1395,7 @@ def _execute_ddp_rank(
                 *_in_training_evals(spec, run_dir, device_obj),
             ],
         )
-        _bind_callbacks(trainer, interrupt_cb, status_cb)
+        _bind_callbacks(trainer, interrupt_cb, status_cb, run_config, run_dir)
         status["total_optimizer_steps"] = trainer._total_optimizer_steps
         interrupt_cb.check_startup()
         _assert_training_data(run_dir, trainer.state, data_fingerprint)
