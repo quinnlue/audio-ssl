@@ -8,6 +8,11 @@ in another checkout matches. Plugins that register only evals use the normal
 eval result checks. Existing folders without `inputs.json` can still be skipped
 or resumed.
 
+Only files inside a plugin's own folder are hashed: the folder of the plugin file
+or, for a plugin given by module name, the folder of that module. Local code it
+imports from anywhere else, including a parent or sibling package of a module
+plugin, is not tracked, and editing it does not make a run stale.
+
 If an input changes, `realssl run` reports `stale` with the changed inputs in
 its output and in `queue.json`. It leaves the run folder untouched, continues
 with the rest of the queue, and exits nonzero. An unavailable data fingerprint
