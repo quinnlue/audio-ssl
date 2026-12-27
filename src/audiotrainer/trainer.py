@@ -24,7 +24,7 @@ from audiossl.config import (
 )
 from audiossl.config.batch_dataclasses import AudioBatch, ObjectiveOutput
 from audiossl.config.run import RunConfig
-from audiossl.data.sampler import EpochSampler
+from audiossl.data.sampler import EpochSampler, ScheduleSampler
 from audiossl.distributed import (
     all_reduce_any,
     all_reduce_mean,
@@ -975,6 +975,12 @@ class Trainer:
         if isinstance(sampler, EpochSampler):
             sampler.set_epoch(self.state.epoch)
             sampler.seed_epoch(data_seed)
+        elif isinstance(sampler, ScheduleSampler):
+            # The index is the whole run and global_step is the place in it, so an
+            # epoch started after skipped steps goes on to later positions.
+            sampler.seek(self.state.global_step)
+            batch_start = self.state.global_step % sampler.num_batches + 1
+            skip = 0
         elif isinstance(sampler, ResumableSampler) and self.train_loader.persistent_workers:
             # A reconstructed loader draws a new worker seed even when a reused loader does not.
             sampler.seed_epoch(data_seed)

@@ -1,38 +1,123 @@
-"""The ``audio`` run data source: local ``realssl.audio`` splits."""
+"""The ``audio`` and ``mixture`` run data sources: local ``realssl.audio`` splits."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import replace
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import ClassVar
 
+import numpy as np
 import torch
+from torch.utils.data import DataLoader
 
 from audiossl.config import BatchConfig
 from audiossl.config.json_loader import _build_dataclass
 from audiossl.config.run import LoaderConfig
 from audiossl.data.dataset import (
     AudioDataset,
+    MixtureDataset,
     collate_audio,
     crop_sample_count,
     validate_audio_processor,
 )
+from audiossl.data.filters import check_filter_path, file_sha256
 from audiossl.data.format import read_manifest
+from audiossl.data.mixture import (
+    FilteredSplit,
+    check_distinct_keys,
+    load_split,
+    shared_labels,
+    source_summary,
+)
+from audiossl.data.sampler import ScheduleSampler
+from audiossl.data.schedule import WEIGHT_UNITS, Schedule, SourceRows, integer_weights
 
 from .data import DataSource, make_loader
 from .plugins import register_data
 
 _SPLITS = ("train", "val")
+INDEX_FILE = "data/index.npy"
+SUMMARY_FILE = "data/summary.json"
+
+
+class LocalAudioSource(DataSource):
+    """What the sources reading ``realssl.audio`` folders share."""
+
+    def prepare(self, config_dir: Path, processor: object | None = None) -> None:
+        """Resolve the paths and check the crop against the model's processor."""
+        self.resolve(config_dir)
+        if processor is not None:
+            self.check_processor(processor)
+
+    def resolve(self, config_dir: Path) -> None:
+        raise NotImplementedError
+
+    def check_processor(self, processor: object) -> None:
+        validate_audio_processor(processor, self.sample_rate, self.crop_seconds)
+
+    def check_objective(self, objective: object) -> None:
+        """Reject an objective that the data cannot feed."""
+
+    def _path(self, split: str) -> Path | None:
+        written = getattr(self, split)
+        if written is None:
+            return None
+        return Path(getattr(self, f"resolved_{split}") or written).expanduser()
+
+    def _check_split(self, field: str, written: str, path: Path) -> None:
+        try:
+            read_manifest(path)
+            for filename in ("dataset_info.json", "state.json"):
+                if not (path / filename).is_file():
+                    raise ValueError(f"{path / filename}: expected a file written by save_to_disk")
+        except ValueError as exc:
+            raise ValueError(f"{field}={written!r}: {exc}") from exc
+
+    def _check_filters(self, field: str, paths: Sequence[Path]) -> None:
+        for path in paths:
+            try:
+                check_filter_path(path)
+            except ValueError as exc:
+                raise ValueError(f"{field}: {exc}") from exc
+
+    def make_val_loader(
+        self, batch: BatchConfig, loader: LoaderConfig, *, generator: torch.Generator
+    ):
+        path = self._path("val")
+        if path is None:
+            return None
+        dataset = AudioDataset(path, sample_rate=self.sample_rate, crop_seconds=self.crop_seconds)
+        return make_loader(
+            dataset, replace(batch, shuffle=False, drop_last=False), loader,
+            generator=generator, collate_fn=collate_audio,
+        )
+
+    def _refuse_changed_data(self, run_dir: Path, *, resume: bool) -> None:
+        """Before a resume overwrites what the run trained on so far."""
+        path = run_dir / SUMMARY_FILE
+        if not resume or not path.is_file():
+            return
+        recorded = json.loads(path.read_text(encoding="utf-8")).get("data_fingerprint")
+        current = self.fingerprint()
+        if recorded != current:
+            raise ValueError(
+                f"{path}: data_fingerprint={recorded!r}, but the data and filter files now give "
+                f"{current!r}. A run cannot be resumed on other data: restore the files, or "
+                "start a new run folder."
+            )
 
 
 @register_data("audio")
-class AudioDataSource(DataSource):
+class AudioDataSource(LocalAudioSource):
     """A train split and an optional validation split, cropped to ``crop_seconds``.
 
-    Relative paths are relative to the config file's folder. The paths as written
-    are part of the run identity; ``resolved_train`` and ``resolved_val`` are
-    filled in by the config loader and are not.
+    ``filters`` drops train examples. Relative paths are relative to the config
+    file's folder. The paths as written are part of the run identity; the
+    ``resolved_*`` fields are filled in by the config loader and are not.
     """
 
     train: str
@@ -41,44 +126,36 @@ class AudioDataSource(DataSource):
     val: str | None = None
     resolved_train: str | None = None
     resolved_val: str | None = None
+    filters: list[str] | None = None
+    resolved_filters: list[str | None] | None = None
 
-    operational_fields = frozenset({"resolved_train", "resolved_val"})
+    operational_fields = frozenset({"resolved_train", "resolved_val", "resolved_filters"})
+    # Left out of the identity when unset, so runs without filters keep theirs.
+    identity_omit_empty: ClassVar[frozenset[str]] = frozenset({"filters"})
 
-    def prepare(self, config_dir: Path, processor: object | None = None) -> None:
-        """Resolve the split paths and check the crop against the model's processor."""
+    def resolve(self, config_dir: Path) -> None:
         for split in _SPLITS:
-            resolved = _resolve_split(
+            resolved = _resolve_path(
                 split, getattr(self, split), getattr(self, f"resolved_{split}"), config_dir
             )
             setattr(self, f"resolved_{split}", resolved)
-        if processor is not None:
-            self.check_processor(processor)
+        self.resolved_filters = _resolve_list(
+            "filters", "resolved_filters", self.filters, self.resolved_filters, config_dir
+        )
 
-    def check_processor(self, processor: object) -> None:
-        validate_audio_processor(processor, self.sample_rate, self.crop_seconds)
-
-    def _path(self, split: str) -> Path | None:
-        written = getattr(self, split)
-        if written is None:
-            return None
-        return Path(getattr(self, f"resolved_{split}") or written).expanduser()
+    def _filter_paths(self) -> list[Path]:
+        return _paths(self.filters or [], self.resolved_filters)
 
     def validate(self) -> None:
         crop_sample_count(self.sample_rate, self.crop_seconds)
         for split in _SPLITS:
             path = self._path(split)
-            if path is None:
-                continue
-            try:
-                read_manifest(path)
-                for filename in ("dataset_info.json", "state.json"):
-                    if not (path / filename).is_file():
-                        raise ValueError(f"{path / filename}: expected a file written by save_to_disk")
-            except ValueError as exc:
-                raise ValueError(f"data.{split}={getattr(self, split)!r}: {exc}") from exc
+            if path is not None:
+                self._check_split(f"data.{split}", getattr(self, split), path)
+        self._check_filters("data.filters", self._filter_paths())
 
     def fingerprint(self) -> str:
-        """Hash the content hashes and loading options. Reads manifests, not audio."""
+        """Hash the content hashes, filter files and loading options. Reads no audio."""
         fields: dict = {
             "sample_rate": self.sample_rate,
             "crop_seconds": float(self.crop_seconds),
@@ -86,11 +163,10 @@ class AudioDataSource(DataSource):
         for split in _SPLITS:
             path = self._path(split)
             manifest = None if path is None else read_manifest(path)
-            fields[split] = manifest and (
-                manifest.decoder, manifest.channels, manifest.content_sha256
-            )
-        encoded = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        return "audio:v1:" + hashlib.sha256(encoded).hexdigest()
+            fields[split] = manifest and _manifest_identity(manifest)
+        if self.filters:
+            fields["filters"] = sorted(file_sha256(path) for path in self._filter_paths())
+        return "audio:v1:" + _digest(fields)
 
     def make_train_loader(
         self,
@@ -108,45 +184,380 @@ class AudioDataSource(DataSource):
             # Read before the trainer re-seeds the generator for each epoch.
             crop_seed=generator.initial_seed(),
         )
+        if self.filters:
+            dataset.kept = load_split(self._path("train"), self._filter_paths()).kept
         return make_loader(
             dataset, batch, loader, generator=generator, collate_fn=collate_audio,
             rank=rank, world_size=world_size, carry_epoch=True,
         )
 
-    def make_val_loader(
-        self, batch: BatchConfig, loader: LoaderConfig, *, generator: torch.Generator
+    def summary(self, num_positions: int | None) -> dict:
+        """What a run of ``num_positions`` examples trains on."""
+        split = load_split(self._path("train"), self._filter_paths())
+        seconds = float(split.micros(self.crop_seconds).sum()) / 1e6
+        passes = None if num_positions is None else num_positions / len(split.kept)
+        row = source_summary(
+            split,
+            written_path=self.train,
+            positions=num_positions,
+            total_positions=num_positions,
+            # A pass trains every kept example once.
+            seconds=None if passes is None else seconds * passes,
+            total_seconds=None if passes is None else seconds * passes,
+            passes=passes,
+        )
+        return {
+            "type": "audio",
+            "crop_seconds": float(self.crop_seconds),
+            "positions": num_positions,
+            "data_fingerprint": self.fingerprint(),
+            "sources": [row],
+        }
+
+    def prepare_run(
+        self, run_dir: Path, *, num_positions: int | None, resume: bool = False
+    ) -> None:
+        if self.filters:
+            self._refuse_changed_data(run_dir, resume=resume)
+            _write_summary(run_dir, self.summary(num_positions))
+
+
+@dataclass(kw_only=True)
+class MixtureSource:
+    """One entry of ``data.sources``."""
+
+    path: str
+    weight: float
+    filters: list[str] | None = None
+
+
+@register_data("mixture")
+class MixtureDataSource(LocalAudioSource):
+    """A weighted mixture of splits, walked along one fixed schedule.
+
+    ``weight_unit`` says what the weights are shares of: ``examples``, or
+    ``seconds`` of audio after cropping. In a run, ``prepare_run`` writes the
+    schedule to ``<run>/data/index.npy``; without it, the train loader makes one
+    pass over the kept rows of every source.
+    """
+
+    sources: list[MixtureSource]
+    weight_unit: str
+    sample_rate: int
+    crop_seconds: float
+    seed: int = 0
+    val: str | None = None
+    resolved_sources: list[str | None] | None = None
+    resolved_filters: list[list[str | None] | None] | None = None
+    resolved_val: str | None = None
+
+    operational_fields = frozenset({"resolved_sources", "resolved_filters", "resolved_val"})
+    requires_max_steps: ClassVar[bool] = True
+
+    def __post_init__(self) -> None:
+        self._splits: list[FilteredSplit] | None = None
+        self._run: tuple[Path, int] | None = None
+
+    def resolve(self, config_dir: Path) -> None:
+        self.resolved_val = _resolve_path("val", self.val, self.resolved_val, config_dir)
+        for name in ("resolved_sources", "resolved_filters"):
+            stored = getattr(self, name)
+            if stored is not None and len(stored) != len(self.sources):
+                raise ValueError(
+                    f"data.{name} has {len(stored)} entries, expected {len(self.sources)}, one "
+                    f"for each of data.sources. Delete data.{name}."
+                )
+        stored_paths = self.resolved_sources or [None] * len(self.sources)
+        stored_filters = self.resolved_filters or [None] * len(self.sources)
+        self.resolved_sources = [
+            _resolve_path(
+                f"sources[{i}].path", source.path, stored_paths[i], config_dir,
+                resolved_field=f"resolved_sources[{i}]",
+            )
+            for i, source in enumerate(self.sources)
+        ]
+        self.resolved_filters = [
+            _resolve_list(
+                f"sources[{i}].filters", f"resolved_filters[{i}]", source.filters,
+                stored_filters[i], config_dir,
+            )
+            for i, source in enumerate(self.sources)
+        ]
+
+    def check_objective(self, objective: object) -> None:
+        if getattr(objective, "type", None) != "sft":
+            return
+        names = {}
+        for i, source in enumerate(self.sources):
+            path = self._source_path(i)
+            info = json.loads((path / "dataset_info.json").read_text(encoding="utf-8"))
+            if "label" not in info.get("features", {}):
+                raise ValueError(
+                    f"data.sources[{i}].path={source.path!r}: column 'label' is missing, but an "
+                    "sft objective needs it in every source"
+                )
+            names[source.path] = read_manifest(path).label_names
+        if len(set(names.values())) > 1:
+            raise ValueError(
+                f"data.sources have different label_names {names}; an sft objective needs "
+                "every source to use the same classes"
+            )
+
+    def _source_path(self, number: int) -> Path:
+        resolved = self.resolved_sources and self.resolved_sources[number]
+        return Path(resolved or self.sources[number].path).expanduser()
+
+    def _source_filters(self, number: int) -> list[Path]:
+        resolved = self.resolved_filters and self.resolved_filters[number]
+        return _paths(self.sources[number].filters or [], resolved)
+
+    def validate(self) -> None:
+        crop_sample_count(self.sample_rate, self.crop_seconds)
+        if self.weight_unit not in WEIGHT_UNITS:
+            raise ValueError(
+                f"data.weight_unit={self.weight_unit!r}, expected one of {', '.join(WEIGHT_UNITS)}"
+            )
+        if not self.sources:
+            raise ValueError("data.sources=[], expected at least one source")
+        for i, source in enumerate(self.sources):
+            field = f"data.sources[{i}]"
+            if not 0 < source.weight < math.inf:
+                raise ValueError(f"{field}.weight={source.weight!r}, expected a positive number")
+            self._check_split(f"{field}.path", source.path, self._source_path(i))
+            self._check_filters(f"{field}.filters", self._source_filters(i))
+        try:
+            integer_weights([source.weight for source in self.sources])
+        except ValueError as exc:
+            raise ValueError(f"data.sources: {exc}") from exc
+        if self.val is not None:
+            self._check_split("data.val", self.val, self._path("val"))
+
+    def fingerprint(self) -> str:
+        """Hash the recipe, content hashes, filter files and seed. Reads no audio.
+
+        The index, its length and the number of devices are left out, so a run
+        may be resumed with a larger ``max_steps``.
+        """
+        val = self._path("val")
+        return "mixture:v1:" + _digest({
+            "weight_unit": self.weight_unit,
+            "seed": self.seed,
+            "sample_rate": self.sample_rate,
+            "crop_seconds": float(self.crop_seconds),
+            "weights": integer_weights([source.weight for source in self.sources]),
+            "sources": [
+                {
+                    "content": _manifest_identity(read_manifest(self._source_path(i))),
+                    "filters": sorted(file_sha256(path) for path in self._source_filters(i)),
+                }
+                for i in range(len(self.sources))
+            ],
+            "val": None if val is None else _manifest_identity(read_manifest(val)),
+        })
+
+    def _load(self) -> list[FilteredSplit]:
+        """Read every source and its filters, once per process."""
+        if self._splits is None:
+            splits = [
+                load_split(self._source_path(i), self._source_filters(i))
+                for i in range(len(self.sources))
+            ]
+            check_distinct_keys(splits)
+            self._splits = splits
+        return self._splits
+
+    def _schedule(self) -> Schedule:
+        return Schedule(
+            [SourceRows(split.kept, split.micros(self.crop_seconds)) for split in self._load()],
+            [source.weight for source in self.sources],
+            unit=self.weight_unit,
+            seed=self.seed,
+        )
+
+    def summary(self, num_positions: int | None, *, taken: Sequence[int] | None = None) -> dict:
+        """What the first ``num_positions`` positions of the schedule hold."""
+        if num_positions is None:
+            raise ValueError("data.type='mixture' requires train.trainer.loop.max_steps")
+        schedule = self._schedule()
+        if taken is None:
+            taken = schedule.count(num_positions)
+        seconds = schedule.seconds(taken)
+        rows = []
+        for source, split, positions, trained in zip(self.sources, self._load(), taken, seconds):
+            row = source_summary(
+                split,
+                written_path=source.path,
+                positions=positions,
+                total_positions=num_positions,
+                seconds=trained,
+                total_seconds=sum(seconds),
+                passes=positions / len(split.kept),
+            )
+            rows.append({"weight": source.weight, **row})
+        return {
+            "type": "mixture",
+            "weight_unit": self.weight_unit,
+            "seed": self.seed,
+            "crop_seconds": float(self.crop_seconds),
+            "positions": num_positions,
+            "labels": shared_labels(self._load()),
+            "data_fingerprint": self.fingerprint(),
+            "sources": rows,
+        }
+
+    def prepare_run(
+        self, run_dir: Path, *, num_positions: int | None, resume: bool = False
+    ) -> None:
+        """Write the index of the whole run and its summary."""
+        if num_positions is None:
+            raise ValueError("data.type='mixture' requires train.trainer.loop.max_steps")
+        self._splits = None
+        self._refuse_changed_data(run_dir, resume=resume)
+        taken = self._schedule().write(run_dir / INDEX_FILE, num_positions)
+        _write_summary(run_dir, self.summary(num_positions, taken=taken))
+        self._run = (run_dir, num_positions)
+
+    def use_run(self, run_dir: Path, *, num_positions: int | None) -> None:
+        """Read the index that :meth:`prepare_run` wrote, in another process."""
+        self._splits = None
+        self._run = (run_dir, num_positions)
+
+    def _datasets(self, crop_seed: int) -> MixtureDataset:
+        splits = self._load()
+        datasets = [
+            AudioDataset(
+                split.path,
+                sample_rate=self.sample_rate,
+                crop_seconds=self.crop_seconds,
+                rows=split.kept,
+            )
+            for split in splits
+        ]
+        return MixtureDataset(datasets, crop_seed=crop_seed, labels=shared_labels(splits))
+
+    def make_train_loader(
+        self,
+        batch: BatchConfig,
+        loader: LoaderConfig,
+        *,
+        generator: torch.Generator,
+        rank: int = 0,
+        world_size: int = 1,
     ):
-        path = self._path("val")
-        if path is None:
-            return None
-        dataset = AudioDataset(path, sample_rate=self.sample_rate, crop_seconds=self.crop_seconds)
-        return make_loader(
-            dataset, replace(batch, shuffle=False, drop_last=False), loader,
-            generator=generator, collate_fn=collate_audio,
+        # Read before the trainer re-seeds the generator for each epoch.
+        dataset = self._datasets(generator.initial_seed())
+        if self._run is None:
+            return make_loader(
+                dataset, batch, loader, generator=generator, collate_fn=collate_audio,
+                rank=rank, world_size=world_size, carry_epoch=True,
+            )
+        run_dir, num_positions = self._run
+        path = run_dir / INDEX_FILE
+        index = np.load(path, mmap_mode="r")
+        if len(index) < num_positions:
+            raise ValueError(f"{path}: {len(index)} positions, expected {num_positions}")
+        sampler = ScheduleSampler(
+            index[:num_positions],
+            batch_size=batch.per_device_batch_size,
+            rank=rank,
+            world_size=world_size,
+            extend=self._schedule().positions,
+            num_sources=len(self.sources),
+        )
+        kwargs: dict = {}
+        if loader.num_workers > 0 and loader.prefetch_factor is not None:
+            kwargs["prefetch_factor"] = loader.prefetch_factor
+        return DataLoader(
+            dataset,
+            batch_size=batch.per_device_batch_size,
+            sampler=sampler,
+            # The index is whole batches, so this drops nothing; the trainer compares it.
+            drop_last=batch.drop_last,
+            collate_fn=collate_audio,
+            num_workers=loader.num_workers,
+            pin_memory=loader.pin_memory,
+            persistent_workers=loader.persistent_workers,
+            generator=generator,
+            **kwargs,
         )
 
 
-def _resolve_split(
-    split: str, written: str | None, resolved: str | None, config_dir: Path
+def _write_summary(run_dir: Path, summary: dict) -> None:
+    # Imported late: audiotrainer.runs imports this module.
+    from .runs.files import write_json_atomic
+
+    (run_dir / SUMMARY_FILE).parent.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(run_dir / SUMMARY_FILE, summary)
+
+
+def _manifest_identity(manifest) -> tuple:
+    return manifest.decoder, manifest.channels, manifest.content_sha256
+
+
+def _digest(fields: dict) -> str:
+    encoded = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _paths(written: Sequence[str], resolved: Sequence[str | None] | None) -> list[Path]:
+    return [
+        Path((resolved and resolved[i]) or path).expanduser() for i, path in enumerate(written)
+    ]
+
+
+def _resolve_list(
+    field: str,
+    resolved_field: str,
+    written: list[str] | None,
+    resolved: list[str | None] | None,
+    config_dir: Path,
+) -> list[str | None] | None:
+    """:func:`_resolve_path` for each entry of a list of paths."""
+    if written is None or resolved is not None and len(resolved) != len(written):
+        if resolved is None:
+            return None
+        raise ValueError(
+            f"data.{resolved_field}={resolved!r} does not match data.{field}={written!r}. "
+            f"Delete data.{resolved_field}."
+        )
+    return [
+        _resolve_path(
+            f"{field}[{i}]", path, None if resolved is None else resolved[i], config_dir,
+            resolved_field=f"{resolved_field}[{i}]",
+        )
+        for i, path in enumerate(written)
+    ]
+
+
+def _resolve_path(
+    field: str,
+    written: str | None,
+    resolved: str | None,
+    config_dir: Path,
+    *,
+    resolved_field: str | None = None,
 ) -> str | None:
-    """Return the absolute path to store beside ``data.<split>``, or ``None``.
+    """Return the absolute path to store beside ``data.<field>``, or ``None``.
 
     Follows ``init_from.checkpoint``: a stored resolved path must still match the
     path as written, and a ``~`` path is expanded on whichever host uses it.
     """
     from audiotrainer.runs.spec import _checkpoint_path_matches
 
+    resolved_field = resolved_field or f"resolved_{field}"
     if written is None:
         if resolved is not None:
-            raise ValueError(f"data.resolved_{split} requires data.{split}")
+            raise ValueError(f"data.{resolved_field} requires data.{field}")
         return None
     if not written.strip():
-        raise ValueError(f"data.{split}={written!r}, expected the path of a split folder")
+        kind = "filter file" if "filters" in field else "split folder"
+        raise ValueError(f"data.{field}={written!r}, expected the path of a {kind}")
     if resolved is not None:
         if not Path(resolved).is_absolute() or not _checkpoint_path_matches(written, resolved):
+            # Name the top-level field: that is the one to delete.
             raise ValueError(
-                f"data.resolved_{split}={resolved!r} is not an absolute path matching "
-                f"data.{split}={written!r}. Delete data.resolved_{split}."
+                f"data.{resolved_field}={resolved!r} is not an absolute path matching "
+                f"data.{field}={written!r}. Delete data.{resolved_field.partition('[')[0]}."
             )
         return resolved
     if written.startswith("~"):
@@ -156,17 +567,20 @@ def _resolve_split(
 
 
 def resolve_eval_data(eval_obj: object, config_dir: Path, processor: object | None = None) -> None:
-    """Treat an ``audio`` source inside a ``linear_probe`` like the run's own data."""
+    """Treat a local audio source inside a ``linear_probe`` like the run's own data."""
     from audiotrainer.evals.linear_probe import LinearProbe
 
     if not isinstance(eval_obj, LinearProbe):
         return
     payload = eval_obj.data
-    if not isinstance(payload, dict) or payload.get("type") != "audio":
+    if not isinstance(payload, dict):
+        return
+    cls = {"audio": AudioDataSource, "mixture": MixtureDataSource}.get(payload.get("type"))
+    if cls is None:
         return
     fields = {key: value for key, value in payload.items() if key != "type"}
-    source = _build_dataclass(AudioDataSource, fields, "data", strict_scalars=True)
+    source = _build_dataclass(cls, fields, "data", strict_scalars=True)
     source.prepare(config_dir, processor)
     source.validate()
-    resolved = {f"resolved_{split}": getattr(source, f"resolved_{split}") for split in _SPLITS}
+    resolved = {name: getattr(source, name) for name in sorted(cls.operational_fields)}
     eval_obj.data = {**payload, **{key: path for key, path in resolved.items() if path}}

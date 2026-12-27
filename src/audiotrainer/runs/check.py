@@ -19,6 +19,7 @@ import torch
 from audiossl.distributed import gather_objects, is_main
 from audiossl.modelling.model import AudioModel
 from audiotrainer.callbacks import Callback, Checkpoint
+from audiotrainer.data import run_positions
 from audiotrainer.runs.execute import (
     _StopController,
     _apply_init_weights,
@@ -142,6 +143,7 @@ def execute_worker_smoke(
 
     selected = torch.device(device)
     assert_devices_available(spec.devices, selected)
+    spec.data.prepare_run(run_dir, num_positions=run_positions(spec.train, spec.devices))
     stop = _StopController()
     stop.install()
     try:
@@ -185,6 +187,12 @@ def execute_smoke(
     if spec.init_from is not None:
         model = AudioModel(train_config.model)
         _apply_init_weights(model, spec.init_from, device=device_obj)
+
+    num_positions = run_positions(train_config, spec.devices)
+    if is_torchrun_rank():
+        spec.data.use_run(run_dir, num_positions=num_positions)
+    else:
+        spec.data.prepare_run(run_dir, num_positions=num_positions)
 
     timer = _StepTimer()
     stopper = _StopAfterSteps(steps)
