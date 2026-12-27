@@ -114,8 +114,7 @@ def stored_record(
 ) -> dict[str, Any] | None:
     """The stored result, if it is still the result of this eval on this checkpoint.
 
-    A record from before fingerprints and helper hashes lacks those fields, and is
-    judged by the fields it has.
+    Legacy records without checkpoint hashes can only match an empty fingerprint.
     """
     try:
         record = json.loads(result_path(run_dir, request.name).read_text(encoding="utf-8"))
@@ -125,7 +124,10 @@ def stored_record(
         return None
     if record.get("state") != "completed" and not (reuse_failed and record.get("state") == "failed"):
         return None
-    if record.get("checkpoint") != checkpoint or record.get("weights") != request.weights:
+    saved_checkpoint = record.get("checkpoint")
+    legacy = isinstance(saved_checkpoint, dict) and "sha256" not in saved_checkpoint
+    expected = {key: value for key, value in checkpoint.items() if not legacy or key != "sha256"}
+    if saved_checkpoint != expected or record.get("weights") != request.weights:
         return None
     if record.get("params") != eval_params(request.eval):
         return None
@@ -138,6 +140,8 @@ def stored_record(
     ):
         return None
     value = fingerprint()
+    if (legacy or "fingerprint" not in record) and value != "":
+        return None
     if "fingerprint" in record and record["fingerprint"] != value:
         return None
     if value is None and record["state"] == "completed":
@@ -171,13 +175,17 @@ def steps_path(run_dir: Path, name: str) -> Path:
 
 
 def step_row(record: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "optimizer_step": record["checkpoint"]["optimizer_step"],
+    checkpoint = record["checkpoint"]
+    row = {
+        "optimizer_step": checkpoint["optimizer_step"],
         "state": record["state"],
         "metrics": record["metrics"],
         "error": record["error"],
         "result_key": result_key(record),
     }
+    if "sha256" in checkpoint:
+        row["checkpoint_sha256"] = checkpoint["sha256"]
+    return row
 
 
 def read_step_row(run_dir: Path, name: str, step: int) -> dict[str, Any] | None:

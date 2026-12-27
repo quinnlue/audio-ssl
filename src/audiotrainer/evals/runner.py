@@ -22,6 +22,7 @@ from audiotrainer.evals.records import (
 )
 from audiotrainer.evals.weights import read_checkpoint_step
 from audiotrainer.plugins import Eval
+from audiotrainer.runs.inputs import checkpoint_sha256
 from audiotrainer.runs.spec import (
     EvalRequest,
     RunSpec,
@@ -58,6 +59,7 @@ def checkpoint_meta(run_dir: Path, path: Path, step: int | None = None) -> dict[
     return {
         "path": path.relative_to(run_dir).as_posix(),
         "optimizer_step": read_checkpoint_step(path) if step is None else step,
+        "sha256": checkpoint_sha256(path),
     }
 
 
@@ -67,7 +69,7 @@ def probe_fingerprint(
     """Check a cache candidate without executing custom fingerprint code here."""
     eval_obj = request.eval
     if (
-        type(eval_obj).fingerprint is Eval.fingerprint
+        getattr(type(eval_obj), "fingerprint", None) is Eval.fingerprint
         and not (eval_obj.resolve_data and getattr(eval_obj, "data", None) is None)
     ):
         return ""

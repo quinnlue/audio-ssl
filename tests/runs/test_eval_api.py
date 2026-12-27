@@ -312,11 +312,11 @@ def test_result_is_reused_only_for_the_same_code_and_data(tmp_path: Path) -> Non
     assert value() == 30.0
     assert len(list((run_dir / "evals" / "history").iterdir())) == 2
 
-    # A result from before fingerprints and helper hashes still counts.
+    # A legacy result cannot establish a match for data with a fingerprint.
     old = json.loads(stored.read_text())
-    del old["fingerprint"], old["source"]["code"], old["log"]
+    del old["fingerprint"], old["source"]["code"], old["log"], old["checkpoint"]["sha256"]
     stored.write_text(json.dumps(old))
-    assert plan_run(spec, run_dir) == Action.SKIP
+    assert plan_run(spec, run_dir) == Action.EVALS_ONLY
     plugin.write_text(plugin.read_text() + "# edited\n")
     assert plan_run(spec, run_dir) == Action.EVALS_ONLY
 
@@ -406,3 +406,54 @@ def test_wandb_keeps_an_eval_that_runs_after_a_resume() -> None:
 
 def replace_state(state: SimpleNamespace, step: int) -> SimpleNamespace:
     return SimpleNamespace(**{**vars(state), "optimizer_step": step})
+
+
+def test_eval_cache_checks_the_checkpoint_content_and_legacy_fingerprint(tmp_path: Path) -> None:
+    plugin = tmp_path / "checkpoint_eval.py"
+    plugin.write_text("""
+from audiotrainer.evals import Eval, register_eval
+
+@register_eval("weight_reader")
+class WeightReader(Eval):
+    def run(self, model, ctx):
+        return {"first_weight": next(iter(model.state_dict().values())).flatten()[0]}
+
+@register_eval("fingerprinted_weight_reader")
+class FingerprintedWeightReader(WeightReader):
+    def fingerprint(self):
+        return "read-only-data"
+""")
+    config = write_config(tmp_path / "config.json", max_steps=1)
+    payload = json.loads(config.read_text())
+    payload["plugins"] = [plugin.name]
+    payload["evals"] = [
+        {"type": "weight_reader", "name": "latest"},
+        {"type": "weight_reader", "name": "legacy_default"},
+        {"type": "fingerprinted_weight_reader", "name": "legacy_fingerprinted"},
+    ]
+    config.write_text(json.dumps(payload))
+    run_dir = tmp_path / "run"
+    spec = load_run_spec(config)
+    result, code = execute_run(spec, run_dir, device="cpu")
+    assert code == 0
+    old_metrics = result.evals["latest"]["metrics"]
+    for name in ("legacy_default", "legacy_fingerprinted"):
+        stored = run_dir / "evals" / f"{name}.json"
+        old = json.loads(stored.read_text())
+        old["checkpoint"].pop("sha256", None)
+        stored.write_text(json.dumps(old))
+
+    last = run_dir / "checkpoints" / "last.pt"
+    saved = torch.load(last, map_location="cpu", weights_only=False)
+    next(iter(saved["model_state"].values())).flatten()[0] = 42.0
+    torch.save(saved, last)
+    assert saved["optimizer_step"] == 1
+
+    result, code = execute_run(spec, run_dir, device="cpu")
+    assert code == 0
+    assert result.evals["latest"]["metrics"] == {"first_weight": 42.0}
+    assert result.evals["legacy_default"]["metrics"] == old_metrics
+    assert result.evals["legacy_fingerprinted"]["metrics"] == {"first_weight": 42.0}
+    new = json.loads((run_dir / "evals" / "latest.json").read_text())
+    assert new["checkpoint"]["optimizer_step"] == 1
+    assert len(new["checkpoint"]["sha256"]) == 64

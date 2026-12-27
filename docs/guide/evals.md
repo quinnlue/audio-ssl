@@ -429,8 +429,10 @@ resume.
 ## When results are reused
 
 A completed result is kept as long as nothing that decides it has changed: the eval's fields,
-its source file and the helper files it imports, the weights, the checkpoint, and
-`fingerprint()`. Otherwise the eval runs again and the old result moves to `evals/history/`.
+its source file and the helper files it imports, the weights choice, the checkpoint's
+SHA-256, and `fingerprint()`. Otherwise the eval runs again and the old result moves to
+`evals/history/`. Older results without a checkpoint hash can be reused when the
+fingerprint is empty.
 
 `linear_probe` and `sft` cover the data they read, also the run's own data. If your eval
 reads files, return something from `fingerprint()` that changes with them, as `mlp_probe`

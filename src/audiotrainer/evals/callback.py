@@ -161,7 +161,7 @@ class InTrainingEvals(Callback):
             else:
                 self.emit("validation_end")
         if outcome["stopped"]:
-            self._stop(state, not resumed)  # A resumed run's last.pt is this very step.
+            self._stop(state, False)  # last.pt is already the checkpoint the eval scored.
 
     def _evaluate(
         self,
@@ -246,12 +246,15 @@ class InTrainingEvals(Callback):
         row = read_step_row(self._run_dir, request.name, checkpoint["optimizer_step"])
         if row is None or row.get("state") not in {"completed", "failed"}:
             return None
-        if "result_key" in row and row["result_key"] != self._result_key(request):
+        saved_hash = row.get("checkpoint_sha256")
+        if saved_hash is not None and saved_hash != checkpoint["sha256"]:
+            return None
+        fingerprint = probe_fingerprint(request, self._spec)
+        if saved_hash is None and fingerprint != "":
+            return None
+        if "result_key" in row and row["result_key"] != result_key(describe(request, fingerprint)):
             return None
         return row
-
-    def _result_key(self, request: EvalRequest) -> str:
-        return result_key(describe(request, probe_fingerprint(request, self._spec)))
 
     def _logged_names(self, step: int) -> set[str]:
         """Evals whose metrics for ``step`` are already in ``metrics.jsonl``."""
