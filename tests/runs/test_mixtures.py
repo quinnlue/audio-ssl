@@ -379,6 +379,7 @@ def _train(config: Path, run_dir: Path, *, prepare: bool = True, resume: bool = 
         spec.data,
         run_config=RunConfig(
             checkpoint=CheckpointConfig(save_dir=str(run_dir / "checkpoints")),
+            loader=spec.run_config(str(run_dir)).loader,
             stdout_logging=False,
         ),
         callbacks=[keys],
@@ -405,12 +406,12 @@ def _schedule_keys(run_dir: Path, start: int, stop: int) -> list[str]:
     return [keys[source][row] for source, row in index[start:stop].tolist()]
 
 
-@pytest.mark.parametrize("accum", [1, 2])
-def test_skipped_steps_go_on_to_later_positions(root: Path, accum: int) -> None:
+@pytest.mark.parametrize("accum, workers", [(1, 0), (2, 0), (1, 2)])
+def test_skipped_steps_go_on_to_later_positions(root: Path, accum: int, workers: int) -> None:
     """The index runs out before max_steps and the next epoch must not restart it."""
     nan_at = (2, 5)
     config = _write(
-        root / "configs" / "run.json", _mixture(), max_steps=4, accum=accum,
+        root / "configs" / "run.json", _mixture(), max_steps=4, accum=accum, workers=workers,
         nonfinite_policy="skip",
     )
     run_dir = root / "run"
@@ -547,7 +548,9 @@ def test_interrupted_and_resumed_equals_uninterrupted(root: Path, data: dict) ->
 
 def test_two_cpu_ranks_train_a_mixture_and_check_smokes_it(root: Path) -> None:
     probe = {"type": "linear_probe", "name": "probe", "batch_size": 4}
-    _write(root / "configs" / "run.json", _mixture(), max_steps=4, devices=2, evals=[probe])
+    # Its own mixture, with paths read from the eval's folder.
+    own = {"type": "linear_probe", "name": "own", "batch_size": 4, "data": _mixture()}
+    _write(root / "configs" / "run.json", _mixture(), max_steps=4, devices=2, evals=[probe, own])
     result = _realssl("check", "configs/run.json", "--cpu", cwd=root)
     assert result.returncode == 0, result.stdout + result.stderr
     result = _realssl("run", "configs/run.json", "--out", "runs", "--cpu", cwd=root)
@@ -555,4 +558,17 @@ def test_two_cpu_ranks_train_a_mixture_and_check_smokes_it(root: Path) -> None:
     run_dir = root / "runs" / "mix"
     report = json.loads((run_dir / "result.json").read_text())
     assert report["state"] == "completed" and report["optimizer_steps"] == 4
+    assert {name: result["state"] for name, result in report["evals"].items()} == {
+        "probe": "completed", "own": "completed",
+    }
     assert json.loads((run_dir / "data" / "summary.json").read_text())["positions"] == 16
+
+
+def test_a_filter_error_fails_the_run_before_any_rank_starts(root: Path) -> None:
+    _write(root / "configs" / "run.json", _mixture(), devices=2)
+    (root / "filters" / "a.jsonl").write_text('{"key": "a/000", "keep": 1}\n')
+    result = _realssl("run", "configs/run.json", "--out", "runs", "--cpu", cwd=root)
+    assert result.returncode == 1, result.stdout + result.stderr
+    error = json.loads((root / "runs" / "mix" / "result.json").read_text())["error"]
+    assert "a.jsonl: 19 key(s) of" in error["message"] and "'a/001'" in error["message"]
+    assert not (root / "runs" / "mix" / "data" / "index.npy").exists()
