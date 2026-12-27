@@ -620,3 +620,34 @@ def test_check_validates_eval_data_types_and_fields(
         assert all(message in error for message in messages), error
     else:
         assert result == 0
+
+
+def test_check_reports_separate_errors_at_full_eval_paths(payload, tmp_path, capsys):
+    trainer = payload["train"]["trainer"]
+    incomplete = {**trainer, "batch": {}}
+    del incomplete["loop"]
+    payload["evals"] = [
+        {"type": "sft", "trainer": {**trainer, "batch": {"per_device_batch_size": 0}}},
+        {
+            "type": "linear_probe",
+            "data": {
+                "type": "mixture", "sample_rate": 16000, "crop_seconds": 0.02,
+                "sources": [{"path": "split", "weight": 1}], "weight_unit": "bad",
+            },
+        },
+        {"type": "sft", "name": "incomplete", "trainer": incomplete},
+    ]
+    path = tmp_path / "eval-errors.json"
+    path.write_text(json.dumps(payload))
+
+    assert main(["check", str(path), "--cpu", "--smoke", "none", "--json"]) == 2
+    errors = json.loads(capsys.readouterr().out)["errors"]
+    for field in (
+        "evals[0].trainer.batch.per_device_batch_size=0",
+        "evals[1].data.weight_unit",
+        "evals[2].trainer.batch.per_device_batch_size is required",
+        "evals[2].trainer.loop is required",
+    ):
+        assert sum(error.startswith(f"{path}: {field}") for error in errors) == 1, errors
+    assert len(errors) == 4
+    assert any("'bad'" in error and "examples" in error and "seconds" in error for error in errors)

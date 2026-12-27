@@ -399,7 +399,7 @@ def _parse_run_spec(
                 data.check_objective(train.objective)
 
     if data is not None:
-        _validate_plugin(data, file_label, "data", errors, check_data)
+        _validate_plugin(data, file_label, "data", errors, check_data, source_path="data")
 
     if train is not None and getattr(data, "requires_max_steps", False):
         if train.trainer.loop.max_steps is None:
@@ -512,19 +512,31 @@ def _check_eval(
             resolved = {name: getattr(data, name) for name in sorted(data.operational_fields)}
             instance.data.update({key: value for key, value in resolved.items() if value})
 
-    _validate_plugin(instance, file_label, path, errors, check_data)
+    _validate_plugin(data, file_label, f"{path}.data", errors, check_data, source_path="data")
 
 
 def _validate_plugin(
-    instance: Any, file_label: str, path: str, errors: list[str], check: Callable[[], None]
+    instance: Any,
+    file_label: str,
+    path: str,
+    errors: list[str],
+    check: Callable[[], None],
+    *,
+    source_path: str | None = None,
 ) -> None:
     try:
         check()
     except Exception as exc:  # noqa: BLE001
-        # The audio sources already name the field and its value.
-        named = str(exc).startswith(f"{path}.")
-        message = str(exc) if named else validation_message(instance, path, exc)
-        errors.append(f"{file_label}: {message}")
+        owner = source_path or instance.type_name
+        for message in error_messages(exc):
+            # Builders and local audio validators already identify the input field.
+            prefix = "Unknown field " if message.startswith("Unknown field ") else ""
+            field_message = message.removeprefix(prefix)
+            if field_message.startswith(f"{owner}.") or field_message.startswith(f"{owner}="):
+                message = f"{prefix}{path}{field_message[len(owner):]}"
+            elif not field_message.startswith(f"{path}."):
+                message = validation_message(instance, path, exc)
+            errors.append(f"{file_label}: {message}")
 
 
 def _unknown_keys(
