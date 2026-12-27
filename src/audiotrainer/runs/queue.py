@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from audiotrainer.runs.execute import Action, IdentityMismatchError, RunResult, plan_run
+from audiotrainer.runs.execute import Action, IdentityMismatchError, RunResult, _write_config, plan_run
 from audiotrainer.runs.files import RunLock, write_json_atomic
 from audiotrainer.runs.spec import (
     RunSpec,
@@ -324,9 +324,7 @@ def _read_json(path: Path) -> dict[str, Any] | None:
 
 def _write_pending_run(spec: RunSpec, run_dir: Path) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
-    payload = spec.to_json()
-    payload["identity"] = run_identity(spec)
-    write_json_atomic(run_dir / "config.json", payload)
+    _write_config(spec, run_dir)
     write_json_atomic(
         run_dir / "status.json",
         {

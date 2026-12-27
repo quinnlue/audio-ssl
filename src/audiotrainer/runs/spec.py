@@ -8,19 +8,19 @@ import os
 import re
 import traceback
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, fields, is_dataclass
+from dataclasses import MISSING, Field, asdict, dataclass, fields, is_dataclass
 from difflib import get_close_matches
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_type_hints
 
 from audiossl.config import AudioSSLTrainingConfig, load_config, validate_config
-from audiossl.config.json_loader import _build_dataclass, error_messages
+from audiossl.config.json_loader import _build_dataclass, _build_value, error_messages
 from audiossl.config.run import RunConfig
 from audiossl.config.validation_paths import validation_message
-from audiossl.pretrained.registry import get_pretrained_spec
+from audiossl.pretrained.registry import get_pretrained_spec, list_pretrained
 
 from audiotrainer.data import DataSource
-from audiotrainer.fingerprint import _to_plain, experiment_payload
+from audiotrainer.fingerprint import experiment_payload
 from audiotrainer.plugins import DATA_SOURCES, EVALS, Eval, PluginRecord, load_plugins
 from audiotrainer.plugins import required_plugin_source
 
@@ -107,7 +107,7 @@ class RunSpec:
 
 
 def _resolved_run(run_raw: Mapping[str, Any]) -> dict[str, Any]:
-    run = _json_safe_tree(_build_run_config(run_raw, _PLACEHOLDER_RUN_DIR))
+    run = _json_config_tree(_build_run_config(run_raw, _PLACEHOLDER_RUN_DIR))
     del run["run_dir"]
     del run["checkpoint"]["save_dir"]
     return run
@@ -230,15 +230,6 @@ def _parse_run_spec(
         return None, [f"{file_label}: run config must be a JSON object"]
 
     errors.extend(_unknown_keys(raw, _TOP_LEVEL_KEYS, file_label, ""))
-    for required, expected in (
-        ("name", f"a string matching {_NAME_PATTERN.pattern!r}"),
-        ("train", "a JSON object with model, objective and trainer"),
-        ("data", f"a JSON object with type in {sorted(DATA_SOURCES)}"),
-    ):
-        if required not in raw:
-            errors.append(
-                f"{file_label}: missing required field {required!r}, got <missing>; expected {expected}"
-            )
 
     evals_raw = _section(raw, "evals", file_label, errors, default=[], expected=list)
     run_raw = _section(raw, "run", file_label, errors, default={}, expected=Mapping)
@@ -278,6 +269,16 @@ def _parse_run_spec(
             errors.append(_format_import_error(
                 f"{file_label}: plugins={plugins_raw!r}", exc
             ))
+
+    for required, expected in (
+        ("name", f"a string matching {_NAME_PATTERN.pattern!r}"),
+        ("train", "a JSON object with model, objective and trainer"),
+        ("data", f"a JSON object with type in {sorted(DATA_SOURCES)}"),
+    ):
+        if required not in raw:
+            errors.append(
+                f"{file_label}: missing required field {required!r}, got <missing>; expected {expected}"
+            )
 
     if isinstance(evals_raw, list):
         errors.extend(_validate_evals_json(evals_raw, file_label))
@@ -481,14 +482,13 @@ def _validate_init_from(value: Any, file_label: str) -> list[str]:
         ]
     if has_pretrained:
         name = value["pretrained"]
-        if not isinstance(name, str):
-            return [
-                f"{file_label}: init_from.pretrained must be str, got {name!r}"
-            ]
         try:
             get_pretrained_spec(name)
-        except KeyError as exc:
-            return [f"{file_label}: init_from.pretrained: {exc}"]
+        except (KeyError, TypeError, ValueError):
+            return [
+                f"{file_label}: init_from.pretrained={name!r} must name one of "
+                f"{sorted(list_pretrained())}"
+            ]
     if has_checkpoint:
         path = value["checkpoint"]
         if not isinstance(path, str):
@@ -626,7 +626,6 @@ def _build_plugin(
         )
         return None
 
-
     reserved = _DATA_CLASS_RESERVED if registry is DATA_SOURCES else _EVAL_CLASS_RESERVED
     for field in fields(cls):
         if field.name in reserved:
@@ -635,7 +634,10 @@ def _build_plugin(
                 f"{field.name!r}"
             )
 
-    build_payload = {k: v for k, v in payload.items() if k != "type"}
+    constructor_fields = frozenset(field.name for field in fields(cls) if field.init)
+    allowed = constructor_fields | reserved
+    errors.extend(_unknown_keys(payload, allowed, file_label, field_prefix))
+    build_payload = {k: v for k, v in payload.items() if k in constructor_fields}
     try:
         return _build_dataclass(
             cls,
@@ -762,16 +764,52 @@ def _init_from_to_mapping(init_from: InitFrom | None) -> Any:
 
 
 def _train_to_mapping(config: AudioSSLTrainingConfig) -> dict[str, Any]:
-    return _json_safe_tree(_to_plain(asdict(config)))
+    return _json_config_tree(config)
 
 
 def _plugin_instance_to_mapping(instance: Any) -> dict[str, Any]:
     if not is_dataclass(instance):
         raise TypeError(f"expected dataclass plugin instance, got {type(instance).__name__}")
-    data = _json_safe_tree(asdict(instance))
+    data = _json_config_tree(instance)
     cls = type(instance)
     data["type"] = getattr(cls, "type_name")
     return data
+
+
+def _json_config_tree(value: Any) -> Any:
+    """Encode only constructor inputs and preserve identity-bearing defaults."""
+    if is_dataclass(value):
+        hints = get_type_hints(type(value))
+        result = {}
+        for field in fields(value):
+            if not field.init:
+                continue
+            item = getattr(value, field.name)
+            if not _needs_implicit_default(field, hints[field.name], item):
+                result[field.name] = _json_config_tree(item)
+        return result
+    if isinstance(value, Mapping):
+        return {str(key): _json_config_tree(item) for key, item in value.items()}
+    if isinstance(value, tuple | list):
+        return [_json_config_tree(item) for item in value]
+    return _json_safe_tree(value)
+
+
+def _needs_implicit_default(field: Field, annotation: Any, value: Any) -> bool:
+    # Explicit JSON values undergo scalar conversion. Omission is the only way
+    # to reproduce some defaults, such as the integer in a float-typed field.
+    if is_dataclass(value) or (field.default is MISSING and field.default_factory is MISSING):
+        return False
+    encoded = json.dumps(_json_safe_tree(value), sort_keys=True)
+    try:
+        converted = _build_value(annotation, value, field.name, strict_scalars=True)
+    except (TypeError, ValueError):
+        pass
+    else:
+        if json.dumps(_json_safe_tree(converted), sort_keys=True) == encoded:
+            return False
+    default = field.default_factory() if field.default is MISSING else field.default
+    return json.dumps(_json_safe_tree(default), sort_keys=True) == encoded
 
 
 def _eval_request_to_mapping(request: EvalRequest, *, resolved: bool) -> dict[str, Any]:
