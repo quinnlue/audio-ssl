@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from audiotrainer.plugins import load_plugins
+from audiotrainer.plugins import PluginRecord, load_plugins
 from audiotrainer.runs.spec import (
     EvalRequest,
     RunSpecValidationError,
@@ -16,7 +16,9 @@ from audiotrainer.runs.spec import (
 )
 
 
-def load_eval_file(path: str | Path) -> tuple[EvalRequest, tuple[str, ...]]:
+def load_eval_file(
+    path: str | Path, *, run_plugins: tuple[PluginRecord, ...] = (),
+) -> tuple[EvalRequest, tuple[str, ...]]:
     """Load one eval entry, plus optional ``plugins``, from ``path``."""
 
     eval_path = Path(path).expanduser().resolve()
@@ -48,7 +50,7 @@ def load_eval_file(path: str | Path) -> tuple[EvalRequest, tuple[str, ...]]:
 
     try:
         requests = build_eval_requests(
-            [payload], file_label, plugin_records, base_dir=eval_path.parent
+            [payload], file_label, (*run_plugins, *plugin_records), base_dir=eval_path.parent
         )
     except RunSpecValidationError as exc:
         errors.extend(exc.messages)
