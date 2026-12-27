@@ -756,6 +756,7 @@ def test_legacy_checkpoint_snapshot_resumes_and_evaluates(tmp_path: Path) -> Non
     del saved["init_from"]["resolved_checkpoint"]
     saved_path.write_text(json.dumps(saved), encoding="utf-8")
     seed.unlink()
+    (run_dir / "inputs.json").unlink()  # A folder that old recorded no inputs.
 
     spec = load_run_spec_from_run_folder(run_dir)
     result, code = execute_run(spec, run_dir, device=DEVICE)

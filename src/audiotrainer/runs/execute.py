@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import gc
-import hashlib
 import json
 import os
 import signal
@@ -48,6 +47,14 @@ from audiotrainer.runs.files import (
     write_attempt_record,
     write_json_atomic,
 )
+from audiotrainer.runs.inputs import (
+    INPUTS_FILENAME,
+    capture_data_fingerprint as _capture_data_fingerprint,
+    capture_inputs,
+    checkpoint_sha256,
+    input_changes,
+)
+from audiotrainer.runs.stop import StopRequest, clear_stop_request, read_stop_request
 from audiotrainer.runs.spec import InitFromCheckpoint, InitFromPretrained, RunSpec, run_identity
 from audiotrainer.state import TrainerState
 from audiotrainer.step import StepContext
@@ -55,12 +62,20 @@ from audiotrainer.trainer import CooperativeTrainingStop, _run_file_logging
 
 
 SCHEMA_VERSION = 1
+WORKER_REFUSED_EXIT = 6
+_RUN_STATES = (
+    "pending", "running", "evaluating", "completed", "evals_failed", "failed", "interrupted", "stopped",
+)
 _TRACEBACK_TAIL_LINES = 40
 _STATUS_MIN_INTERVAL_SEC = 10.0
 
 
 class RunInterrupted(CooperativeTrainingStop):
     """Training stopped by SIGINT/SIGTERM after saving a checkpoint."""
+
+
+class RunStopped(CooperativeTrainingStop):
+    """Training stopped by an explicit request at a checkpoint-safe boundary."""
 
 
 class IdentityMismatchError(Exception):
@@ -74,6 +89,18 @@ class Action(str, Enum):
     SKIP = "skip"
     BUSY = "busy"
     NEEDS_RETRY_FLAG = "needs_retry_flag"
+    STOPPED = "stopped"
+    STALE = "stale"
+    INVALID = "invalid"
+
+
+@dataclass(frozen=True)
+class RunPlan:
+    action: Action
+    inputs: dict[str, Any] | None = None
+    changes: tuple[str, ...] = ()
+    error: str | None = None
+    stop_request: StopRequest | None = None
 
 
 @dataclass
@@ -92,6 +119,7 @@ class RunResult:
     evals: dict[str, Any]
     checkpoints: dict[str, str]
     error: dict[str, Any] | None
+    stop_reason: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -109,6 +137,7 @@ class RunResult:
             "evals": self.evals,
             "checkpoints": self.checkpoints,
             "error": self.error,
+            **({"stop_reason": self.stop_reason} if self.state == "stopped" else {}),
         }
 
     @classmethod
@@ -129,19 +158,12 @@ class RunResult:
             evals=dict(data.get("evals") or {}),
             checkpoints=dict(data.get("checkpoints") or {}),
             error=data.get("error"),
+            stop_reason=data.get("stop_reason"),
         )
 
 
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as fp:
-        for chunk in iter(lambda: fp.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _read_status(run_dir: Path) -> dict[str, Any] | None:
@@ -272,13 +294,6 @@ def _known_optimizer_step(
         return 0
 
 
-def _capture_data_fingerprint(spec: RunSpec) -> str:
-    try:
-        return spec.data.fingerprint()
-    except Exception:
-        return ""
-
-
 def _training_result(
     spec: RunSpec,
     train_config: AudioSSLTrainingConfig,
@@ -354,38 +369,230 @@ def _acquire_run_lock(lock: RunLock, *, attempts: int = 25, delay_s: float = 0.0
     return False
 
 
-def plan_run(spec: RunSpec, run_dir: str | Path, *, lock: RunLock | None = None) -> Action:
+def plan_run(
+    spec: RunSpec,
+    run_dir: str | Path,
+    *,
+    lock: RunLock | None = None,
+    accept_stale: bool = False,
+    resume_stopped: bool = False,
+) -> Action:
     """Decide what to do for ``spec`` at ``run_dir`` without side effects."""
+    return inspect_run(
+        spec, Path(run_dir), lock=lock, accept_stale=accept_stale, resume_stopped=resume_stopped,
+    ).action
 
-    run_dir = Path(run_dir)
-    _assert_identity(spec, run_dir)
 
-    status = _read_status(run_dir)
+def _plan_action(
+    spec: RunSpec,
+    run_dir: Path,
+    status: dict[str, Any] | None,
+    *,
+    retry_failed: bool,
+) -> tuple[Action, str | None]:
+    last = run_dir / "checkpoints" / "last.pt"
     if status is None:
-        return Action.START
+        if last.exists() or (run_dir / "result.json").exists():
+            return Action.INVALID, f"{run_dir}/status.json is missing for an existing run"
+        return Action.START, None
 
-    state = status.get("state", "pending")
-    lock_held = RunLock.is_held(run_dir, holder=lock)
-
-    if state in {"running", "evaluating"}:
-        if lock_held:
-            return Action.BUSY
-        if _training_finalized_in_result(run_dir):
-            return Action.EVALS_ONLY
-        return Action.RESUME
-    if state == "interrupted":
-        return Action.RESUME
+    state = status.get("state")
+    if state in ("running", "evaluating", "interrupted"):
+        if status.get("training_finished") or _training_finalized_in_result(run_dir):
+            return Action.EVALS_ONLY, None
+        return Action.RESUME, None
     if state == "pending":
-        return Action.START
-    if state == "failed":
-        return Action.NEEDS_RETRY_FLAG
-    if state == "evals_failed":
-        return Action.NEEDS_RETRY_FLAG
+        return Action.START, None
+    if state in ("failed", "evals_failed"):
+        if not retry_failed:
+            return Action.NEEDS_RETRY_FLAG, None
+        if state == "evals_failed" or _training_finalized_in_result(run_dir):
+            return Action.EVALS_ONLY, None
+        return (Action.RESUME if last.exists() else Action.START), None
     if state == "completed":
-        if _eval_results_missing(spec, run_dir):
-            return Action.EVALS_ONLY
-        return Action.SKIP
-    return Action.START
+        return (Action.EVALS_ONLY if _eval_results_missing(spec, run_dir) else Action.SKIP), None
+    if state == "stopped":
+        if status.get("training_finished"):
+            return Action.EVALS_ONLY, None
+        # With no checkpoint there is nothing to continue: train again from step 0.
+        return (Action.RESUME if last.is_file() else Action.START), None
+    raise AssertionError(f"Unhandled run state: {state!r}")
+
+
+def _trained_nothing(run_dir: Path, status: dict[str, Any] | None) -> bool:
+    """No checkpoint and no training result, so a launch starts from step 0."""
+    status = status or {}
+    return not (
+        status.get("state") in {"completed", "evals_failed"}
+        or status.get("training_finished")
+        or (run_dir / "checkpoints" / "last.pt").exists()
+        or _training_finalized_in_result(run_dir)
+    )
+
+
+def _run_ended(
+    spec: RunSpec, run_dir: Path, status: dict[str, Any] | None, *, retry_failed: bool,
+) -> bool:
+    """Whether the run is over and nothing is left to launch, so there is nothing to stop."""
+    if (status or {}).get("state") not in {"completed", "failed", "evals_failed"}:
+        return False
+    action, _ = _plan_action(spec, run_dir, status, retry_failed=retry_failed)
+    return action in {Action.SKIP, Action.NEEDS_RETRY_FLAG}
+
+
+def inspect_run(
+    spec: RunSpec,
+    run_dir: Path,
+    *,
+    lock: RunLock | None = None,
+    accept_stale: bool = False,
+    resume_stopped: bool = False,
+    retry_failed: bool = False,
+    resume_request_id: str | None = None,
+    allow_current_request: bool = True,
+) -> RunPlan:
+    """Plan a run and provide any refusal details for queue reporting."""
+    _assert_identity(spec, run_dir)
+    if RunLock.is_held(run_dir, holder=lock):
+        return RunPlan(Action.BUSY)
+
+    try:
+        status = _read_status(run_dir)
+    except (OSError, ValueError) as exc:
+        return RunPlan(Action.INVALID, error=f"{run_dir}/status.json: {exc}")
+    if status is not None and not isinstance(status, dict):
+        return RunPlan(Action.INVALID, error=f"{run_dir}/status.json must contain an object")
+
+    prior_state = (status or {}).get("state")
+    if status is not None and prior_state not in _RUN_STATES:
+        return RunPlan(Action.INVALID, error=(
+            f"{run_dir}/status.json: state={prior_state!r}; expected one of {', '.join(_RUN_STATES)}"
+        ))
+    request = read_stop_request(run_dir)
+    can_resume_request = resume_stopped and (
+        allow_current_request or (request is not None and request.id == resume_request_id)
+    )
+    if prior_state == "stopped" and not resume_stopped:
+        return RunPlan(Action.STOPPED, stop_request=request)
+    if (
+        request is not None and not can_resume_request
+        and _run_ended(spec, run_dir, status, retry_failed=retry_failed)
+    ):
+        request = None  # Too late to stop anything; keep the outcome the run already has.
+
+    manifest = run_dir / INPUTS_FILENAME
+    inputs = None
+    changes: tuple[str, ...] = ()
+    trained_nothing = _trained_nothing(run_dir, status)
+    if manifest.exists():
+        try:
+            inputs = capture_inputs(spec)
+            changes = input_changes(manifest, inputs)
+        except (OSError, ValueError) as exc:
+            return RunPlan(Action.INVALID, error=f"{manifest}: {exc}")
+        if trained_nothing:
+            changes = ()  # Nothing old can be passed off; the launch records the new inputs.
+        if changes:
+            error = "Changed inputs: " + ", ".join(changes)
+            if not accept_stale:
+                return RunPlan(Action.STALE, changes=changes, error=error + ". Use --accept-stale or a new name.")
+            if not inputs["data_fingerprint"]:
+                return RunPlan(Action.STALE, changes=changes, error=error + ". The data fingerprint is unavailable.")
+
+    if request is not None and not can_resume_request:
+        return RunPlan(Action.STOPPED, stop_request=request)
+
+    action, error = _plan_action(spec, run_dir, status, retry_failed=retry_failed)
+    if (
+        changes and "data fingerprint" in changes and action == Action.RESUME
+        and (run_dir / "checkpoints" / "last.pt").is_file()
+    ):
+        return RunPlan(Action.STALE, changes=changes, error=(
+            "Changed inputs: " + ", ".join(changes)
+            + ". The trainer cannot resume a checkpoint with a changed data fingerprint. Use a new name."
+        ))
+    return RunPlan(action, inputs, changes, error, request)
+
+
+def _assert_training_data(run_dir: Path, progress: TrainerState, expected: str) -> None:
+    if all_reduce_any(progress.data_fingerprint != expected):
+        raise ValueError(f"{run_dir}/inputs.json: data fingerprint changed during training startup")
+
+
+def _stopped_training_result(
+    spec: RunSpec, train_config: AudioSSLTrainingConfig, run_dir: Path,
+    trainer, status_cb, status: dict[str, Any], data_fingerprint: str,
+) -> RunResult:
+    return _training_result(
+        spec, train_config, run_dir, state="stopped", data_fingerprint=data_fingerprint,
+        progress=trainer.state if trainer is not None else None,
+        optimizer_steps=int(status.get("optimizer_step") or 0),
+        train_seconds=status_cb.training_seconds if status_cb is not None else 0.0,
+    )
+
+
+def _persist_stopped(
+    spec: RunSpec,
+    run_dir: Path,
+    request: StopRequest,
+    *,
+    status: dict[str, Any] | None = None,
+    result: RunResult | None = None,
+) -> RunResult:
+    if status is None:
+        status = _read_status(run_dir) or {}
+    training_finished = status.get("training_finished", False) or _training_finalized_in_result(run_dir)
+    if result is None:
+        if (run_dir / "result.json").is_file():
+            result = RunResult.load(run_dir)
+        else:
+            result = _training_result(
+                spec, spec.train, run_dir, state="stopped", data_fingerprint="",
+                optimizer_steps=int(status.get("optimizer_step") or 0),
+            )
+    stopped = replace(result, state="stopped", error=None, stop_reason=request.reason)
+    status = {
+        "schema_version": SCHEMA_VERSION, "name": spec.name, "attempt": 0,
+        "devices": spec.devices, "pid": None, "started_at": None,
+        "total_optimizer_steps": spec.train.trainer.loop.max_steps, **status,
+        "state": "stopped", "stop_reason": request.reason, "training_finished": training_finished,
+        "optimizer_step": stopped.optimizer_steps, "current_eval": None, "error": None,
+        "updated_at": _utc_now(),
+    }
+    if not (run_dir / "config.json").exists():
+        _write_config(spec, run_dir)
+    write_json_atomic(run_dir / "result.json", stopped.to_json())
+    write_json_atomic(run_dir / "status.json", status)
+    return stopped
+
+
+def stop_queued_run(
+    spec: RunSpec,
+    run_dir: Path,
+    *,
+    resume_request_id: str | None = None,
+    retry_failed: bool = False,
+) -> None:
+    """Record a queued stop if a request arrived after the queue was planned."""
+    request = read_stop_request(run_dir)
+    if request is None or request.id == resume_request_id:
+        return
+    lock = RunLock(run_dir)
+    if not _acquire_run_lock(lock):
+        return
+    try:
+        request = read_stop_request(run_dir)
+        status = _read_status(run_dir) or {}
+        if status and status.get("state") not in _RUN_STATES:
+            return
+        if _run_ended(spec, run_dir, status, retry_failed=retry_failed):
+            return
+        if request is not None and request.id != resume_request_id and (
+            status.get("state") != "stopped" or status.get("stop_reason") != request.reason
+        ):
+            _persist_stopped(spec, run_dir, request, status=status)
+    finally:
+        lock.release()
 
 
 def _failure_error(exc: BaseException) -> dict[str, Any]:
@@ -471,32 +678,49 @@ class _InterruptCallback(Callback):
     phase = "observe"
     name = "RunInterrupt"
 
-    def __init__(self, stop: _StopController, checkpoint: Checkpoint | None = None) -> None:
+    def __init__(self, stop: _StopController, run_dir: Path | None = None) -> None:
         super().__init__()
         self._stop = stop
-        self._checkpoint = checkpoint
+        self._run_dir = run_dir
+        self._request: StopRequest | None = None
+        self._checkpoint: Checkpoint | None = None
         self._batches_per_epoch = 0
 
     def bind_checkpoint(self, checkpoint: Checkpoint, batches_per_epoch: int) -> None:
         self._checkpoint = checkpoint
         self._batches_per_epoch = batches_per_epoch
 
+    def check_startup(self) -> None:
+        if is_main() and self._run_dir is not None:
+            self._request = read_stop_request(self._run_dir)
+        if all_reduce_any(self._request is not None):
+            raise RunStopped(self._request)
+
+    def on_train_start(self, state: TrainerState) -> None:
+        self.check_startup()
+
     def on_optimizer_step(self, state: TrainerState, ctx: StepContext) -> None:  # noqa: ARG002
-        if self._batches_per_epoch and state.global_step % self._batches_per_epoch == 0:
-            return
-        self._stop_if_requested(state)
+        epoch_boundary = self._batches_per_epoch and state.global_step % self._batches_per_epoch == 0
+        self._stop_if_requested(state, defer=bool(epoch_boundary))
 
     def on_train_epoch_end(self, state: TrainerState) -> None:
         self._stop_if_requested(state)
 
-    def _stop_if_requested(self, state: TrainerState) -> None:
-        requested = all_reduce_any(self._stop.requested)
-        if not requested:
+    def _stop_if_requested(self, state: TrainerState, *, defer: bool = False) -> None:
+        if is_main() and self._request is None and self._run_dir is not None:
+            self._request = read_stop_request(self._run_dir)
+        requested = all_reduce_any(self._stop.requested or self._request is not None)
+        # Finish the epoch hooks and epoch validation before saving the resume cursor.
+        if not requested or defer:
             return
+        deliberate = all_reduce_any(self._request is not None)
         if self._checkpoint is None:
             raise RuntimeError("RunInterrupt callback is missing its Checkpoint binding")
         self._checkpoint.write_last(state)
+        if deliberate:
+            raise RunStopped(self._request)
         raise RunInterrupted("stopped by signal")
+
 
 def _with_device(train: AudioSSLTrainingConfig, device: torch.device) -> AudioSSLTrainingConfig:
     model = replace(train.model, runtime=replace(train.model.runtime, device=str(device)))
@@ -530,7 +754,7 @@ def _apply_init_weights(model: AudioModel, init_from, *, device: torch.device) -
         pretrained = get_pretrained_spec(init_from.pretrained)
         ckpt = resolve_checkpoint(pretrained, source=None, cache_dir=None)
         pretrained.load_fn(ckpt, model, map_location=device)
-        return _sha256_file(ckpt)
+        return checkpoint_sha256(ckpt)
     if isinstance(init_from, InitFromCheckpoint):
         path = init_from.path
         try:
@@ -545,7 +769,7 @@ def _apply_init_weights(model: AudioModel, init_from, *, device: torch.device) -
         if state is None:
             raise ValueError(f"checkpoint missing model_state: {path}")
         model.load_state_dict(state, strict=True)
-        return _sha256_file(path)
+        return None
     raise TypeError(f"unsupported init_from: {type(init_from)!r}")
 
 
@@ -625,8 +849,10 @@ def run_eval_stage(
     *,
     device: str | torch.device | None = None,
 ) -> RunResult:
+    if read_stop_request(run_dir) is not None:
+        return replace(result, state="stopped")
     if not spec.evals:
-        return replace(result, state="completed", error=None)
+        return replace(result, state="completed", error=None, stop_reason=None)
     from audiotrainer.evals.runner import evals_failed, run_evals_on_folder
 
     status = _read_status(run_dir) or {}
@@ -640,7 +866,10 @@ def run_eval_stage(
         checkpoint="last",
         spec=spec,
         status=status,
+        should_stop=lambda: read_stop_request(run_dir) is not None,
     )
+    if read_stop_request(run_dir) is not None:
+        return replace(result, state="stopped", evals=summaries)
     failed = evals_failed(summaries, spec.evals)
     state = "evals_failed" if failed else "completed"
     error = None
@@ -651,7 +880,7 @@ def run_eval_stage(
             "traceback_tail": "",
             "log": "stdout.log",
         }
-    return replace(result, state=state, evals=summaries, error=error)
+    return replace(result, state=state, evals=summaries, error=error, stop_reason=None)
 
 
 def execute_run(
@@ -660,6 +889,10 @@ def execute_run(
     *,
     device: str | torch.device,
     retry_failed: bool = False,
+    accept_stale: bool = False,
+    resume_stopped: bool = False,
+    resume_request_id: str | None = None,
+    allow_current_request: bool = True,
 ) -> tuple[RunResult | None, int]:
     run_dir = Path(run_dir)
     if is_torchrun_rank():
@@ -677,24 +910,32 @@ def execute_run(
         return None, 2
     train_config = _with_device(spec.train, device_obj)
 
+    options = dict(
+        accept_stale=accept_stale, resume_stopped=resume_stopped, retry_failed=retry_failed,
+        resume_request_id=resume_request_id, allow_current_request=allow_current_request,
+    )
     try:
-        action = plan_run(spec, run_dir)
+        plan = inspect_run(spec, run_dir, **options)
     except IdentityMismatchError as exc:
         print(exc, file=sys.stderr)
         return None, 2
 
-    if action == Action.NEEDS_RETRY_FLAG:
-        if not retry_failed:
-            status = _read_status(run_dir) or {}
-            state = status.get("state", "failed")
-            result = RunResult.load(run_dir) if (run_dir / "result.json").exists() else None
-            return result, 1 if state == "failed" else 3
-
-    if action == Action.SKIP:
-        return RunResult.load(run_dir), 0
-    if action == Action.BUSY:
-        # Another live worker owns this folder. Not a completed run.
+    if plan.action in {Action.STALE, Action.INVALID}:
+        if allow_current_request:
+            print(plan.error, file=sys.stderr)
+        return None, WORKER_REFUSED_EXIT
+    if plan.action == Action.BUSY:
         return None, 5
+    if plan.action == Action.SKIP and not plan.changes and plan.stop_request is None:
+        return RunResult.load(run_dir), 0
+    if plan.action == Action.NEEDS_RETRY_FLAG:
+        status = _read_status(run_dir) or {}
+        result = RunResult.load(run_dir) if (run_dir / "result.json").is_file() else None
+        return result, 1 if status.get("state") == "failed" else 3
+    if allow_current_request:
+        # A newer request arriving between the two plans still takes effect.
+        options["allow_current_request"] = False
+        options["resume_request_id"] = plan.stop_request.id if plan.stop_request else None
 
     lock = RunLock(run_dir)
     if not _acquire_run_lock(lock):
@@ -716,39 +957,57 @@ def execute_run(
     last_ckpt = run_dir / "checkpoints" / "last.pt"
     log_cm = None
     try:
-        data_fingerprint = _capture_data_fingerprint(spec)
         try:
-            action = plan_run(spec, run_dir, lock=lock)
+            plan = inspect_run(spec, run_dir, lock=lock, **options)
         except IdentityMismatchError as exc:
             print(exc, file=sys.stderr)
             return None, 2
 
-        if action == Action.NEEDS_RETRY_FLAG:
-            if not retry_failed:
-                prior = _read_status(run_dir) or {}
-                state = prior.get("state", "failed")
-                loaded = RunResult.load(run_dir) if (run_dir / "result.json").exists() else None
-                return loaded, 1 if state == "failed" else 3
-            prior = _read_status(run_dir) or {}
-            if prior.get("state") == "evals_failed":
-                action = Action.EVALS_ONLY
-            elif _training_finalized_in_result(run_dir):
-                action = Action.EVALS_ONLY
-            elif last_ckpt.exists():
-                action = Action.RESUME
-            else:
-                action = Action.START
-
-        if action == Action.SKIP:
-            return RunResult.load(run_dir), 0
+        action = plan.action
+        if action in {Action.STALE, Action.INVALID}:
+            if allow_current_request:
+                print(plan.error, file=sys.stderr)
+            return None, WORKER_REFUSED_EXIT
         if action == Action.BUSY:
             return None, 5
-
-        log_cm = _run_file_logging(run_dir)
-        log_cm.__enter__()
+        if action == Action.NEEDS_RETRY_FLAG:
+            prior = _read_status(run_dir) or {}
+            loaded = RunResult.load(run_dir) if (run_dir / "result.json").is_file() else None
+            return loaded, 1 if prior.get("state") == "failed" else 3
+        if action == Action.STOPPED:
+            if plan.stop_request is not None and (_read_status(run_dir) or {}).get("state") != "stopped":
+                return _persist_stopped(spec, run_dir, plan.stop_request), 0
+            loaded = RunResult.load(run_dir) if (run_dir / "result.json").is_file() else None
+            return loaded, 0
+        if resume_stopped and plan.stop_request is not None:
+            clear_stop_request(run_dir, plan.stop_request.id)
+        # SKIP only records accepted inputs on a finished run; a stop has nothing to stop.
+        if action != Action.SKIP and (request := read_stop_request(run_dir)) is not None:
+            return _persist_stopped(spec, run_dir, request), 0
 
         training_action = action in {Action.START, Action.RESUME}
         evals_only = action == Action.EVALS_ONLY
+        inputs = plan.inputs
+        if training_action and inputs is None:
+            inputs = capture_inputs(spec)
+        if inputs is not None:
+            data_fingerprint = inputs["data_fingerprint"]
+            # Resuming from last.pt does not read the initial weights.
+            needs_init = training_action and not (action == Action.RESUME and last_ckpt.exists())
+            if needs_init and inputs["init_checkpoint_sha256"] == "":
+                init = spec.init_from
+                path = init.path  # Raises its own error for a path that cannot be resolved.
+                raise ValueError(
+                    f"{init.source_label}: init_from.checkpoint={init.checkpoint!r} could not be read "
+                    f"from {str(path)!r}. Set init_from.checkpoint to an existing file."
+                )
+            if training_action or plan.changes:
+                write_json_atomic(run_dir / INPUTS_FILENAME, inputs)
+        if action == Action.SKIP:
+            return RunResult.load(run_dir), 0
+
+        log_cm = _run_file_logging(run_dir)
+        log_cm.__enter__()
 
         prior = _read_status(run_dir)
         if training_action:
@@ -785,12 +1044,16 @@ def execute_run(
             "schema_version": SCHEMA_VERSION,
             "name": spec.name,
             "state": "evaluating" if evals_only else "running",
+            "training_finished": evals_only,
             "attempt": attempt,
             "devices": spec.devices,
             "pid": os.getpid(),
             "started_at": started_at,
             "updated_at": _utc_now(),
-            "optimizer_step": _known_optimizer_step(run_dir, last_ckpt, resumed_step),
+            "optimizer_step": (
+                0 if training_action and resume_from is None
+                else _known_optimizer_step(run_dir, last_ckpt, resumed_step)
+            ),
             "total_optimizer_steps": total_steps,
             "current_eval": None,
             "error": None,
@@ -799,8 +1062,9 @@ def execute_run(
         write_json_atomic(run_dir / "status.json", status)
 
         if training_action:
-            init_ckpt_hash: str | None = None
-            interrupt_cb = _InterruptCallback(stop)
+            init_ckpt_hash = inputs["init_checkpoint_sha256"] if resume_from is None else None
+            interrupt_cb = _InterruptCallback(stop, run_dir)
+            interrupt_cb.check_startup()
             status_cb = _StatusCallback(run_dir, status)
             if spec.devices > 1:
                 write_attempt_record(
@@ -809,7 +1073,7 @@ def execute_run(
                     applied_runtime=_applied_runtime_for_train(train_config),
                     plugins=spec.plugins,
                     resumed_from_step=resumed_step,
-                    init_checkpoint_sha256=None,
+                    init_checkpoint_sha256=init_ckpt_hash,
                 )
                 with tempfile.TemporaryDirectory(prefix=".rank-config-", dir=run_dir) as directory:
                     launch_cfg = Path(directory) / "config.json"
@@ -824,6 +1088,8 @@ def execute_run(
                     )
                 prior_status = _read_status(run_dir) or {}
                 state_after = prior_status.get("state")
+                if state_after == "stopped":
+                    return RunResult.load(run_dir), 0
                 if state_after == "interrupted":
                     return None, 4
                 if state_after == "failed":
@@ -851,7 +1117,8 @@ def execute_run(
                 try:
                     if resume_from is None and spec.init_from is not None:
                         model = AudioModel(train_config.model)
-                        init_ckpt_hash = _apply_init_weights(model, spec.init_from, device=device_obj)
+                        loaded_hash = _apply_init_weights(model, spec.init_from, device=device_obj)
+                        init_ckpt_hash = loaded_hash or init_ckpt_hash
                     trainer = _build_trainer(
                         spec,
                         train_config,
@@ -885,6 +1152,8 @@ def execute_run(
                 interrupt_cb.bind_checkpoint(checkpoint_cb, len(trainer.train_loader))
                 status["total_optimizer_steps"] = trainer._total_optimizer_steps
 
+                interrupt_cb.check_startup()
+                _assert_training_data(run_dir, trainer.state, data_fingerprint)
                 try:
                     trainer.fit()
                 except RunInterrupted:
@@ -927,6 +1196,9 @@ def execute_run(
         if result is None:
             return None, 1
 
+        if (request := read_stop_request(run_dir)) is not None:
+            return _persist_stopped(spec, run_dir, request, status=status, result=result), 0
+
         if spec.evals:
             from audiotrainer.evals.runner import resolve_checkpoint as resolve_eval_checkpoint
 
@@ -946,6 +1218,8 @@ def execute_run(
                 return result, 3
 
         final = run_eval_stage(spec, run_dir, result, device=device_obj)
+        if (request := read_stop_request(run_dir)) is not None:
+            return _persist_stopped(spec, run_dir, request, status=status, result=final), 0
         write_json_atomic(run_dir / "result.json", final.to_json())
         status["state"] = final.state
         status["error"] = final.error
@@ -956,6 +1230,11 @@ def execute_run(
         return final, 0 if final.state == "completed" else 3
 
     except BaseException as exc:
+        if isinstance(exc, RunStopped):
+            stopped = _stopped_training_result(
+                spec, train_config, run_dir, trainer, status_cb, status, data_fingerprint,
+            )
+            return _persist_stopped(spec, run_dir, exc.args[0], status=status, result=stopped), 0
         if isinstance(exc, RunInterrupted):
             saved_step = _checkpoint_optimizer_step(last_ckpt)
             if status:
@@ -1038,9 +1317,14 @@ def _execute_ddp_rank(
     trainer = None
     status = _read_status(run_dir) or {}
     status_cb = _StatusCallback(run_dir, status)
-    interrupt_cb = _InterruptCallback(stop)
-    data_fingerprint = _capture_data_fingerprint(spec)
+    interrupt_cb = _InterruptCallback(stop, run_dir)
+    manifest = run_dir / INPUTS_FILENAME
+    data_fingerprint = (
+        json.loads(manifest.read_text(encoding="utf-8"))["data_fingerprint"]
+        if manifest.exists() else _capture_data_fingerprint(spec)
+    )
     try:
+        interrupt_cb.check_startup()
         model: AudioModel | None = None
         if resume_from is None and spec.init_from is not None:
             model = AudioModel(train_config.model)
@@ -1062,6 +1346,8 @@ def _execute_ddp_rank(
             raise RuntimeError("run worker expected Checkpoint callback to be attached")
         interrupt_cb.bind_checkpoint(checkpoint_cb, len(trainer.train_loader))
         status["total_optimizer_steps"] = trainer._total_optimizer_steps
+        interrupt_cb.check_startup()
+        _assert_training_data(run_dir, trainer.state, data_fingerprint)
         try:
             trainer.fit()
         except RunInterrupted:
@@ -1093,6 +1379,13 @@ def _execute_ddp_rank(
             return result, 0
         return None, 0
     except BaseException as exc:
+        if isinstance(exc, RunStopped):
+            if is_main():
+                stopped = _stopped_training_result(
+                    spec, train_config, run_dir, trainer, status_cb, status, data_fingerprint,
+                )
+                return _persist_stopped(spec, run_dir, exc.args[0], status=status, result=stopped), 0
+            return None, 0
         if isinstance(exc, RunInterrupted):
             if is_main():
                 saved_step = _checkpoint_optimizer_step(last_ckpt)

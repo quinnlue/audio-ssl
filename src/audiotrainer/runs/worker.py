@@ -23,6 +23,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("run_dir", type=Path)
     parser.add_argument("--device", required=True)
     parser.add_argument("--retry-failed", action="store_true")
+    parser.add_argument("--accept-stale", action="store_true")
+    parser.add_argument("--resume-stopped", action="store_true")
+    parser.add_argument("--resume-request-id")
+    parser.add_argument("--from-queue", action="store_true")
     parser.add_argument(
         "--smoke-steps",
         type=int,
@@ -61,6 +65,10 @@ def main(argv: list[str] | None = None) -> int:
             run_dir,
             device=args.device,
             retry_failed=args.retry_failed,
+            accept_stale=args.accept_stale,
+            resume_stopped=args.resume_stopped,
+            resume_request_id=args.resume_request_id,
+            allow_current_request=not args.from_queue,
         )
         return code
     except Exception:

@@ -486,6 +486,7 @@ def read_status_rows(out_dir: str | Path) -> list[dict[str, Any]]:
                 "total_optimizer_steps": status.get("total_optimizer_steps"),
                 "seconds_since_update": age,
                 "error": error_line,
+                **({"stop_reason": status.get("stop_reason")} if state == "stopped" else {}),
             }
         )
     return rows
@@ -510,6 +511,8 @@ def print_status(out_dir: str | Path, *, json_output: bool = False) -> int:
         )
         if row.get("error"):
             line += f"  error: {row['error']}"
+        if row.get("stop_reason"):
+            line += f"  reason: {row['stop_reason']}"
         print(line, flush=True)
     return 0
 
