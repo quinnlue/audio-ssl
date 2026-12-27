@@ -199,6 +199,7 @@ class AudioDataSource(LocalAudioSource):
         row = source_summary(
             split,
             written_path=self.train,
+            written_filters=self.filters or [],
             positions=num_positions,
             total_positions=num_positions,
             # A pass trains every kept example once.
@@ -387,6 +388,7 @@ class MixtureDataSource(LocalAudioSource):
             row = source_summary(
                 split,
                 written_path=source.path,
+                written_filters=source.filters or [],
                 positions=positions,
                 total_positions=num_positions,
                 seconds=trained,

@@ -78,6 +78,7 @@ def source_summary(
     split: FilteredSplit,
     *,
     written_path: str,
+    written_filters: Sequence[str],
     positions: int | None,
     total_positions: int | None,
     seconds: float | None,
@@ -91,8 +92,8 @@ def source_summary(
         "kept": len(split.kept),
         "filtered": len(split.keys) - len(split.kept),
         "filters": [
-            {"path": report.path, "sha256": report.sha256, "extra_keys": report.extra_keys}
-            for report in split.filters
+            {"path": written, "sha256": report.sha256, "extra_keys": report.extra_keys}
+            for written, report in zip(written_filters, split.filters, strict=True)
         ],
         "positions": positions,
         "share_examples": None if not total_positions else positions / total_positions,
@@ -119,6 +120,7 @@ def format_summary(summary: dict) -> str:
         if source["passes"] is not None:
             line += f", {source['passes']:.2f} passes"
         for report in source["filters"]:
-            line += f"; {report['path']}: {report['extra_keys']} key(s) not in this source"
+            if report["extra_keys"]:
+                line += f"; {report['path']}: {report['extra_keys']} key(s) not in this source"
         lines.append(line)
     return "\n".join(lines)
