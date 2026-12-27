@@ -7,10 +7,17 @@ One installable library with two import packages:
 
 Imports stay separate (`import audiossl`, `import audiotrainer`). Modelling code does not depend on the trainer at import time; the trainer depends on `audiossl` at runtime.
 
+## Documentation
+
+Start at [docs/README.md](docs/README.md), which maps each task to a page: training from
+config files with `realssl`, models and pretrained weights, evals, your own data and
+objectives, and following runs from a script.
+
 ## Install
 
 ```bash
-cd real-ssl
+git clone https://github.com/quinnlue/audio-ssl.git
+cd audio-ssl
 uv sync
 ```
 
@@ -21,7 +28,8 @@ src/
   audiossl/
   audiotrainer/
 tests/          # audiossl + audiotrainer suites
-docs/
+docs/           # start at docs/README.md
+examples/       # sample run configs
 ```
 
 ## Supervised fine-tuning (SFT)
