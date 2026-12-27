@@ -35,6 +35,7 @@ from testkit.audio import encode, noise, write_tones
         ("WAV", "PCM_16", 8_000, {}),
         ("FLAC", "PCM_16", 44_100, {}),
         ("WAV", "FLOAT", 22_050, {}),
+        ("OGG", "VORBIS", 16_000, {}),
         ("OGG", "VORBIS", 48_000, {}),
         ("OGG", "OPUS", 48_000, {}),
         ("MP3", None, 16_000, {}),
