@@ -39,10 +39,8 @@ def compute_fingerprint(eval_obj: Any, spec: RunSpec) -> str:
     if not isinstance(value, str):
         raise TypeError(f"{type(eval_obj).__name__}.fingerprint() must return str, got {value!r}")
     if getattr(eval_obj, "resolve_data", False) and getattr(eval_obj, "data", None) is None:
-        data = spec.data.fingerprint()
-        if not isinstance(data, str) or not data:
-            raise ValueError(f"the run's data source has no fingerprint, got {data!r}")
-        value = f"{value}|run:{data}" if value else f"run:{data}"
+        data = f"run:{spec.data.fingerprint()}"
+        value = f"{value}|{data}" if value else data
     return value
 
 

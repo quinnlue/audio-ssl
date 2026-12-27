@@ -76,7 +76,11 @@ def _score(request: EvalRequest, job: dict[str, Any], spec: RunSpec, train_confi
     started = time.monotonic()
     try:
         if record["fingerprint"] is None:
-            record["fingerprint"] = compute_fingerprint(request.eval, spec)  # Shows the error.
+            try:
+                record["fingerprint"] = compute_fingerprint(request.eval, spec)  # Shows the error.
+            except NotImplementedError:
+                # A plugin data source used only by an eval never needed one before.
+                print("the eval's data has no fingerprint(), so this result is never reused")
         out_dir = step_folder(run_dir, request.name, checkpoint["optimizer_step"])
         _clear_outputs(out_dir)
         _reset_process(train_config)
