@@ -52,6 +52,7 @@ persistent_workers (bool, default false)
 ```text
 repo_id (str, required)
 private (bool, default true)
+timeout_seconds (float, default 300.0)
 ```
 
 Other objects named above are described in [logger.md](logger.md).
