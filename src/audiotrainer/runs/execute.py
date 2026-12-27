@@ -487,13 +487,20 @@ def inspect_run(
                 return RunPlan(Action.STALE, changes=changes, error=error + ". Use --accept-stale or a new name.")
             if not inputs["data_fingerprint"]:
                 return RunPlan(Action.STALE, changes=changes, error=error + ". The data fingerprint is unavailable.")
-            if inputs["init_checkpoint_sha256"] == "":
-                return RunPlan(Action.STALE, changes=changes, error=error + ". The init_from.checkpoint file is unreadable.")
 
     if request is not None and not can_resume_request:
         return RunPlan(Action.STOPPED, stop_request=request)
 
     action, error = _plan_action(spec, run_dir, status, retry_failed=retry_failed)
+    # Only a run that starts or resumes needs the initial weights.
+    if (
+        inputs is not None and inputs["init_checkpoint_sha256"] == ""
+        and action in {Action.START, Action.RESUME}
+    ):
+        return RunPlan(Action.STALE, changes=changes, error=(
+            f"{spec.init_from.source_label}: the init_from.checkpoint file is unreadable: "
+            f"{spec.init_from.checkpoint!r}. Restore it or use a new name."
+        ))
     if (
         changes and "data fingerprint" in changes and action == Action.RESUME
         and (run_dir / "checkpoints" / "last.pt").is_file()

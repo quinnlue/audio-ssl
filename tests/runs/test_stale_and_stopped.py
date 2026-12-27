@@ -498,3 +498,38 @@ def test_eval_aggregator_is_eval_only_in_either_plugin_order(tmp_path, first):
     records = load_plugins(entries, tmp_path)
     assert [record.eval_only for record in records] == [True, True]
     assert plugin_code_files(records, training_only=True) == ()
+
+
+def test_deleted_init_checkpoint_can_be_accepted_for_a_finished_run(tmp_path, monkeypatch):
+    cfg = write_config(tmp_path / "config.json", name="deleted", max_steps=4)
+    seed = tmp_path / "seed.pt"
+    model = AudioModel(load_run_spec(cfg).train.model)
+    torch.save({"model_state": model.state_dict()}, seed)
+    _update(cfg, init_from={"checkpoint": str(seed)})
+    out = tmp_path / "runs"
+    finished, interrupted = out / "deleted", tmp_path / "interrupted"
+    assert _run(cfg, finished)[1] == 0
+    hook = execute._InterruptCallback.on_optimizer_step
+
+    def interrupt(callback, state, ctx):
+        callback._stop.requested = True
+        hook(callback, state, ctx)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(execute._InterruptCallback, "on_optimizer_step", interrupt)
+        assert _run(cfg, interrupted)[1] == 4
+    saved = seed.read_bytes()
+    seed.unlink()
+    spec = load_run_spec(cfg)
+
+    assert inspect_run(spec, finished).changes == ("init_from.checkpoint",)
+    blocked = inspect_run(spec, interrupted, accept_stale=True)
+    assert blocked.action == Action.STALE and "unreadable" in blocked.error
+    assert plan_run(spec, finished, accept_stale=True) == Action.SKIP
+    assert main(["run", str(cfg), "--out", str(out), "--cpu", "--accept-stale"]) == 0
+    assert _read(finished / "status.json")["state"] == "completed"
+    # The acceptance holds, until the file comes back with other contents.
+    assert plan_run(spec, finished) == Action.SKIP
+    assert inspect_run(spec, finished).changes == ()
+    seed.write_bytes(saved + b"different")
+    assert plan_run(spec, finished) == Action.STALE

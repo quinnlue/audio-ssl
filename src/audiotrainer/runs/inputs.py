@@ -65,6 +65,8 @@ def input_changes(path: Path, current: dict[str, Any]) -> tuple[str, ...]:
     ]
     if not current["data_fingerprint"] or previous.get("data_fingerprint") != current["data_fingerprint"]:
         changes.append("data fingerprint")
-    if current["init_checkpoint_sha256"] == "" or previous.get("init_checkpoint_sha256") != current["init_checkpoint_sha256"]:
+    # "" means unreadable. It is only ever recorded when the operator accepts that,
+    # so it then matches; a run that needs the file is refused separately.
+    if previous.get("init_checkpoint_sha256") != current["init_checkpoint_sha256"]:
         changes.append("init_from.checkpoint")
     return tuple(changes)
