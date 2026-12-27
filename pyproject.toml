@@ -40,7 +40,7 @@ known-local-folder = ["harness", "testkit"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src", "tests"]
+pythonpath = ["src", "tests", "."]
 addopts = ["-ra", "--strict-markers", "--import-mode=importlib"]
 xfail_strict = true
 markers = [
