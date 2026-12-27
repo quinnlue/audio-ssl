@@ -357,9 +357,16 @@ class _FakeWandB:
 
     def __init__(self, step: int = 0) -> None:
         self.id, self.step, self.rows = "fake", step, {}
+        self.definitions = {}
 
-    def log(self, values: dict, step: int) -> None:
-        if step >= self.step:
+    def define_metric(self, name: str, step_metric=None) -> None:
+        self.definitions[name] = step_metric
+
+    def log(self, values: dict, step: int | None = None) -> None:
+        if step is None:
+            self.rows.setdefault(self.step, {}).update(values)
+            self.step += 1
+        elif step >= self.step:
             self.step = step
             self.rows.setdefault(step, {}).update(values)
 
@@ -385,27 +392,39 @@ def test_wandb_gets_eval_metrics_at_their_step(tmp_path: Path, monkeypatch) -> N
     _, code = execute_run(load_run_spec(config), tmp_path / "run", device="cpu")
     assert code == 0
     assert len(runs) == 1  # The eval process does not start one.
-    with_eval = [step for step, row in runs[0].rows.items() if "val/probe/accuracy" in row]
-    assert with_eval == [2, 4, 5]
-    assert all("train/loss" in row for row in runs[0].rows.values())
+    rows = runs[0].rows.values()
+    assert [row["val/optimizer_step"] for row in rows if "val/probe/accuracy" in row] == [2, 4, 5]
+    assert [row["train/optimizer_step"] for row in rows if "train/loss" in row] == [1, 2, 3, 4, 5]
+    assert runs[0].definitions["val/*"] == "val/optimizer_step"
 
 
-def test_wandb_keeps_an_eval_that_runs_after_a_resume() -> None:
+def test_wandb_keeps_an_eval_that_runs_after_a_resume(monkeypatch) -> None:
+    import wandb
+
     from audiossl.config import WandBConfig
     from audiotrainer import WandBLogger
     from testkit import configs as c
 
+    run = _FakeWandB(step=5)  # Step 4 was the last one before the stop.
+    monkeypatch.setattr(wandb, "init", lambda **options: run)
     logger = WandBLogger(config=WandBConfig(project="none"), train_config=c.training(c.mae_objective()))
-    logger._run = _FakeWandB(step=5)  # Step 4 was the last one before the stop.
-    state = SimpleNamespace(optimizer_step=4, last_produced_val_metrics={"val/probe/accuracy": 1.0})
+    state = SimpleNamespace(config_fingerprint="config", data_fingerprint="data")
+    logger.on_train_start(state)
+    state.optimizer_step = 4
+    state.last_produced_val_metrics = {"val/probe/accuracy": 0.5}
     logger.on_validation_end(state)
-    assert logger._run.rows == {5: {"val/probe/accuracy": 1.0}}
-    logger.on_validation_end(replace_state(state, 3))
-    assert logger._run.rows == {5: {"val/probe/accuracy": 1.0}}
-
-
-def replace_state(state: SimpleNamespace, step: int) -> SimpleNamespace:
-    return SimpleNamespace(**{**vars(state), "optimizer_step": step})
+    state.optimizer_step = 5
+    state.last_metrics = {"train/loss": 1.0}
+    logger.on_optimizer_step(state, None)
+    state.last_produced_val_metrics = {"val/probe/accuracy": 1.0}
+    logger.on_validation_end(state)
+    assert [
+        (row.get("val/optimizer_step"), row["val/probe/accuracy"])
+        for row in run.rows.values() if "val/probe/accuracy" in row
+    ] == [(4, 0.5), (5, 1.0)]
+    assert [
+        row["train/optimizer_step"] for row in run.rows.values() if "train/loss" in row
+    ] == [5]
 
 
 def test_eval_cache_checks_the_checkpoint_content_and_legacy_fingerprint(tmp_path: Path) -> None:

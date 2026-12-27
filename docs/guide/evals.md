@@ -412,7 +412,8 @@ grep -A2 '"metrics"' runs/tiny-mae/evals/clip_loss.json
   `last.pt`, waits for the eval process, and goes on. Weights, optimizer and random state are
   the same as without evals.
 - Those values go to `evals/<name>.steps.jsonl`, to W&B, and to `metrics.jsonl` as
-  `val/<name>/<metric>`. The result at the last step is also the final result.
+  `val/<name>/<metric>`. W&B plots validation against `val/optimizer_step`, including
+  evals completed after a resume. The result at the last step is also the final result.
 - Each step is scored once, also when the run is stopped or killed and then resumed.
 - To monitor `val/<name>/<metric>` with `save_best`, `run.evaluation` must be set too, so the
   data needs a validation split.
