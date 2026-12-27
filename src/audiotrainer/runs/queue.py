@@ -26,6 +26,7 @@ from audiotrainer.runs.execute import (
     check_publishable,
     inspect_run,
     stop_queued_run,
+    update_hub_settings,
 )
 from audiotrainer.runs.files import RunLock, write_json_atomic
 from audiotrainer.runs.inputs import INPUTS_FILENAME
@@ -836,6 +837,9 @@ def run_queue(
                     unpublishable.append(f"{config_path}: {exc}")
         if unpublishable:
             raise QueueInputError(unpublishable)
+        for spec in specs:
+            if plans[spec.name].action not in {Action.STALE, Action.INVALID, Action.BUSY}:
+                update_hub_settings(spec, out_dir / spec.name)
         refusals = {
             name: plan for name, plan in plans.items() if plan.action in {Action.STALE, Action.INVALID}
         }

@@ -11,7 +11,7 @@ import tempfile
 import time
 import traceback
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
@@ -791,6 +791,42 @@ def _write_config(spec: RunSpec, run_dir: Path) -> None:
     write_json_atomic(run_dir / "config.json", payload)
 
 
+def _hub_update(spec: RunSpec, run_dir: Path) -> dict[str, Any] | None:
+    """The run folder's config.json with today's ``run.hub``, or None if it has it.
+
+    ``realssl push`` reads these settings, so a run that became private must say so there.
+    Nothing else of the stored config changes.
+    """
+    try:
+        stored = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+        run = stored.get("run") or {}
+        hub = spec.run_config(run_dir).hub
+        wanted = None if hub is None else asdict(hub)
+        if run.get("hub") == wanted:
+            return None
+        return {**stored, "run": {**run, "hub": wanted}}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None  # No config yet, or one that is reported elsewhere.
+
+
+def _write_hub_update(spec: RunSpec, run_dir: Path) -> None:
+    """The caller holds the run lock."""
+    if (updated := _hub_update(spec, run_dir)) is not None:
+        write_json_atomic(run_dir / "config.json", updated)
+
+
+def update_hub_settings(spec: RunSpec, run_dir: Path) -> None:
+    """For a run that gets no worker. A run that is busy is left to its own worker."""
+    if _hub_update(spec, run_dir) is None:
+        return
+    lock = RunLock(run_dir)
+    if _acquire_run_lock(lock):
+        try:
+            _write_hub_update(spec, run_dir)
+        finally:
+            lock.release()
+
+
 def _checkpoint_rel_paths(run_dir: Path) -> dict[str, str]:
     filenames = {
         "last": "checkpoints/last.pt",
@@ -1075,9 +1111,10 @@ def execute_run(
         return None, WORKER_REFUSED_EXIT
     if plan.action == Action.BUSY:
         return None, 5
-    if plan.action == Action.SKIP and not plan.changes and plan.stop_request is None:
+    outdated = _hub_update(spec, run_dir) is not None  # Written below, under the lock.
+    if plan.action == Action.SKIP and not plan.changes and plan.stop_request is None and not outdated:
         return RunResult.load(run_dir), 0
-    if plan.action == Action.NEEDS_RETRY_FLAG:
+    if plan.action == Action.NEEDS_RETRY_FLAG and not outdated:
         status = _read_status(run_dir) or {}
         result = RunResult.load(run_dir) if (run_dir / "result.json").is_file() else None
         return result, 1 if status.get("state") == "failed" else 3
@@ -1119,6 +1156,7 @@ def execute_run(
             return None, WORKER_REFUSED_EXIT
         if action == Action.BUSY:
             return None, 5
+        _write_hub_update(spec, run_dir)
         if action == Action.NEEDS_RETRY_FLAG:
             prior = _read_status(run_dir) or {}
             loaded = RunResult.load(run_dir) if (run_dir / "result.json").is_file() else None
