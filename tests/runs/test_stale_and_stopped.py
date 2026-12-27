@@ -486,3 +486,15 @@ def test_stop_after_a_run_ended_leaves_it_alone(tmp_path, monkeypatch, ended):
         assert inspect_run(spec, run_dir, retry_failed=True).action == Action.STOPPED
         assert main(["run", str(cfg), "--out", str(out), "--cpu", "--retry-failed"]) == 0
         assert _read(run_dir / "status.json")["state"] == "stopped"
+
+
+@pytest.mark.parametrize("first", ["helper", "aggregate"])
+def test_eval_aggregator_is_eval_only_in_either_plugin_order(tmp_path, first):
+    helper = _score_plugin(tmp_path / f"issue14_ev_{first}.py")
+    helper.write_text(helper.read_text().replace("controlled_stop_score", f"issue14_ev_{first}"))
+    aggregate = tmp_path / f"issue14_ev_all_{first}.py"
+    aggregate.write_text(f"import {helper.stem}\n")
+    entries = [helper.name, aggregate.name] if first == "helper" else [aggregate.name, helper.name]
+    records = load_plugins(entries, tmp_path)
+    assert [record.eval_only for record in records] == [True, True]
+    assert plugin_code_files(records, training_only=True) == ()

@@ -271,11 +271,13 @@ def _record_for_path(
     cached = next(
         (record for record in _LOADED_RECORDS.values() if record.path == str(resolved)), None,
     )
-    has_evals = bool(registered.evals)
-    if already_imported:
-        has_evals = cached.eval_only if cached is not None else any(
-            _module_path(cls.__module__) == resolved for cls in EVALS.values()
-        )
+    # An entry whose evals another plugin already imported registers nothing new,
+    # so also ask the registry. The answer must not depend on the plugins order.
+    has_evals = bool(registered.evals) or any(
+        _module_path(cls.__module__) in sources for cls in EVALS.values()
+    )
+    if already_imported and cached is not None:
+        has_evals = cached.eval_only
     eval_only = has_evals and not registered.training and not has_local_training
     return PluginRecord(
         path=str(resolved), sha256=hashlib.sha256(resolved.read_bytes()).hexdigest(),
