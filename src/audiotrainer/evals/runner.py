@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import json
+from collections.abc import Callable
 import logging
 import os
 import time
@@ -253,6 +254,7 @@ def run_evals_on_folder(
     smoke: bool = False,
     spec: RunSpec | None = None,
     status: dict[str, Any] | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Run ``requests`` against one run folder, one model at a time.
 
@@ -289,6 +291,8 @@ def run_evals_on_folder(
             pass
 
     for request in requests:
+        if should_stop is not None and should_stop():
+            break
         if status is not None:
             status["current_eval"] = request.name
             status["updated_at"] = _utc_now()
