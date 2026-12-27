@@ -128,8 +128,9 @@ def _fields_schema(
         if non_null and _is_union(annotation):
             annotation = Union[tuple(arg for arg in get_args(annotation) if arg is not NoneType)]
         entry = {"type": _annotation_schema(annotation, definitions)}
-        if get_origin(annotation) is Literal:
-            entry["choices"] = _json_safe_tree(get_args(annotation))
+        choices = get_args(annotation) if get_origin(annotation) is Literal else field.metadata.get("choices")
+        if choices is not None:
+            entry["choices"] = _json_safe_tree(choices)
         variants = _variant_definitions(annotation, definitions)
         if variants and (_is_union(annotation) or len(variants) > 1):
             entry["variants"] = variants

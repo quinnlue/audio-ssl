@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar
 
@@ -15,6 +15,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from audiossl.config import BatchConfig
+from audiossl.config.config import REQUIRED_NON_NULL
 from audiossl.config.run import LoaderConfig
 from audiossl.data.dataset import (
     AudioDataset,
@@ -261,7 +262,9 @@ class MixtureDataSource(LocalAudioSource):
     sample_rate: int
     crop_seconds: float
     # Required. It has a default only so that leaving it out names the allowed values.
-    weight_unit: str | None = None
+    weight_unit: str | None = field(
+        default=None, metadata={REQUIRED_NON_NULL: True, "choices": WEIGHT_UNITS}
+    )
     seed: int = 0
     val: str | None = None
     resolved_sources: list[str | None] | None = None

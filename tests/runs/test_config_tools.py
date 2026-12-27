@@ -651,3 +651,9 @@ def test_check_reports_separate_errors_at_full_eval_paths(payload, tmp_path, cap
         assert sum(error.startswith(f"{path}: {field}") for error in errors) == 1, errors
     assert len(errors) == 4
     assert any("'bad'" in error and "examples" in error and "seconds" in error for error in errors)
+
+
+def test_schema_requires_mixture_weight_unit_with_choices(capsys):
+    assert main(["schema", "data", "mixture", "--json"]) == 0
+    field = json.loads(capsys.readouterr().out)["fields"]["weight_unit"]
+    assert field == {"type": "str", "choices": ["examples", "seconds"], "required": True}
