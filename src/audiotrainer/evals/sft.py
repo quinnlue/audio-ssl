@@ -24,7 +24,9 @@ def _count_classes(source: Any, loader: Any) -> int | None:
     if type(count) is int:
         return count
     dataset = loader.dataset
-    names = getattr(getattr(dataset, "manifest", None), "label_names", None)
+    names = getattr(dataset, "label_names", None) or getattr(
+        getattr(dataset, "manifest", None), "label_names", None
+    )
     if names:
         return len(names)
     rows = getattr(dataset, "rows", None)

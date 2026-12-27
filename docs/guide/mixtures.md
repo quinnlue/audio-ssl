@@ -1,12 +1,12 @@
 # Filtering and mixing datasets
 
 Drop examples with filter files, or train on a weighted mixture of datasets, all from the run
-config, and see exactly what was trained on. The datasets are splits in the
+config, and inspect the planned training data. The datasets are splits in the
 [standard audio form](data.md).
 
 1. Write a filter file: `key` and `keep` for every example.
 2. Point `data` at it: `"filters"` on the `audio` source, or `"type": "mixture"`.
-3. `realssl data mix CONFIG` shows what will be trained on, without training.
+3. `realssl data mix CONFIG` prints the data plan without training.
 
 ## Filter files
 
@@ -60,6 +60,9 @@ different mixes when clip lengths differ, so there is no default.
 A mixture requires `train.trainer.loop.max_steps`. Its order replaces shuffling, so
 `batch.shuffle` and `batch.drop_last` do nothing to a mixture run.
 
+Without the run preparation hook, a train loader makes one pass over the kept rows, with
+the usual batch settings. Set `batch.drop_last: false` to include the last partial batch.
+
 ### The order
 
 Each source is walked in its own shuffled order, without replacement, and reshuffled after
@@ -86,28 +89,31 @@ run's identity, so it refuses a larger one in the same run folder. The `Trainer`
 allow it: call `data.prepare_run(folder, num_positions=..., resume=True)` and then
 `build_trainer(..., resume_from=...)`.
 
-## Seeing what is trained on
+## Inspecting the data plan
 
 A run with a mixture, or with filters, writes `<run>/data/summary.json`, and
-`realssl data mix CONFIG [--json]` prints the same without training. Per source:
+`realssl data mix CONFIG [--json]` prints the same before training. The JSON field
+`"counts": "planned"` describes the position, duration, share, and pass counts. Per source:
 
 | Field | Meaning |
 |---|---|
 | `examples`, `kept`, `filtered` | Rows of the split, and how many the filters leave and drop |
 | `filters` | Each filter's `path`, `sha256` and `extra_keys`, the keys this split does not have |
-| `positions`, `seconds` | Examples and seconds of audio this source gives the run |
-| `share_examples`, `share_seconds` | Its part of each |
-| `passes` | How often its kept rows are walked: 2.5 is two passes and a half |
+| `positions`, `seconds` | Planned examples and cropped seconds of audio from the source |
+| `share_examples`, `share_seconds` | The source’s share of the planned examples and seconds |
+| `passes` | Planned positions divided by the number of kept rows |
 
-For a filtered `audio` source these numbers are what `max_steps` asks for, and are `null`
-when the run is bounded by `max_epochs` instead.
+The plan assumes that every optimizer step succeeds. When training skips a step, it can
+read beyond the plan to reach `max_steps`. For a filtered `audio` source, the plan uses the
+ordinary sampler, including partial batches, gradient accumulation, and the configured
+`max_steps` or `max_epochs` limits.
 
 ## Good to know
 
 - The run's data fingerprint covers the recipe, the content hash of each split, the hash of
-  each filter file and the seed, not the index or `max_steps`. So after editing a filter file
-  a run cannot be resumed on it.
-- `linear_probe` on the run's own data makes one pass over the kept rows of every source.
+  each filter file, mixture label names and the seed. The index is bound to the fingerprint.
+  After editing a filter file, start a new run or restore the original file.
+- `linear_probe` on the run's own data uses the loader without the run preparation hook.
 - Labels are used only if every source has a `label` column with the same `label_names`.
   Otherwise batches carry none, and an `sft` objective is refused.
 - Filter paths, like data paths, are read from the config file's folder.
@@ -208,7 +214,7 @@ A run that trains on 70% field and 30% studio audio, by seconds:
 }
 ```
 
-To see the keys a run trained on, in order:
+To see the planned keys in order:
 
 <!-- file: first_keys.py -->
 ```python
@@ -220,7 +226,7 @@ from datasets import load_from_disk
 summary = json.load(open("runs/audio-mix/data/summary.json"))
 index = np.load("runs/audio-mix/data/index.npy", mmap_mode="r")
 keys = [load_from_disk(source["path"])["key"] for source in summary["sources"]]
-print(len(index), "positions")
+print(len(index), "planned positions")
 print(*(keys[source][row] for source, row in index[:6].tolist()))
 ```
 
@@ -239,12 +245,12 @@ python first_keys.py
 
 <!-- output -->
 ```text
-mixture: 80 positions, weights in seconds, seed 0
+mixture: 80 planned positions, weights in seconds, seed 0
 data/field: 17 kept, 7 filtered, weight 0.7, 53.75% of examples, 69.92% of seconds, 2.53 passes
 data/studio: 35 kept, 5 filtered, weight 0.3, 46.25% of examples, 30.08% of seconds, 1.06 passes
 audio-mix: ok  params=...
 audio-mix: completed
-80 positions
+80 planned positions
 field/... studio/...
 ```
 

@@ -32,6 +32,7 @@ from audiossl.runtime import configure_runtime
 from audiotrainer.build import build_trainer
 from audiotrainer.callbacks import Callback, Checkpoint
 from audiotrainer.data import run_positions
+from audiotrainer.callbacks.checkpoint import _atomic_save
 from audiotrainer.evals.launch import clear_work_folders
 from audiotrainer.fingerprint import config_fingerprint
 from audiotrainer.runs.ddp import (
@@ -49,6 +50,7 @@ from audiotrainer.runs.files import (
     truncate_metrics,
     write_attempt_record,
     write_json_atomic,
+    write_text_atomic,
 )
 from audiotrainer.runs.inputs import (
     INPUTS_FILENAME,
@@ -208,8 +210,7 @@ def _completed_eval_result_exists(run_dir: Path, name: str) -> bool:
 def _eval_results_missing(spec: RunSpec, run_dir: Path) -> bool:
     if not spec.evals:
         return False
-    from audiotrainer.evals.records import stored_record
-    from audiotrainer.evals.runner import checkpoint_meta, resolve_checkpoint
+    from audiotrainer.evals.runner import checkpoint_meta, resolve_checkpoint, stored_record
 
     ckpt = resolve_checkpoint(run_dir, "last")
     try:
@@ -824,12 +825,24 @@ def _release_trainer_for_evals(
     trainer.callbacks.clear()
 
 
-def _in_training_evals(spec: RunSpec, run_dir: Path, device: torch.device) -> list[Callback]:
+def _in_training_evals(
+    spec: RunSpec, run_dir: Path, device: torch.device, *, retry_failed: bool,
+) -> list[Callback]:
     if all(request.every_n_steps is None for request in spec.evals):
         return []
     from audiotrainer.evals.callback import InTrainingEvals
 
-    return [InTrainingEvals(spec.evals, spec=spec, run_dir=run_dir, device=device)]
+    return [InTrainingEvals(
+        spec.evals, spec=spec, run_dir=run_dir, device=device, retry_failed=retry_failed,
+    )]
+
+
+def _final_training_evals(trainer: Any) -> dict[str, Any]:
+    from audiotrainer.evals.callback import InTrainingEvals
+
+    return next(
+        (cb.final_summaries for cb in trainer.callbacks if isinstance(cb, InTrainingEvals)), {},
+    )
 
 
 def _bind_callbacks(
@@ -853,6 +866,74 @@ def _bind_callbacks(
     return checkpoint_cb
 
 
+def _reconcile_final_eval_metrics(
+    run_dir: Path, result: RunResult, spec: RunSpec, names: set[str], scored: dict[str, Any],
+) -> RunResult:
+    """Apply final periodic evals scored after the trainer closed its log."""
+    names &= scored.keys()
+    last = run_dir / "checkpoints" / "last.pt"
+    if not names or not last.is_file():
+        return result
+    payload = torch.load(last, map_location="cpu", weights_only=False)
+    step = payload["optimizer_step"]
+    if step != result.optimizer_steps:
+        return result
+
+    prefixes = tuple(f"val/{name}/" for name in names)
+    produced = {
+        f"val/{name}/{key}": value
+        for name in names for key, value in scored[name].get("metrics", {}).items()
+    }
+    path = run_dir / "metrics.jsonl"
+    previous = path.read_text(encoding="utf-8") if path.is_file() else ""
+    lines = []
+    for line in previous.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue  # A partial line left by a crash.
+        if row.get("event") == "validation" and row.get("optimizer_step") == step:
+            remaining = {key: value for key, value in row.items() if not key.startswith(prefixes)}
+            if remaining != row:
+                if any(key.startswith("val/") for key in remaining):
+                    lines.append(json.dumps(remaining, sort_keys=True))
+                continue
+        lines.append(line)
+    if produced:
+        lines.append(json.dumps({
+            "event": "validation", "epoch": payload["epoch"], "optimizer_step": step, **produced,
+        }, sort_keys=True))
+    text = "".join(f"{line}\n" for line in lines)
+    if text != previous:
+        write_text_atomic(path, text)
+
+    final_metrics = {
+        key: value for key, value in result.final_val_metrics.items() if not key.startswith(prefixes)
+    }
+    final_metrics.update(produced)
+    best = result.best
+    config = spec.run_config(run_dir).checkpoint
+    value = produced.get(config.monitor)
+    if config.save_best and value is not None:
+        current = best if best and best["metric"] == config.monitor else None
+        best_path = last.with_name("best.pt")
+        candidate = {"metric": config.monitor, "value": value, "optimizer_step": step}
+        if (
+            current is None or current["optimizer_step"] == step
+            or (value < current["value"] if config.mode == "min" else value > current["value"])
+        ):
+            if candidate != current or not best_path.is_file():
+                # Preserve the checkpoint's optimizer, scaler, RNG and epoch cursor.
+                payload["last_val_metrics"] = final_metrics
+                payload["best_metric"] = value
+                payload["best_optimizer_step"] = step
+                _atomic_save(payload, best_path)
+            best = candidate
+    return replace(
+        result, final_val_metrics=final_metrics, best=best, checkpoints=_checkpoint_rel_paths(run_dir),
+    )
+
+
 def run_eval_stage(
     spec: RunSpec,
     run_dir: Path,
@@ -861,6 +942,7 @@ def run_eval_stage(
     device: str | torch.device | None = None,
     stop_requested: Callable[[], bool] = lambda: False,
     retry_failed: bool = False,
+    training_action: bool = False,
 ) -> RunResult:
     """Run the evals that have no result for the final checkpoint yet.
 
@@ -882,18 +964,25 @@ def run_eval_stage(
         status["updated_at"] = _utc_now()
         write_json_atomic(run_dir / "status.json", status)
 
-    show(None)
-    summaries, done = run_evals_on_folder(
-        run_dir,
-        spec.evals,
-        device=device if device is not None else spec.train.model.runtime.device,
-        checkpoint="last",
-        spec=spec,
-        reuse_failed=not retry_failed,
-        log_steps=True,
-        on_status=show,
-        should_stop=lambda: stop_requested() or read_stop_request(run_dir) is not None,
-    )
+    summaries = dict(result.evals) if training_action else {}
+    pending = [request for request in spec.evals if request.name not in summaries]
+    done = True
+    if pending:
+        show(None)
+        scored, done = run_evals_on_folder(
+            run_dir,
+            pending,
+            device=device if device is not None else spec.train.model.runtime.device,
+            checkpoint="last",
+            spec=spec,
+            reuse_failed=not retry_failed,
+            log_steps=True,
+            on_status=show,
+            should_stop=lambda: stop_requested() or read_stop_request(run_dir) is not None,
+        )
+        summaries.update(scored)
+        periodic = {request.name for request in pending if request.every_n_steps is not None}
+        result = _reconcile_final_eval_metrics(run_dir, result, spec, periodic, scored)
     evals = {**result.evals, **summaries}
     if read_stop_request(run_dir) is not None:
         return replace(result, state="stopped", evals=evals)
@@ -1096,9 +1185,8 @@ def execute_run(
             interrupt_cb = _InterruptCallback(stop, run_dir)
             interrupt_cb.check_startup()
             status_cb = _StatusCallback(run_dir, status)
-            spec.data.prepare_run(
-                run_dir,
-                num_positions=run_positions(train_config, spec.devices),
+            spec.data.prepare_training_run(
+                run_dir, train_config, spec.devices,
                 resume=resume_from is not None,
             )
             if spec.devices > 1:
@@ -1163,7 +1251,7 @@ def execute_run(
                         extra_callbacks=[
                             status_cb,
                             interrupt_cb,
-                            *_in_training_evals(spec, run_dir, device_obj),
+                            *_in_training_evals(spec, run_dir, device_obj, retry_failed=retry_failed),
                         ],
                     )
                 finally:
@@ -1205,6 +1293,7 @@ def execute_run(
                     progress=trainer.state,
                     train_seconds=status_cb.training_seconds,
                 )
+                result = replace(result, evals=_final_training_evals(trainer))
                 write_json_atomic(run_dir / "result.json", result.to_json())
                 status["state"] = "evaluating"
                 status["optimizer_step"] = trainer.state.optimizer_step
@@ -1249,7 +1338,7 @@ def execute_run(
 
         final = run_eval_stage(
             spec, run_dir, result, device=device_obj, stop_requested=lambda: stop.requested,
-            retry_failed=retry_failed,
+            retry_failed=retry_failed, training_action=training_action,
         )
         if (request := read_stop_request(run_dir)) is not None:
             return _persist_stopped(spec, run_dir, request, status=status, result=final), 0
@@ -1345,7 +1434,6 @@ def _execute_ddp_rank(
 ) -> tuple[RunResult | None, int]:
     """Train on one DDP rank. The parent worker owns the lock, evals, and CLI status."""
 
-    del retry_failed
     _assert_identity(spec, run_dir)
     device_obj = rank_device(device)
     init_rank_process_group(device_obj)
@@ -1380,7 +1468,7 @@ def _execute_ddp_rank(
             extra_callbacks=[
                 status_cb,
                 interrupt_cb,
-                *_in_training_evals(spec, run_dir, device_obj),
+                *_in_training_evals(spec, run_dir, device_obj, retry_failed=retry_failed),
             ],
         )
         _bind_callbacks(trainer, interrupt_cb, status_cb)
@@ -1410,6 +1498,7 @@ def _execute_ddp_rank(
                 progress=trainer.state,
                 train_seconds=status_cb.training_seconds,
             )
+            result = replace(result, evals=_final_training_evals(trainer))
             write_json_atomic(run_dir / "result.json", result.to_json())
             status["state"] = "evaluating"
             status["optimizer_step"] = trainer.state.optimizer_step

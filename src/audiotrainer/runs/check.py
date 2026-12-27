@@ -143,7 +143,7 @@ def execute_worker_smoke(
 
     selected = torch.device(device)
     assert_devices_available(spec.devices, selected)
-    spec.data.prepare_run(run_dir, num_positions=run_positions(spec.train, spec.devices))
+    spec.data.prepare_training_run(run_dir, spec.train, spec.devices)
     stop = _StopController()
     stop.install()
     try:
@@ -192,7 +192,7 @@ def execute_smoke(
     if is_torchrun_rank():
         spec.data.use_run(run_dir, num_positions=num_positions)
     else:
-        spec.data.prepare_run(run_dir, num_positions=num_positions)
+        spec.data.prepare_training_run(run_dir, train_config, spec.devices)
 
     timer = _StepTimer()
     stopper = _StopAfterSteps(steps)

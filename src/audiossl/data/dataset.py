@@ -155,6 +155,11 @@ class MixtureDataset(Dataset):
         self.audio_sample_rate = self.sources[0].audio_sample_rate
         self.ends = np.cumsum([len(source) for source in self.sources])
 
+    @property
+    def label_names(self) -> tuple[str, ...]:
+        """The common class names, when batches expose labels."""
+        return self.sources[0].manifest.label_names if self.labels else ()
+
     def __len__(self) -> int:
         return int(self.ends[-1])
 

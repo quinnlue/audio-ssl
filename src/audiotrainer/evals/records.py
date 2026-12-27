@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import traceback
+from collections.abc import Callable
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,7 +15,7 @@ from typing import Any
 from audiotrainer.evals.rng import isolate_random_state
 from audiotrainer.evals.source import eval_source_record
 from audiotrainer.provenance import git_state
-from audiotrainer.runs.files import write_json_atomic
+from audiotrainer.runs.files import write_json_atomic, write_text_atomic
 from audiotrainer.runs.spec import EvalRequest, RunSpec, resolved_eval_params
 
 SCHEMA_VERSION = 1
@@ -53,14 +54,14 @@ def eval_fingerprint(eval_obj: Any, spec: RunSpec) -> str | None:
         return None
 
 
-def describe(request: EvalRequest, spec: RunSpec) -> dict[str, Any]:
+def describe(request: EvalRequest, fingerprint: str | None = None) -> dict[str, Any]:
     """Everything apart from the checkpoint that decides an eval's result."""
     return {
         "type": getattr(type(request.eval), "type_name", type(request.eval).__name__),
         "params": eval_params(request.eval),
         "weights": request.weights,
         "source": eval_source_record(request.eval),
-        "fingerprint": eval_fingerprint(request.eval, spec),
+        "fingerprint": fingerprint,
     }
 
 
@@ -82,13 +83,13 @@ def result_key(description: dict[str, Any], *, legacy: bool = False) -> str:
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
-def new_record(request: EvalRequest, checkpoint: dict[str, Any], spec: RunSpec) -> dict[str, Any]:
+def new_record(request: EvalRequest, checkpoint: dict[str, Any]) -> dict[str, Any]:
     """The content of ``evals/<name>.json`` for an eval that has no result yet."""
     git = git_state()
     return {
         "schema_version": SCHEMA_VERSION,
         "name": request.name,
-        **describe(request, spec),
+        **describe(request),
         "state": "failed",
         "metrics": {},
         "checkpoint": checkpoint,
@@ -119,14 +120,13 @@ def stored_record(
     run_dir: Path,
     request: EvalRequest,
     checkpoint: dict[str, Any],
-    spec: RunSpec,
+    fingerprint: Callable[[], str | None],
     *,
     reuse_failed: bool = False,
 ) -> dict[str, Any] | None:
     """The stored result, if it is still the result of this eval on this checkpoint.
 
-    A record from before fingerprints and helper hashes lacks those fields, and is
-    judged by the fields it has.
+    Legacy records without checkpoint hashes can only match an empty fingerprint.
     """
     try:
         record = json.loads(result_path(run_dir, request.name).read_text(encoding="utf-8"))
@@ -136,7 +136,10 @@ def stored_record(
         return None
     if record.get("state") != "completed" and not (reuse_failed and record.get("state") == "failed"):
         return None
-    if record.get("checkpoint") != checkpoint or record.get("weights") != request.weights:
+    saved_checkpoint = record.get("checkpoint")
+    legacy = isinstance(saved_checkpoint, dict) and "sha256" not in saved_checkpoint
+    expected = {key: value for key, value in checkpoint.items() if not legacy or key != "sha256"}
+    if saved_checkpoint != expected or record.get("weights") != request.weights:
         return None
     params = eval_params(request.eval)
     stored_params = record.get("params")
@@ -145,7 +148,7 @@ def stored_record(
         type_name = getattr(cls, "type_name", cls.__name__)
         if _comparison_params(type_name, stored_params) != _comparison_params(type_name, params):
             return None
-    current = describe(request, spec)
+    current = describe(request)
     source = record.get("source") or {}
     if (
         record.get("type") != current["type"]
@@ -153,9 +156,12 @@ def stored_record(
         or source.get("code", current["source"]["code"]) != current["source"]["code"]
     ):
         return None
-    if "fingerprint" in record and record["fingerprint"] != current["fingerprint"]:
+    value = fingerprint()
+    if (legacy or "fingerprint" not in record) and value != "":
         return None
-    if current["fingerprint"] is None and record["state"] == "completed":
+    if "fingerprint" in record and record["fingerprint"] != value:
+        return None
+    if value is None and record["state"] == "completed":
         return None
     return record
 
@@ -186,13 +192,17 @@ def steps_path(run_dir: Path, name: str) -> Path:
 
 
 def step_row(record: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "optimizer_step": record["checkpoint"]["optimizer_step"],
+    checkpoint = record["checkpoint"]
+    row = {
+        "optimizer_step": checkpoint["optimizer_step"],
         "state": record["state"],
         "metrics": record["metrics"],
         "error": record["error"],
         "result_key": result_key(record),
     }
+    if "sha256" in checkpoint:
+        row["checkpoint_sha256"] = checkpoint["sha256"]
+    return row
 
 
 def read_step_row(run_dir: Path, name: str, step: int) -> dict[str, Any] | None:
@@ -214,22 +224,18 @@ def read_step_row(run_dir: Path, name: str, step: int) -> dict[str, Any] | None:
 def write_step_row(run_dir: Path, name: str, row: dict[str, Any]) -> None:
     """Add ``row`` to the step log. It replaces a line for the same step."""
     path = steps_path(run_dir, name)
-    path.parent.mkdir(parents=True, exist_ok=True)
     lines: list[str] = []
-    if path.exists():
-        for line in path.read_text(encoding="utf-8").splitlines():
-            try:
-                if json.loads(line).get("optimizer_step") != row["optimizer_step"]:
-                    lines.append(line)
-            except (ValueError, AttributeError):
-                continue  # A line cut short by a crash.
+    previous = path.read_text(encoding="utf-8") if path.exists() else ""
+    for line in previous.splitlines():
+        try:
+            if json.loads(line).get("optimizer_step") != row["optimizer_step"]:
+                lines.append(line)
+        except (ValueError, AttributeError):
+            continue  # A line cut short by a crash.
     lines.append(json.dumps(row, sort_keys=True, default=str))
-    temporary = path.with_name(path.name + ".tmp")
-    with temporary.open("w", encoding="utf-8") as stream:
-        stream.write("\n".join(lines) + "\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    text = "\n".join(lines) + "\n"
+    if text != previous:
+        write_text_atomic(path, text)
 
 
 __all__ = [
