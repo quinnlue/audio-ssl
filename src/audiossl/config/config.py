@@ -20,6 +20,9 @@ from .capabilities import (
 )
 
 
+REQUIRED_NON_NULL = "required_non_null"
+
+
 @dataclass(kw_only=True, frozen=True)
 class RuntimeConfig:
     """Device, RNG, and tensor dtype settings applied when building a model.
@@ -691,7 +694,7 @@ class HuBERTTeacherConfig:
 
     type: Literal["pretrained_hubert_kmeans"] = "pretrained_hubert_kmeans"
     encoder_id: str = "facebook/hubert-base-ls960"
-    encoder_revision: str | None = None
+    encoder_revision: str | None = field(default=None, metadata={REQUIRED_NON_NULL: True})
     feature_layer: int = 9
     num_codes: int = 500
     target_sample_rate: int = 16000

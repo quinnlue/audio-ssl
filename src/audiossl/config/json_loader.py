@@ -171,7 +171,7 @@ def _build_value(
     if is_dataclass(annotation):
         cls = cast(type, annotation)
         if isinstance(value, Mapping) and "type" in value:
-            choices = config_choices((cls,), exact_categories=True)
+            choices = config_discriminators(annotation)
             if choices:
                 cls = _discriminated_class(choices, value["type"], path)
         return _build_dataclass(cls, value, path, strict_scalars=strict_scalars)
@@ -253,7 +253,8 @@ def _build_dataclass(cls: type, data: Any, path: str, *, strict_scalars: bool = 
         raise TypeError(f"{path} must be mapping, got {data!r}")
 
     errors = _BuildErrors()
-    field_names = {field.name for field in fields(cls)}
+    constructor_fields = [field for field in fields(cls) if field.init]
+    field_names = {field.name for field in constructor_fields}
     for extra in sorted(set(data) - field_names, key=str):
         matches = get_close_matches(str(extra), sorted(field_names), n=1, cutoff=0.6)
         hint = f"; did you mean {matches[0]!r}?" if strict_scalars and matches else ""
@@ -264,11 +265,11 @@ def _build_dataclass(cls: type, data: Any, path: str, *, strict_scalars: bool = 
 
     hints = get_type_hints(cls)
     kwargs = {}
-    for field in fields(cls):
+    for field in constructor_fields:
         field_path = f"{path}.{field.name}"
         annotation = hints[field.name]
         if field.name not in data:
-            if field.init and field.default is MISSING and field.default_factory is MISSING:
+            if field.default is MISSING and field.default_factory is MISSING:
                 errors.errors.append(TypeError(
                     f"{field_path} is required, got <missing>; expected {annotation_label(annotation)}"
                 ))
@@ -293,7 +294,7 @@ def annotation_label(annotation: Any) -> str:
         return "one of " + repr(list(args))
     if _is_union(annotation):
         classes = tuple(arg for arg in args if is_dataclass(arg))
-        choices = config_choices(classes)
+        choices = config_discriminators(annotation)
         if classes and choices:
             label = f"an object with type in {sorted(choices, key=str)}"
             return label + " or null" if NoneType in args else label
@@ -321,7 +322,7 @@ def _build_union(
             return value
         if not isinstance(value, Mapping):
             raise TypeError(f"{path} must be {annotation_label(annotation)}, got {value!r}")
-        choices = config_choices(dataclass_args)
+        choices = config_discriminators(annotation)
         if len(dataclass_args) == 1 and not choices:
             return _build_dataclass(
                 dataclass_args[0], value, path, strict_scalars=strict_scalars
@@ -346,6 +347,21 @@ def _build_union(
             f"{path} must be {annotation_label(annotation)}, got {value!r}"
         ) from last_error
     return value
+
+
+def config_discriminators(annotation: Any) -> dict[Any, type]:
+    """Return the registered and built-in discriminators the loader accepts."""
+    if is_dataclass(annotation):
+        return config_choices((annotation,), exact_categories=True)
+    if _is_union(annotation):
+        candidates = tuple(arg for arg in get_args(annotation) if is_dataclass(arg))
+        return config_choices(candidates)
+    return {}
+
+
+def requires_discriminator(annotation: Any, cls: type) -> bool:
+    """A variant requires a type when it cannot be inferred from the field."""
+    return cls is not annotation and bool(config_discriminators(annotation))
 
 
 def _discriminated_class(choices: dict[Any, type], value: Any, path: str) -> type:

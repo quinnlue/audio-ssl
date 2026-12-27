@@ -9,11 +9,18 @@ from collections.abc import Sequence
 from contextlib import redirect_stdout
 from dataclasses import MISSING, fields, is_dataclass
 from pathlib import Path
-from typing import Any, Literal, get_args, get_origin, get_type_hints
+from types import NoneType
+from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
 from audiossl.config import AudioSSLTrainingConfig
-from audiossl.config.json_loader import _is_union, annotation_label
-from audiossl.config.registry import CONFIG_CATEGORIES, config_choices, config_types
+from audiossl.config.config import REQUIRED_NON_NULL
+from audiossl.config.json_loader import (
+    _is_union,
+    annotation_label,
+    config_discriminators,
+    requires_discriminator,
+)
+from audiossl.config.registry import CONFIG_CATEGORIES, config_types
 from audiossl.config.run import CheckpointConfig, RunConfig
 from audiossl.presets.registry import get_config
 from audiotrainer.plugins import DATA_SOURCES, EVALS, load_plugins
@@ -72,17 +79,16 @@ def config_schema(
 
     cls = types[type_name]
     definitions: dict[str, Any] = {}
-    members = _fields_schema(cls, definitions)
+    member_requires_type = category in CONFIG_CATEGORIES and requires_discriminator(
+        CONFIG_CATEGORIES[category], cls
+    )
+    members = _fields_schema(cls, definitions, require_type=member_requires_type)
     if category in {"data", "eval"}:
         members = {"type": {"type": "str", "choices": [type_name], "required": True}, **members}
     if category == "eval":
         wrapper_fields = _fields_schema(EvalRequest, definitions, exclude=frozenset({"eval"}))
         wrapper_fields["name"].update(required=False, default=type_name)
         members.update(wrapper_fields)
-    if category in CONFIG_CATEGORIES:
-        # A direct dataclass field can use its constructor's type default.
-        if _is_union(CONFIG_CATEGORIES[category]):
-            members["type"]["required"] = True
     return {
         "category": category,
         "type": type_name,
@@ -99,7 +105,11 @@ def _description(cls: type) -> str:
 
 
 def _fields_schema(
-    cls: type, definitions: dict[str, Any], *, exclude: frozenset[str] = frozenset()
+    cls: type,
+    definitions: dict[str, Any],
+    *,
+    exclude: frozenset[str] = frozenset(),
+    require_type: bool = False,
 ) -> dict[str, Any]:
     hints = get_type_hints(cls)
     run_defaults = _resolved_run({}) if cls is RunConfig else None
@@ -112,15 +122,21 @@ def _fields_schema(
         if not field.init or field.name in exclude:
             continue
         annotation = hints[field.name]
+        non_null = field.metadata.get(REQUIRED_NON_NULL, False)
+        if non_null and _is_union(annotation):
+            annotation = Union[tuple(arg for arg in get_args(annotation) if arg is not NoneType)]
         entry = {"type": _annotation_schema(annotation, definitions)}
         if get_origin(annotation) is Literal:
             entry["choices"] = _json_safe_tree(get_args(annotation))
-        if _is_union(annotation):
-            variants = _union_variants(annotation)
-            if variants:
-                entry["variants"] = {str(name): variant.__name__ for name, variant in variants.items()}
+        variants = _variant_definitions(annotation, definitions)
+        if variants and (_is_union(annotation) or len(variants) > 1):
+            entry["variants"] = variants
 
-        required = field.default is MISSING and field.default_factory is MISSING
+        required = (
+            non_null
+            or (field.name == "type" and require_type)
+            or (field.default is MISSING and field.default_factory is MISSING)
+        )
         entry["required"] = required
         if run_defaults is not None:
             entry["default"] = run_defaults[field.name]
@@ -134,19 +150,15 @@ def _fields_schema(
 def _annotation_schema(annotation: Any, definitions: dict[str, Any]) -> str:
     args = get_args(annotation)
     if _is_union(annotation):
-        variants = _union_variants(annotation)
-        for option in (*args, *variants.values()):
-            _annotation_schema(option, definitions)
+        if not config_discriminators(annotation):
+            return " or ".join(_annotation_schema(arg, definitions) for arg in args)
+        _variant_definitions(annotation, definitions)
         return annotation_label(annotation)
     if is_dataclass(annotation):
-        name = annotation.__name__
-        if name not in definitions:
-            definitions[name] = {}
-            definitions[name] = {
-                "description": _description(annotation),
-                "fields": _fields_schema(annotation, definitions),
-            }
-        return name
+        alternatives = _variant_definitions(annotation, definitions)
+        if alternatives:
+            return " or ".join(alternatives.values())
+        return _definition(annotation, definitions)
 
     origin = get_origin(annotation)
     if origin in (list, tuple, dict) and args:
@@ -157,9 +169,26 @@ def _annotation_schema(annotation: Any, definitions: dict[str, Any]) -> str:
     return annotation_label(annotation)
 
 
-def _union_variants(annotation: Any) -> dict[Any, type]:
-    candidates = tuple(arg for arg in get_args(annotation) if is_dataclass(arg))
-    return config_choices(candidates)
+def _variant_definitions(annotation: Any, definitions: dict[str, Any]) -> dict[str, str]:
+    return {
+        str(name): _definition(cls, definitions, require_type=requires_discriminator(annotation, cls))
+        for name, cls in config_discriminators(annotation).items()
+    }
+
+
+def _definition(cls: type, definitions: dict[str, Any], *, require_type: bool = False) -> str:
+    name = cls.__name__
+    if name in definitions and definitions[name]["fields"].get("type", {}).get("required", False) != require_type:
+        suffix = "type required" if require_type else "type inferred"
+        name = f"{name} ({suffix})"
+    if name not in definitions:
+        definition = {
+            "description": _description(cls),
+            "fields": {"type": {"required": require_type}},
+        }
+        definitions[name] = definition
+        definition["fields"] = _fields_schema(cls, definitions, require_type=require_type)
+    return name
 
 
 def _cmd_show(args: argparse.Namespace) -> int:
