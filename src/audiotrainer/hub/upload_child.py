@@ -5,9 +5,8 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from audiossl.config.json_loader import _build_dataclass
 from audiossl.config.run import HubConfig
-from audiotrainer.hub.format import CONFIG, HubError, json_object
+from audiotrainer.hub.format import HubError
 from audiotrainer.hub.publish import publish
 from audiotrainer.hub.transport import open_hub
 from audiotrainer.runs.ddp import _bind_to_parent
@@ -21,11 +20,12 @@ def main() -> None:
     parser.add_argument("work", type=Path)
     parser.add_argument("step")
     parser.add_argument("parent", type=int)
+    parser.add_argument("repo_id")
+    parser.add_argument("--allow-public", action="store_true")
     args = parser.parse_args()
     _bind_to_parent(args.parent)
     try:
-        raw = json_object(args.run / CONFIG)["run"]["hub"]
-        cfg = _build_dataclass(HubConfig, raw, "run.hub", strict_scalars=True)
+        cfg = HubConfig(repo_id=args.repo_id, private=not args.allow_public)
         publish(open_hub(), cfg, args.run, args.checkpoint, args.work, args.step)
     except HubError as exc:
         error = str(exc)

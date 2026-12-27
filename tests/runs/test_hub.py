@@ -327,6 +327,20 @@ def test_hub_eval_matches_local_student_and_teacher(tmp_path, fake, monkeypatch)
         assert a["metrics"] == b["metrics"]
         assert a["checkpoint"]["optimizer_step"] == b["checkpoint"]["optimizer_step"] == 2
 
+    if not gpu:
+        missing = _write(tmp_path / "missing.json", {
+            "name": "missing", "type": "linear_probe", "data": {
+                "type": "audio", "train": "missing-train", "val": "missing-val",
+                "sample_rate": 16000, "crop_seconds": 1.0,
+            },
+        })
+        result = _cmd(
+            "eval", URL, "--eval", missing, "--out", outputs, "--trust-code", "--json", *slot,
+            code=2,
+        )
+        assert "does not contain datasets" in json.loads(result.stdout)["runs"][0]["message"]
+        assert "missing-train" in (hub_run / "stdout.log").read_text()
+
 
 def test_config_traversal_is_rejected_before_plugin_download(tmp_path, fake, monkeypatch):
     run = tmp_path / "run"

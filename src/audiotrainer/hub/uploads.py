@@ -26,13 +26,18 @@ _SNAPSHOT = re.compile(r"(?:step|epoch)_[0-9]+\.pt")
 
 
 def _attempt(
-    run: Path, path: Path, step: str, should_stop: Callable[[], bool],
+    cfg: HubConfig, run: Path, path: Path, step: str, should_stop: Callable[[], bool],
 ) -> tuple[str, str | None]:
     with tempfile.TemporaryDirectory(prefix=".hub-", dir=run) as name:
         work = Path(name)
+        command = [
+            sys.executable, "-m", "audiotrainer.hub.upload_child",
+            str(run), str(path), name, step, str(os.getpid()), cfg.repo_id,
+        ]
+        if not cfg.private:
+            command.append("--allow-public")
         process = subprocess.Popen(
-            [sys.executable, "-m", "audiotrainer.hub.upload_child",
-             str(run), str(path), name, step, str(os.getpid())],
+            command,
             env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
@@ -97,7 +102,7 @@ class HubUploads:
                 entry.update(state="uploading", error=None, attempts=entry["attempts"] + 1)
                 write_json_atomic(ledger_path, ledger)
                 try:
-                    state, error = _attempt(self.run, path, label, should_stop)
+                    state, error = _attempt(self.cfg, self.run, path, label, should_stop)
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     state, error = "failed", f"checkpoint upload process failed ({type(exc).__name__})"
             entry.update(state=state, error=error)
