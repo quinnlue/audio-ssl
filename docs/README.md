@@ -18,6 +18,9 @@ These pages are enough to train and evaluate models without reading the source.
 | Publish checkpoints to the Hugging Face Hub, or score published ones | [guide/hub.md](guide/hub.md) |
 | Follow runs from a script or another agent | [guide/monitoring.md](guide/monitoring.md) |
 
+[INTENT.md](INTENT.md) says what the library is for and what does not belong in it. Read it
+before you change the library.
+
 [contracts/](contracts/README.md) holds internal design rules for people changing the
 library. You do not need it to use the library.
 
