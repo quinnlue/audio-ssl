@@ -119,6 +119,7 @@ def _fields_schema(
         exclude = frozenset({"save_dir"})
     elif cls is InitFromCheckpoint:
         exclude = frozenset({"source_label"})  # filled by the loader, not a JSON field
+    exclude = exclude.union(getattr(cls, "operational_fields", ()))
     members = {}
     for field in fields(cls):
         if not field.init or field.name in exclude:

@@ -657,3 +657,10 @@ def test_schema_requires_mixture_weight_unit_with_choices(capsys):
     assert main(["schema", "data", "mixture", "--json"]) == 0
     field = json.loads(capsys.readouterr().out)["fields"]["weight_unit"]
     assert field == {"type": "str", "choices": ["examples", "seconds"], "required": True}
+
+
+@pytest.mark.parametrize("data_type", ["audio", "mixture"])
+def test_schema_hides_operational_data_fields(data_type):
+    fields = config_schema("data", data_type)["fields"]
+    assert "val" in fields
+    assert not {"resolved_train", "resolved_val", "resolved_sources", "resolved_filters"} & fields.keys()
