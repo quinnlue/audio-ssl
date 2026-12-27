@@ -59,27 +59,16 @@ def _sum_micros(sizes: np.ndarray, max_micros: int) -> int:
 
 
 def integer_weights(weights: Sequence[float]) -> list[int]:
-    """The smallest integers in the ratio of ``weights``: 0.7 and 0.3 give 7 and 3.
-
-    Weights with no common denominator below ``2**53`` are rounded to 52-bit
-    ratios, so every weight stays exact as a float.
-    """
+    """The smallest integers in the exact decimal ratio of the weights."""
     fractions = []
     for weight in weights:
         if type(weight) not in (int, float) or not 0 < weight < math.inf:
             raise ValueError(f"weight={weight!r}, expected a positive finite number")
-        fraction = Fraction(weight).limit_denominator(10**9)
-        if not fraction:
-            raise ValueError(f"weight={weight!r}, expected at least 1e-9")
-        fractions.append(fraction)
+        fractions.append(Fraction(repr(weight)))
     scale = math.lcm(*(fraction.denominator for fraction in fractions))
     integers = [int(fraction * scale) for fraction in fractions]
     divisor = math.gcd(*integers)
-    integers = [value // divisor for value in integers]
-    if max(integers) >= 2**53:
-        largest = max(fractions)
-        integers = [max(1, round(fraction / largest * 2**52)) for fraction in fractions]
-    return integers
+    return [value // divisor for value in integers]
 
 
 class _Walk:
@@ -143,6 +132,8 @@ class Schedule:
             raise ValueError("Schedule expects one weight for each of at least one source")
         self.unit = unit
         self.weights = integer_weights(weights)
+        common_weight = math.lcm(*self.weights)
+        self._time_factors = [common_weight // weight for weight in self.weights]
         self._walks = [
             _Walk(source, seed=seed, number=number) for number, source in enumerate(sources)
         ]
@@ -169,7 +160,7 @@ class Schedule:
             walk.micros_before(n) if self.unit == "seconds" else n
             for walk, n in zip(self._walks, given)
         ]
-        times = [np.empty(0, dtype=np.float64) for _ in range(count)]
+        times = [np.empty(0, dtype=np.int64) for _ in range(count)]
         rows = [np.empty(0, dtype=np.int64) for _ in range(count)]
         while True:
             for i, walk in enumerate(self._walks):
@@ -193,7 +184,12 @@ class Schedule:
                             offsets = offsets.astype(object)
                         before = units[i] + offsets
                         units[i] = end
-                    new_times.append(np.asarray(before / self.weights[i], dtype=np.float64))
+                    # A common denominator makes virtual times comparable as integers.
+                    # Use Python integers when the scaled times exceed NumPy's range.
+                    factor = self._time_factors[i]
+                    if max(factor, int(before[-1]) * factor) > _INT64_MAX:
+                        before = before.astype(object, copy=False)
+                    new_times.append(before * factor)
                     new_rows.append(walk.rows[order])
                     given[i] += len(order)
                     missing -= len(order)
@@ -222,7 +218,7 @@ class Schedule:
             raise ValueError(f"length={length}, expected >= 0")
         if not length:
             return
-        for piece in self.positions(chunk=chunk):
+        for piece in self.positions(chunk=min(chunk, max(2, length))):
             yield piece[:length]
             length -= len(piece)
             if length <= 0:

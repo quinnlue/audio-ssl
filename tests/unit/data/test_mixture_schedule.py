@@ -158,8 +158,9 @@ def test_weights_become_the_smallest_integers() -> None:
     assert integer_weights([70, 30]) == [7, 3]
     assert integer_weights([1 / 3, 2 / 3]) == [1, 2]
     fine = integer_weights([4.016308602771665, 2.9317020785186205, 0.515936779089976])
-    assert max(fine) == 2**52 and fine[1] / fine[0] == pytest.approx(2.9317020785186205 / 4.016308602771665)
-    for bad in (0, -1, float("nan"), float("inf"), 1e-12, True):
+    assert Fraction(fine[1], fine[0]) == Fraction("2.9317020785186205") / Fraction("4.016308602771665")
+    assert integer_weights([1e-12, 1.0]) == [1, 10**12]
+    for bad in (0, -1, float("nan"), float("inf"), True):
         with pytest.raises(ValueError, match="weight="):
             integer_weights([1.0, bad])
 
@@ -224,3 +225,16 @@ def test_merge_advances_even_at_a_large_start_position() -> None:
     schedule = Schedule(_sources((1,)), [1], unit="examples", seed=0)
     first = next(schedule.positions([2**54], chunk=2))
     assert len(first) > 0
+
+
+@pytest.mark.parametrize("weights", [(0.111111111, 0.333333333), (5.1e-10, 1e-9), (1e-300, 1e300)])
+def test_decimal_weights_keep_their_exact_ratio(weights) -> None:
+    sources = _sources((3, 5))
+    got = _take(Schedule(sources, weights, unit="examples", seed=0), 500, chunk=29)
+    assert got.tolist() == _by_hand(sources, weights, "examples", 0, 500)
+
+
+def test_large_close_times_are_ordered_exactly() -> None:
+    schedule = Schedule(_sources((1, 1)), [1, 1], unit="examples", seed=0)
+    piece = next(schedule.positions([2**54 + 1, 2**54], chunk=2))
+    assert piece["source"][0] == 1
