@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -26,6 +28,7 @@ MARKDOWN = [
     REPO / "AGENTS.md",
     REPO / "docs" / "README.md",
     *guide_pages(),
+    *sorted((REPO / "docs" / "reference").glob("*.md")),
 ]
 
 
@@ -126,3 +129,14 @@ def test_every_example_is_run_or_validated(page):
         if block.marker == "file" and not _file_is_used(block, blocks):
             problems.append(f"{block.where}: {block.argument} is never run or validated")
     assert not problems, "\n".join(problems) + "\n(see docs/README.md, 'Writing a page')"
+
+
+def test_reference_is_up_to_date():
+    # In its own process: tests register plugin types that must not reach the reference.
+    done = subprocess.run(
+        [sys.executable, str(REPO / "docs" / "reference" / "generate.py"), "--check"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr

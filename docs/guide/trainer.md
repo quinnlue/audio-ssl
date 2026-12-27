@@ -14,7 +14,8 @@ A run config is one JSON object. Its `train` section is the training config: `mo
 | `devices` | no | GPUs for this run (default 1) |
 | `plugins` | no | Your own Python files or modules to load first ([extend.md](extend.md)) |
 
-Unknown fields are errors. How to run the file is in [run.md](run.md).
+Unknown fields are errors. How to run the file is in [run.md](run.md). Every section's fields and
+defaults are in [the reference](../reference/README.md).
 
 ## Example
 

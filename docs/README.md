@@ -9,8 +9,13 @@ These pages are enough to train and evaluate models without reading the source.
 | Train one run or a folder of runs, stop and resume them, understand a run folder | [guide/run.md](guide/run.md) |
 | Write a run config: objective, optimizer, schedule, batch, checkpoints, fine-tuning | [guide/trainer.md](guide/trainer.md) |
 | Choose the model, or start from pretrained weights or a checkpoint | [guide/model.md](guide/model.md) |
+| Check a config, or print it with every default filled in | [guide/config.md](guide/config.md) |
+| Look up a type, its fields and defaults | [reference/](reference/README.md) |
 | Score a model, or write your own eval | [guide/evals.md](guide/evals.md) |
-| Train on your own audio, or add an objective or model part | [guide/extend.md](guide/extend.md) |
+| Train on your own audio | [guide/data.md](guide/data.md) |
+| Filter a dataset, or train on a weighted mix of several | [guide/mixtures.md](guide/mixtures.md) |
+| Add your own data source, objective or model part | [guide/extend.md](guide/extend.md) |
+| Publish checkpoints to the Hugging Face Hub, or score published ones | [guide/hub.md](guide/hub.md) |
 | Follow runs from a script or another agent | [guide/monitoring.md](guide/monitoring.md) |
 
 [contracts/](contracts/README.md) holds internal design rules for people changing the
@@ -28,14 +33,29 @@ The pages write commands as `realssl ...` and `python ...`, which assumes the en
 activated. From the repository root `uv run realssl ...` works too. Each page's example runs
 in an empty folder of your own: save the files under the names used in the commands.
 
-The four commands:
+The commands:
 
 | Command | Does |
 |---|---|
 | `realssl check CONFIG...` | Validates configs and tries a few real steps |
 | `realssl run CONFIG... --out DIR` | Trains |
 | `realssl status DIR` | Shows the state of every run |
-| `realssl eval RUN_DIR... --eval FILE` | Scores finished runs |
+| `realssl eval RUN_DIR... --eval FILE` | Scores saved checkpoints |
+| `realssl stop RUN_DIR...` | Asks runs to stop and keep a checkpoint |
+| `realssl schema [CATEGORY [TYPE]]` | Lists config types and fields |
+| `realssl show CONFIG` | Prints a config with its defaults |
+| `realssl data check DIR...` | Validates audio datasets |
+| `realssl push RUN_DIR` | Publishes checkpoints to the Hub |
+
+## The reference
+
+`reference/` is generated from the data behind `realssl schema`. After changing a config
+class, rewrite it from the repository root (a test fails until you do):
+
+<!-- not-run: rewrites docs/reference; tests/test_docs.py checks it -->
+```bash
+uv run python docs/reference/generate.py
+```
 
 ## Writing a page
 

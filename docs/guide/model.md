@@ -87,7 +87,8 @@ per clip (2, 32)
 
 ## The parts
 
-Each part picks an implementation with `type`. "Required" lists the fields with no default.
+Each part picks an implementation with `type`. "Required" lists the fields with no default;
+every field is in [the reference](../reference/README.md).
 
 | Part | `type` | Required | Notes |
 |---|---|---|---|
