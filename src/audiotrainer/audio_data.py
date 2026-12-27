@@ -66,16 +66,30 @@ class AudioDataSource(DataSource):
     def validate(self) -> None:
         crop_sample_count(self.sample_rate, self.crop_seconds)
         for split in _SPLITS:
-            path = self._path(split)
-            if path is None:
-                continue
-            try:
-                read_manifest(path)
-                for filename in ("dataset_info.json", "state.json"):
-                    if not (path / filename).is_file():
-                        raise ValueError(f"{path / filename}: expected a file written by save_to_disk")
-            except ValueError as exc:
-                raise ValueError(f"data.{split}={getattr(self, split)!r}: {exc}") from exc
+            self._check_split(split)
+
+    def _check_split(self, split: str) -> Path | None:
+        path = self._path(split)
+        if path is None:
+            return None
+        try:
+            read_manifest(path)
+            for filename in ("dataset_info.json", "state.json"):
+                if not (path / filename).is_file():
+                    raise ValueError(f"{path / filename}: expected a file written by save_to_disk")
+        except ValueError as exc:
+            raise ValueError(f"data.{split}={getattr(self, split)!r}: {exc}") from exc
+        return path
+
+    def _open_split(self, split: str) -> Path | None:
+        """The split to load. A run folder is read without it, so it may be gone by now."""
+        try:
+            return self._check_split(split)
+        except ValueError as exc:
+            raise ValueError(
+                f"{exc}. If the data moved, set data.{split} to the new folder "
+                f"and delete data.resolved_{split}."
+            ) from exc
 
     def fingerprint(self) -> str:
         """Hash the content hashes and loading options. Reads manifests, not audio."""
@@ -102,7 +116,7 @@ class AudioDataSource(DataSource):
         world_size: int = 1,
     ):
         dataset = AudioDataset(
-            self._path("train"),
+            self._open_split("train"),
             sample_rate=self.sample_rate,
             crop_seconds=self.crop_seconds,
             # Read before the trainer re-seeds the generator for each epoch.
@@ -116,7 +130,7 @@ class AudioDataSource(DataSource):
     def make_val_loader(
         self, batch: BatchConfig, loader: LoaderConfig, *, generator: torch.Generator
     ):
-        path = self._path("val")
+        path = self._open_split("val")
         if path is None:
             return None
         dataset = AudioDataset(path, sample_rate=self.sample_rate, crop_seconds=self.crop_seconds)
@@ -146,7 +160,8 @@ def _resolve_split(
         if not Path(resolved).is_absolute() or not _checkpoint_path_matches(written, resolved):
             raise ValueError(
                 f"data.resolved_{split}={resolved!r} is not an absolute path matching "
-                f"data.{split}={written!r}. Delete data.resolved_{split}."
+                f"data.{split}={written!r}. To use another folder, set data.{split} to it "
+                f"and delete data.resolved_{split}."
             )
         return resolved
     if written.startswith("~"):
@@ -155,7 +170,13 @@ def _resolve_split(
     return None if absolute == written else absolute
 
 
-def resolve_eval_data(eval_obj: object, config_dir: Path, processor: object | None = None) -> None:
+def resolve_eval_data(
+    eval_obj: object,
+    config_dir: Path,
+    processor: object | None = None,
+    *,
+    must_exist: bool = True,
+) -> None:
     """Treat an ``audio`` source inside a ``linear_probe`` like the run's own data."""
     from audiotrainer.evals.linear_probe import LinearProbe
 
@@ -167,6 +188,7 @@ def resolve_eval_data(eval_obj: object, config_dir: Path, processor: object | No
     fields = {key: value for key, value in payload.items() if key != "type"}
     source = _build_dataclass(AudioDataSource, fields, "data", strict_scalars=True)
     source.prepare(config_dir, processor)
-    source.validate()
+    if must_exist:
+        source.validate()
     resolved = {f"resolved_{split}": getattr(source, f"resolved_{split}") for split in _SPLITS}
     eval_obj.data = {**payload, **{key: path for key, path in resolved.items() if path}}

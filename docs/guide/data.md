@@ -94,8 +94,7 @@ write_dataset([row], Path(__file__).parent / "data" / "pcm", decoder="pcm_s16le"
 
 - Relative paths are read from the config file's folder, in eval files too. For those,
   `config.json` in a run folder also records the absolute path as `resolved_train` and
-  `resolved_val`. If the data moves and you want to score that run again, put the new absolute
-  path there.
+  `resolved_val`.
 - Each clip is decoded, mixed to mono, resampled and cropped. Shorter clips are padded and
   masked, not dropped.
 - A training crop's start is random and depends only on the run seed, the epoch and the row,
@@ -112,6 +111,17 @@ write_dataset([row], Path(__file__).parent / "data" / "pcm", decoder="pcm_s16le"
   `content_sha256`, `decoder` and `channels`, plus `sample_rate` and `crop_seconds`. It reads
   only `audiodata.json`.
 - Batches carry `batch.keys`, the keys of the clips in order, for per-clip predictions.
+
+### When data moves
+
+To score a finished run after its data has moved, edit `config.json` in the run folder: set
+`data.train` and `data.val` to the new folders' absolute paths and delete
+`data.resolved_train` and `data.resolved_val`. Then use `realssl eval` as usual. An eval file
+that names its own `data` needs none of this.
+
+A `resolved_` path that does not end in the path as written is refused, so an edited `train`
+never reads the old folder by mistake. The paths as written are part of the run's identity:
+changing `train` in a config you train from makes it a different run.
 
 `content_sha256` is SHA-256 over the rows in order. For each row: the length of the key as
 8 bytes, the key in UTF-8, the length of the audio as 8 bytes, the audio bytes,
