@@ -66,6 +66,44 @@ def test_registered_subclass_validates_builtin_fields_before_plugin(
 
 
 @pytest.mark.parametrize(
+    ("category", "base_config"),
+    [
+        ("objective", c.sft_objective()),
+        ("processor", c.melspec()),
+        ("tokenizer", c.patchify()),
+        ("embedding", c.linear_embedding()),
+        ("encoder", c.transformer()),
+    ],
+)
+def test_registered_subclass_rejects_inherited_discriminator(category, base_config):
+    state = registry.snapshot()
+    try:
+        subclass = make_dataclass(
+            "PluginConfig",
+            [("type", Literal["custom"])],
+            bases=(type(base_config),),
+            kw_only=True,
+            frozen=True,
+        )
+        registry.register_config(category)(subclass)
+        values = {f.name: getattr(base_config, f.name) for f in fields(base_config) if f.name != "type"}
+
+        def parent(config):
+            return config if category == "objective" else c.model(**{category: config})
+
+        with pytest.raises(ValueError, match=rf"PluginConfig\.type.*{base_config.type!r}.*'custom'"):
+            validate_config(parent(subclass(**values)))
+
+        seen = []
+        registry.register_validator(subclass, lambda config, **context: seen.append(config))
+        config = subclass(**values, type="custom")
+        assert validate_config(parent(config))
+        assert seen == [config]
+    finally:
+        registry.restore(state)
+
+
+@pytest.mark.parametrize(
     ("base", "module", "factory", "num_classes"),
     [("MAE", "mae", c.mae_objective, 0), ("SFT", "sft", c.sft_objective, 3)],
 )

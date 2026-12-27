@@ -8,9 +8,10 @@ import os
 import re
 import traceback
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, fields, is_dataclass
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from difflib import get_close_matches
-from pathlib import Path
+from itertools import dropwhile
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal, get_type_hints
 
 from audiossl.config import AudioSSLTrainingConfig, load_config, validate_config
@@ -78,12 +79,36 @@ class InitFromPretrained:
 class InitFromCheckpoint:
     checkpoint: str
     resolved_checkpoint: str | None = None
+    source_label: str = field(default="run config", compare=False, repr=False)
 
     @property
     def path(self) -> Path:
-        if self.resolved_checkpoint is not None:
-            return Path(self.resolved_checkpoint)
-        return Path(self.checkpoint).expanduser()
+        """Resolve and validate the local path when initial weights are needed."""
+        try:
+            checkpoint = Path(self.checkpoint).expanduser()
+        except RuntimeError as exc:
+            raise ValueError(
+                f"{self.source_label}: cannot expand init_from.checkpoint={self.checkpoint!r}. "
+                "Set init_from.checkpoint to a path with a known home directory, "
+                "or use an absolute path."
+            ) from exc
+        if self.resolved_checkpoint is None:
+            return checkpoint
+
+        resolved = Path(self.resolved_checkpoint)
+        if not resolved.is_absolute():
+            raise ValueError(
+                f"{self.source_label}: init_from.resolved_checkpoint={self.resolved_checkpoint!r} "
+                "is not an absolute path on this host. Delete init_from.resolved_checkpoint "
+                "and set init_from.checkpoint to an existing file."
+            )
+        if self.checkpoint.startswith("~") and not _checkpoint_path_matches(
+            str(checkpoint), self.resolved_checkpoint
+        ):
+            raise ValueError(
+                _checkpoint_mismatch(self.source_label, self.checkpoint, self.resolved_checkpoint)
+            )
+        return resolved
 
 
 InitFrom = InitFromPretrained | InitFromCheckpoint
@@ -121,7 +146,9 @@ class RunSpec:
 
         File plugins are written as absolute source paths (normalized at load time).
         Importable module names are unchanged. Checkpoint paths retain their original
-        spelling for identity and include the absolute path when different.
+        spelling for identity. Existing resolved locations are preserved. Paths
+        relative to the config are recorded as absolute paths, and home-relative
+        paths are expanded during initialization.
         """
 
         return {
@@ -375,7 +402,7 @@ def _parse_run_spec(
             data=data,
             evals=tuple(evals),
             run=dict(run_raw) if isinstance(run_raw, Mapping) else {},
-            init_from=_init_from_from_mapping(init_from_raw, config_dir),
+            init_from=_init_from_from_mapping(init_from_raw, config_dir, file_label),
             devices=devices,
             plugin_entries=plugin_entries,
             plugins=plugin_records,
@@ -527,15 +554,8 @@ def _validate_init_from(value: Any, file_label: str) -> list[str]:
         return [
             f"{file_label}: init_from must set exactly one of pretrained and checkpoint"
         ]
-    if "resolved_checkpoint" in value:
-        if not has_checkpoint:
-            return [f"{file_label}: init_from.resolved_checkpoint requires init_from.checkpoint"]
-        resolved = value["resolved_checkpoint"]
-        if not isinstance(resolved, str) or not Path(resolved).is_absolute():
-            return [
-                f"{file_label}: init_from.resolved_checkpoint must be an absolute path, "
-                f"got {resolved!r}"
-            ]
+    if "resolved_checkpoint" in value and not has_checkpoint:
+        return [f"{file_label}: init_from.resolved_checkpoint requires init_from.checkpoint"]
     if has_pretrained:
         name = value["pretrained"]
         if not isinstance(name, str):
@@ -547,15 +567,47 @@ def _validate_init_from(value: Any, file_label: str) -> list[str]:
         except KeyError as exc:
             return [f"{file_label}: init_from.pretrained: {exc}"]
     if has_checkpoint:
-        path = value["checkpoint"]
-        if not isinstance(path, str):
+        checkpoint = value["checkpoint"]
+        if not isinstance(checkpoint, str):
             return [
-                f"{file_label}: init_from.checkpoint must be str, got {type(path).__name__}"
+                f"{file_label}: init_from.checkpoint must be str, got {type(checkpoint).__name__}"
             ]
+        if "resolved_checkpoint" in value:
+            resolved = value["resolved_checkpoint"]
+            if not isinstance(resolved, str) or not resolved:
+                return [
+                    f"{file_label}: init_from.resolved_checkpoint must be a non-empty string, "
+                    f"got {resolved!r}"
+                ]
+            if not _checkpoint_path_matches(checkpoint, resolved):
+                return [_checkpoint_mismatch(file_label, checkpoint, resolved)]
     return []
 
 
-def _init_from_from_mapping(value: Any, config_dir: Path) -> InitFrom | None:
+def _checkpoint_parts(path: str) -> tuple[str, ...]:
+    normalized = os.path.normpath(path.replace("\\", "/")).replace("\\", "/")
+    return PurePosixPath(normalized).parts
+
+
+def _checkpoint_path_matches(checkpoint: str, resolved: str) -> bool:
+    if checkpoint.startswith("~"):
+        # Check the suffix below the home directory without looking up a local user.
+        checkpoint = checkpoint.replace("\\", "/").partition("/")[2]
+    suffix = tuple(dropwhile(lambda part: part == "..", _checkpoint_parts(checkpoint)))
+    return not suffix or _checkpoint_parts(resolved)[-len(suffix):] == suffix
+
+
+def _checkpoint_mismatch(file_label: str, checkpoint: str, resolved: str) -> str:
+    return (
+        f"{file_label}: init_from.resolved_checkpoint={resolved!r} does not match "
+        f"init_from.checkpoint={checkpoint!r}. To resolve init_from.checkpoint again, "
+        "delete init_from.resolved_checkpoint."
+    )
+
+
+def _init_from_from_mapping(
+    value: Any, config_dir: Path, file_label: str
+) -> InitFrom | None:
     if value is None or value is _UNSET:
         return None
     if not isinstance(value, Mapping):
@@ -565,9 +617,13 @@ def _init_from_from_mapping(value: Any, config_dir: Path) -> InitFrom | None:
     if "checkpoint" in value:
         checkpoint = value["checkpoint"]
         resolved = value.get("resolved_checkpoint")
-        if resolved is None:
-            resolved = str((config_dir / Path(checkpoint).expanduser()).absolute())
-        return InitFromCheckpoint(checkpoint=checkpoint, resolved_checkpoint=resolved)
+        if resolved is None and not checkpoint.startswith("~"):
+            absolute = str((config_dir / checkpoint).absolute())
+            if absolute != checkpoint:
+                resolved = absolute
+        return InitFromCheckpoint(
+            checkpoint=checkpoint, resolved_checkpoint=resolved, source_label=file_label
+        )
     return None
 
 
@@ -832,9 +888,13 @@ def _init_from_identity_slice(init_from: InitFrom | None) -> Any:
 def _init_from_to_mapping(init_from: InitFrom | None) -> Any:
     payload = _init_from_identity_slice(init_from)
     if isinstance(init_from, InitFromCheckpoint):
-        resolved = str(init_from.path.absolute())
-        if resolved != init_from.checkpoint:
+        resolved = init_from.resolved_checkpoint
+        if resolved is not None:
             payload["resolved_checkpoint"] = resolved
+        elif not init_from.checkpoint.startswith("~"):
+            absolute = str(Path(init_from.checkpoint).absolute())
+            if absolute != init_from.checkpoint:
+                payload["resolved_checkpoint"] = absolute
     return payload
 
 
