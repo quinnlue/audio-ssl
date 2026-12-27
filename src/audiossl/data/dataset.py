@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from pathlib import Path
 
+import numpy as np
 import torch
 from torch.utils.data import Dataset
 
@@ -15,7 +17,7 @@ from audiossl.runtime import derive_seed
 from .collate_fn import collate_fn, collate_labeled_fn
 from .decode import crop_audio, open_audio
 from .format import open_dataset, read_manifest
-from .sampler import EpochIndex
+from .sampler import EpochIndex, ScheduleIndex
 
 
 def crop_sample_count(sample_rate: int, crop_seconds: float) -> int:
@@ -65,7 +67,8 @@ class AudioDataset(Dataset):
 
     Index with a row number or an :class:`EpochIndex`. With a ``crop_seed`` the
     crop start is random and fixed by (seed, epoch, row); without one every
-    crop starts at the beginning.
+    crop starts at the beginning. With ``rows``, only those rows are used, and
+    an index counts among them; a row's crops stay the same as without ``rows``.
     """
 
     def __init__(
@@ -75,7 +78,9 @@ class AudioDataset(Dataset):
         sample_rate: int,
         crop_seconds: float,
         crop_seed: int | None = None,
+        rows: np.ndarray | None = None,
     ):
+        self.kept = rows
         self.path = Path(directory)
         self.audio_sample_rate = sample_rate
         self.crop_samples = crop_sample_count(sample_rate, crop_seconds)
@@ -84,17 +89,19 @@ class AudioDataset(Dataset):
         self.rows = open_dataset(self.path, self.manifest)
 
     def __len__(self) -> int:
-        return len(self.rows)
+        return len(self.rows) if self.kept is None else len(self.kept)
 
     def __getitem__(self, index: int | EpochIndex) -> dict:
         row_index, epoch = index if isinstance(index, EpochIndex) else (index, 0)
-        row = self.rows[row_index]
-        return self.load_row(row, row_index, epoch)
-
-    def load_row(self, row: dict, row_index: int, epoch: int) -> dict:
+        if self.kept is not None:
+            row_index = int(self.kept[row_index])
         generator = None
         if self.crop_seed is not None:
             generator = crop_generator(self.crop_seed, epoch, row_index)
+        return self.load_row(self.rows[row_index], generator)
+
+    def load_row(self, row: dict, generator: torch.Generator | None) -> dict:
+        """Decode and crop one row; without a ``generator`` the crop starts at 0."""
         key = row["key"]
         try:
             with open_audio(
@@ -115,6 +122,52 @@ class AudioDataset(Dataset):
         item = {"key": key, "x": waveform}
         if "label" in row:
             item["y"] = row["label"]
+        return item
+
+
+class MixtureDataset(Dataset):
+    """Several splits, each decoded as its own manifest says.
+
+    A :class:`ScheduleIndex` names a source and a row, and its crop is fixed by
+    (``crop_seed``, position). A number or an :class:`EpochIndex` counts through
+    the kept rows of every source in turn, and its crop by (seed, epoch, source,
+    row). ``labels`` drops the labels when the sources do not share them.
+    """
+
+    def __init__(
+        self,
+        sources: Sequence[AudioDataset],
+        *,
+        crop_seed: int | None = None,
+        labels: bool = True,
+    ):
+        self.sources = list(sources)
+        self.crop_seed = crop_seed
+        self.labels = labels
+        self.audio_sample_rate = self.sources[0].audio_sample_rate
+        self.ends = np.cumsum([len(source) for source in self.sources])
+
+    def __len__(self) -> int:
+        return int(self.ends[-1])
+
+    def __getitem__(self, index: int | EpochIndex | ScheduleIndex) -> dict:
+        generator = None
+        if isinstance(index, ScheduleIndex):
+            position, number, row = index
+            component = f"crop/position/{position}"
+        else:
+            flat, epoch = index if isinstance(index, EpochIndex) else (index, 0)
+            number = int(np.searchsorted(self.ends, flat, side="right"))
+            flat -= int(self.ends[number - 1]) if number else 0
+            kept = self.sources[number].kept
+            row = flat if kept is None else int(kept[flat])
+            component = f"crop/{epoch}/{number}/{row}"
+        if self.crop_seed is not None:
+            generator = torch.Generator().manual_seed(derive_seed(self.crop_seed, component))
+        source = self.sources[number]
+        item = source.load_row(source.rows[row], generator)
+        if not self.labels:
+            item.pop("y", None)
         return item
 
 
