@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -170,6 +171,41 @@ def test_fit_trains_the_model_and_writes_only_to_its_folder(tmp_path: Path) -> N
     lines = (tmp_path / "out" / "fit" / "metrics.jsonl").read_text().splitlines()
     assert len(lines) == 3
     assert not list((tmp_path / "out").rglob("*.pt"))
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_frozen_fit_preserves_the_backbone_and_restores_its_modes(tmp_path, monkeypatch, fail):
+    model, ctx = _context(tmp_path)
+    config = replace(model.config, processor=replace(model.config.processor, log_mel=True, batch_norm=True))
+    model = AudioModel(config)
+    model.eval()
+    model.processor.train()
+    next(model.parameters()).requires_grad_(False)
+    before = {name: value.clone() for name, value in model.state_dict().items()}
+    modes = [module.training for module in model.modules()]
+    flags = [parameter.requires_grad for parameter in model.parameters()]
+    forward = SFTObjective.forward
+
+    def run_or_raise(objective, batch):
+        forward(objective, batch)
+        raise RuntimeError("failed during fit")
+
+    frozen = {"freeze_backbone": True, **OBJECTIVE}
+    if fail:
+        with monkeypatch.context() as patch:
+            patch.setattr(SFTObjective, "forward", run_or_raise)
+            with pytest.raises(RuntimeError, match="failed during fit"):
+                ctx.fit(model, objective=frozen, trainer=TRAINER, data=LABELED)
+    else:
+        ctx.fit(model, objective=frozen, trainer=TRAINER, data=LABELED)
+    for name, value in model.state_dict().items():
+        assert torch.equal(value, before[name]), name
+    assert [module.training for module in model.modules()] == modes
+    assert [parameter.requires_grad for parameter in model.parameters()] == flags
+
+    weights = {name: value.detach().clone() for name, value in model.named_parameters()}
+    ctx.fit(model, objective=OBJECTIVE, trainer=TRAINER, data=LABELED)
+    assert any(not torch.equal(value, weights[name]) for name, value in model.named_parameters())
 
 
 def test_fit_is_short_under_check(tmp_path: Path) -> None:

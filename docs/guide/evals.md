@@ -183,7 +183,7 @@ metrics or to W&B. To fine-tune during training too, put the same entry in the r
 |---|---|---|
 | `trainer` | required | Optimizer, scheduler, batch, loop, `mixed_precision`, `augmentor` |
 | `data` | the run's `data` | A data source with labels and a validation split |
-| `freeze_backbone` | false | Train only the classification head |
+| `freeze_backbone` | false | Train only the classification head and keep the backbone in eval mode |
 | `backbone_lr_scale` | 1.0 | Learning rate of the backbone, relative to the head's |
 | `label_smoothing` | 0.0 | As in the `sft` objective |
 | `head` | one linear layer | `depth`, `hidden_dim` and so on, as in the `sft` objective |
