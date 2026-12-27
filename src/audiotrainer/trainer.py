@@ -481,7 +481,13 @@ class Trainer:
                     self.state.epoch = epoch
                     self._call_callbacks("on_train_epoch_start")
                     self._call_objective_hooks("on_epoch_start")
+                    batches_before = self.state.global_step
+                    resumed_mid_epoch = self._resume_batch_index > 0
                     self._train_epoch()
+                    if self.state.global_step == batches_before and not (
+                        resumed_mid_epoch or self._stop
+                    ):
+                        raise RuntimeError(f"Trainer: train_loader yielded no batches in epoch {epoch}")
                     self._call_objective_hooks("on_epoch_end")
                     self._call_callbacks("on_train_epoch_end")
                     epoch += 1
@@ -832,18 +838,22 @@ class Trainer:
 
     def _compute_total_optimizer_steps(self) -> int:
         loop = self.train_config.trainer.loop
+        n_batches = None
+        if self.train_loader is not None:
+            with contextlib.suppress(TypeError):
+                n_batches = len(self.train_loader)
+        if n_batches == 0:
+            raise ValueError(
+                "Trainer: train_loader has zero batches; provide at least one full batch of "
+                "training examples or lower BatchConfig.per_device_batch_size="
+                f"{self.train_config.trainer.batch.per_device_batch_size}"
+            )
         if loop.max_steps is not None:
             return max(loop.max_steps, 1)
         if self.train_loader is None:
             raise ValueError("Trainer: loader-free training requires TrainingLoopConfig.max_steps")
-        try:
-            n_batches = len(self.train_loader)
-        except TypeError as exc:
-            raise ValueError(
-                "Trainer: train_loader has no length; set TrainingLoopConfig.max_steps"
-            ) from exc
-        if n_batches == 0:
-            raise ValueError("Trainer: train_loader has zero batches")
+        if n_batches is None:
+            raise ValueError("Trainer: train_loader has no length; set TrainingLoopConfig.max_steps")
         if loop.max_epochs is None:
             raise ValueError(
                 "Trainer: set TrainingLoopConfig.max_epochs or max_steps"

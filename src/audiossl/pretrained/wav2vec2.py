@@ -11,9 +11,9 @@ from audiossl.modelling.model import AudioModel
 from .specs import PretrainedModelSpec
 
 WAV2VEC2_BASE_HF_REPO = "facebook/wav2vec2-base"
-WAV2VEC2_BASE_FILENAME = "model.safetensors"
+WAV2VEC2_BASE_FILENAME = "pytorch_model.bin"
 WAV2VEC2_BASE_URL_FALLBACK = (
-    "https://huggingface.co/facebook/wav2vec2-base/resolve/main/model.safetensors"
+    "https://huggingface.co/facebook/wav2vec2-base/resolve/main/pytorch_model.bin"
 )
 
 
