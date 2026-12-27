@@ -292,6 +292,11 @@ def test_failed_run_exit_one(tmp_path: Path) -> None:
     status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
     assert status["state"] == "failed"
     assert status["error"] and status["error"]["message"]
+    message = status["error"]["message"]
+    assert str(cfg) in message
+    assert "init_from.checkpoint" in message
+    assert str(tmp_path / "missing.pt") in message
+    assert "existing file" in message
 
 
 def test_identity_mismatch_refused(tmp_path: Path) -> None:

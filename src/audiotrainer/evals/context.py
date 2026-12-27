@@ -120,7 +120,7 @@ class EvalContext:
         if self._train_config is None or self._objective_state is None:
             raise RuntimeError("load_objective is unavailable: checkpoint objective state was not provided")
 
-        from audiossl.modelling.objectives import build_objective
+        from audiossl.modelling.objectives.objective import build_objective, resolve_objective_class
         from audiossl.rng import new_manual_seed_generator
         from audiossl.runtime import derive_seed
 
@@ -136,17 +136,9 @@ class EvalContext:
             augmentor = AugmentationPipeline(
                 self._train_config.trainer.augmentor, generator=aug_gen
             )
+        objective_cls = resolve_objective_class(self._train_config.objective)
         generator = None
-        from audiossl.modelling.registry import get_objective_registry
-
-        try:
-            objective_cls = get_objective_registry()[self._train_config.objective.type]
-            uses_generator = bool(getattr(objective_cls, "uses_generator", False))
-        except Exception:
-            uses_generator = getattr(self._train_config.objective, "type", None) in {
-                "jepa", "mae", "ufo", "wav2vec2", "hubert",
-            }
-        if uses_generator:
+        if objective_cls.uses_generator:
             generator = new_manual_seed_generator(
                 derive_seed(seed, "objective/masking"), rng_device
             )
