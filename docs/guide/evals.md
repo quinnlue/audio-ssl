@@ -406,15 +406,15 @@ grep -A2 '"metrics"' runs/tiny-mae/evals/clip_loss.json
 
 ## When evals run
 
-- After training, every eval in the config scores `last.pt`. The state is `evaluating`, then
-  `completed` or `evals_failed`. Training is not repeated on a rerun.
+- Final evals score `last.pt` in config order. Runs with only final evals enter `evaluating`
+  before scoring. The terminal state is `completed` or `evals_failed`.
 - With `every_n_steps`, the eval also runs every N steps and once at the end. The run saves
   `last.pt`, waits for the eval process, and goes on. Weights, optimizer and random state are
   the same as without evals.
 - Those values go to `evals/<name>.steps.jsonl`, to W&B, and to `metrics.jsonl` as
   `val/<name>/<metric>`. W&B plots validation against `val/optimizer_step`, including
   evals completed after a resume. The result at the last step is also the final result.
-- Each step is scored once, also when the run is stopped or killed and then resumed.
+- On resume, evals without a reusable result for the saved step run again.
 - To monitor `val/<name>/<metric>` with `save_best`, `run.evaluation` must be set too, so the
   data needs a validation split.
 - Adding an eval to a finished run's config and rerunning `realssl run` runs only that eval.

@@ -25,6 +25,7 @@ from audiotrainer.main_only import run_on_main
 from audiotrainer.runs.execute import Action, execute_run, plan_run
 from audiotrainer.runs.spec import RunSpecValidationError, load_run_spec
 from tests.runs.ddp_harness import run_ranks
+from tests.runs.test_evals import _worker
 from tests.runs.test_run_recovery import write_config
 
 TRAINER = {
@@ -464,10 +465,9 @@ class FingerprintedWeightReader(WeightReader):
     ]
     config.write_text(json.dumps(payload))
     run_dir = tmp_path / "run"
-    spec = load_run_spec(config)
-    result, code = execute_run(spec, run_dir, device="cpu")
-    assert code == 0
-    old_metrics = result.evals["latest"]["metrics"]
+    assert _worker(config, run_dir) == 0
+    result_path = run_dir / "result.json"
+    old_metrics = json.loads(result_path.read_text())["evals"]["latest"]["metrics"]
     for name in ("legacy_default", "legacy_fingerprinted"):
         stored = run_dir / "evals" / f"{name}.json"
         old = json.loads(stored.read_text())
@@ -480,11 +480,11 @@ class FingerprintedWeightReader(WeightReader):
     torch.save(saved, last)
     assert saved["optimizer_step"] == 1
 
-    result, code = execute_run(spec, run_dir, device="cpu")
-    assert code == 0
-    assert result.evals["latest"]["metrics"] == {"first_weight": 42.0}
-    assert result.evals["legacy_default"]["metrics"] == old_metrics
-    assert result.evals["legacy_fingerprinted"]["metrics"] == {"first_weight": 42.0}
+    assert _worker(config, run_dir) == 0
+    evals = json.loads(result_path.read_text())["evals"]
+    assert evals["latest"]["metrics"] == {"first_weight": 42.0}
+    assert evals["legacy_default"]["metrics"] == old_metrics
+    assert evals["legacy_fingerprinted"]["metrics"] == {"first_weight": 42.0}
     new = json.loads((run_dir / "evals" / "latest.json").read_text())
     assert new["checkpoint"]["optimizer_step"] == 1
     assert len(new["checkpoint"]["sha256"]) == 64

@@ -64,7 +64,8 @@ def checkpoint_meta(run_dir: Path, path: Path, step: int | None = None) -> dict[
 
 
 def probe_fingerprint(
-    request: EvalRequest, spec: RunSpec, plugins: Sequence[str] | None = None,
+    request: EvalRequest, spec: RunSpec, plugins: Sequence[str] | None = None, *,
+    should_stop: Callable[[], bool] = _never,
 ) -> str | None:
     """Check a cache candidate without executing custom fingerprint code here."""
     eval_obj = request.eval
@@ -89,7 +90,7 @@ def probe_fingerprint(
             },
             run_dir=Path(directory), device=torch.device("cpu"), on_record=receive,
             on_start=lambda index: None, on_death=lambda index, error: None,
-            should_stop=_never,
+            should_stop=should_stop,
         )
     return result
 
@@ -97,9 +98,11 @@ def probe_fingerprint(
 def stored_record(
     run_dir: Path, request: EvalRequest, checkpoint: dict[str, Any], spec: RunSpec, *,
     reuse_failed: bool = False, plugins: Sequence[str] | None = None,
+    should_stop: Callable[[], bool] = _never,
 ) -> dict[str, Any] | None:
     return match_record(
-        run_dir, request, checkpoint, lambda: probe_fingerprint(request, spec, plugins),
+        run_dir, request, checkpoint,
+        lambda: probe_fingerprint(request, spec, plugins, should_stop=should_stop),
         reuse_failed=reuse_failed,
     )
 
@@ -198,6 +201,7 @@ def run_evals_on_folder(
     meta = checkpoint_meta(run_dir, path)
     status = on_status or (lambda name: None)
     summaries: dict[str, Any] = {}
+
     def collect(request: EvalRequest, record: dict[str, Any]) -> None:
         if log_steps and request.every_n_steps is not None:
             write_step_row(run_dir, request.name, step_row(record))
@@ -207,6 +211,7 @@ def run_evals_on_folder(
     for request in requests:
         record = stored_record(
             run_dir, request, meta, spec, reuse_failed=reuse_failed, plugins=plugins,
+            should_stop=should_stop,
         )
         if record is None:
             todo.append(request)

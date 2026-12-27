@@ -100,16 +100,6 @@ def clear_work_folders(run_dir: Path) -> None:
             shutil.rmtree(folder, ignore_errors=True)
 
 
-def _exit_code(process: subprocess.Popen) -> int | None:
-    """The exit code, without reaping: until then the process group id cannot be reused."""
-    if not hasattr(os, "waitid"):
-        return process.poll()
-    info = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-    if info is None:
-        return None
-    return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
-
-
 def _tail(log: Path, start: int) -> str:
     try:
         with log.open("rb") as stream:
@@ -205,7 +195,7 @@ def _run_process(job_path, result_path, log, device, should_stop, on_wait) -> in
 def _wait_for_process(process, result_path, should_stop, on_wait) -> int | None:
     deadline = None
     last_wait = time.monotonic()
-    while (code := _exit_code(process)) is None:
+    while (code := process.poll()) is None:
         now = time.monotonic()
         if deadline is None:
             if result_path.exists():

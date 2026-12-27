@@ -676,6 +676,10 @@ def test_rerun_completed_run_without_checkpoints_keeps_completed(tmp_path: Path)
     )
     run_dir = tmp_path / "run"
     assert _worker(cfg, run_dir) == 0
+    score_path = run_dir / "evals" / "score.json"
+    old = json.loads(score_path.read_text(encoding="utf-8"))
+    del old["checkpoint"]["sha256"]
+    score_path.write_text(json.dumps(old), encoding="utf-8")
     shutil.rmtree(run_dir / "checkpoints")
     assert _worker(cfg, run_dir) == 0
     status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))

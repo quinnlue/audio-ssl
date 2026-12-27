@@ -185,7 +185,7 @@ class InTrainingEvals(Callback):
         rows: dict[str, dict[str, Any]] = {}
         todo = []
         for request in requests:
-            row = self._finished_row(request, checkpoint, final, resumed)
+            row = self._finished_row(request, checkpoint, final, resumed, should_stop)
             if row is None:
                 todo.append(request)
             else:
@@ -229,6 +229,7 @@ class InTrainingEvals(Callback):
 
     def _finished_row(
         self, request: EvalRequest, checkpoint: dict[str, Any], final: bool, resumed: bool,
+        should_stop: Callable[[], bool],
     ) -> dict[str, Any] | None:
         """This step's line, if the eval has already run at it and nothing has changed since."""
         record = self._records.get(request.name)
@@ -242,6 +243,7 @@ class InTrainingEvals(Callback):
         if final:
             record = stored_record(
                 self._run_dir, request, checkpoint, self._spec, reuse_failed=not self._retry_failed,
+                should_stop=should_stop,
             )
             if record is None:
                 return None
@@ -256,7 +258,7 @@ class InTrainingEvals(Callback):
         saved_hash = row.get("checkpoint_sha256")
         if saved_hash is not None and saved_hash != checkpoint["sha256"]:
             return None
-        fingerprint = probe_fingerprint(request, self._spec)
+        fingerprint = probe_fingerprint(request, self._spec, should_stop=should_stop)
         if saved_hash is None and fingerprint != "":
             return None
         if "result_key" in row and row["result_key"] != result_key(describe(request, fingerprint)):
