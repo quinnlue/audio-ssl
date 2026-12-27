@@ -266,3 +266,15 @@ def test_two_ranks_train_from_relative_paths(root: Path) -> None:
     config.write_text(json.dumps({**payload, "devices": 2}), encoding="utf-8")
     result = _realssl("run", "configs/run.json", "--out", "runs", "--cpu", cwd=root)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_audio_example_loads(tmp_path: Path) -> None:
+    """``examples/audio``: the script writes the splits its config names."""
+    example = Path(__file__).resolve().parents[2] / "examples" / "audio"
+    for name in ("make_data.py", "mae.json"):
+        shutil.copy(example / name, tmp_path / name)
+    subprocess.run(
+        [sys.executable, str(tmp_path / "make_data.py")], env=_env(), timeout=TIMEOUT, check=True
+    )
+    spec = load_run_spec(tmp_path / "mae.json")
+    assert spec.data.resolved_train == str(tmp_path / "data" / "train")
