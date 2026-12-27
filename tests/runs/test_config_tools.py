@@ -667,7 +667,13 @@ def test_schema_hides_operational_data_fields(data_type):
 
 
 def test_show_resolves_nested_eval_defaults_and_preserves_reuse(payload, tmp_path, capsys):
-    from audiotrainer.evals.records import describe, result_key, stored_record, write_result
+    from audiotrainer.evals.records import (
+        describe,
+        eval_fingerprint,
+        result_key,
+        stored_record,
+        write_result,
+    )
     from testkit.audio import write_tones
 
     write_tones(tmp_path / "split", count=2)
@@ -705,21 +711,23 @@ def test_show_resolves_nested_eval_defaults_and_preserves_reuse(payload, tmp_pat
     )
     assert after.to_json(resolved=True) == shown
 
-    checkpoint = {"optimizer_step": 2}
+    checkpoint = {"optimizer_step": 2, "sha256": "0" * 64}
     for original, resolved in zip(before.evals, after.evals, strict=True):
         record = {
-            **describe(original, before), "name": original.name, "state": "completed",
-            "checkpoint": checkpoint,
+            **describe(original, eval_fingerprint(original.eval, before)),
+            "name": original.name, "state": "completed", "checkpoint": checkpoint,
         }
         assert record["fingerprint"] is not None
         write_result(tmp_path, record)
-        assert stored_record(tmp_path, resolved, checkpoint, after) == record
-        assert result_key(record) == result_key(describe(resolved, after))
+        fingerprint = eval_fingerprint(resolved.eval, after)
+        assert stored_record(tmp_path, resolved, checkpoint, lambda f=fingerprint: f) == record
+        assert result_key(record) == result_key(describe(resolved, fingerprint))
 
     mixture["seed"] = 1
     copy.write_text(json.dumps(shown))
     changed = load_run_spec(copy)
-    assert stored_record(tmp_path, changed.evals[1], checkpoint, changed) is None
+    # The params alone decide this one: the fingerprint is the stored one.
+    assert stored_record(tmp_path, changed.evals[1], checkpoint, lambda: fingerprint) is None
 
 
 def test_check_reports_full_sft_objective_paths(payload, tmp_path):
