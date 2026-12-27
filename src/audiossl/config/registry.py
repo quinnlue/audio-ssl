@@ -102,6 +102,31 @@ def registered_configs(category: str) -> Mapping[str, type]:
     return MappingProxyType(_CONFIGS[category])
 
 
+def discriminator_values(cls: type) -> tuple[Any, ...]:
+    """Return the literal values declared by a dataclass's type field."""
+    hint = get_type_hints(cls).get("type")
+    return get_args(hint) if get_origin(hint) is Literal else ()
+
+
+def config_choices(
+    candidates: tuple[type, ...], *, exact_categories: bool = False
+) -> dict[Any, type]:
+    """Resolve JSON discriminator values, using the loader's built-in precedence."""
+    choices = {name: cls for cls in candidates for name in discriminator_values(cls)}
+    selected = set(candidates)
+    for category, union in CONFIG_CATEGORIES.items():
+        members = set(_union_members(union))
+        if (members == selected if exact_categories else bool(members & selected)):
+            for name, cls in registered_configs(category).items():
+                choices.setdefault(name, cls)
+    return choices
+
+
+def config_types(category: str) -> dict[str, type]:
+    """JSON discriminator strings and their config classes for a category."""
+    return config_choices(_union_members(CONFIG_CATEGORIES[category]), exact_categories=True)
+
+
 def resolve_registered_config(candidates: tuple[type, ...], type_name: str) -> type | None:
     """Find a plug-in config whose category contains any of the union ``candidates``."""
     for category, union in CONFIG_CATEGORIES.items():
@@ -142,6 +167,7 @@ def restore(state: tuple[dict[str, dict[str, type]], dict[type, Validator]]) -> 
 
 __all__ = [
     "CONFIG_CATEGORIES",
+    "config_types",
     "in_category",
     "is_registered_config",
     "register_config",

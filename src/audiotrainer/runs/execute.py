@@ -543,7 +543,7 @@ def _apply_init_weights(model: AudioModel, init_from, *, device: torch.device) -
 
 
 def _write_config(spec: RunSpec, run_dir: Path) -> None:
-    payload = spec.to_json()
+    payload = spec.to_json(resolved=True)
     payload["identity"] = run_identity(spec)
     write_json_atomic(run_dir / "config.json", payload)
 

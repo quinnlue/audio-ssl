@@ -11,11 +11,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, fields, is_dataclass
 from difflib import get_close_matches
 from pathlib import Path
-from typing import Any, Literal, get_type_hints
+from typing import Any, Literal
 
 from audiossl.config import AudioSSLTrainingConfig, load_config, validate_config
-from audiossl.config.json_loader import _build_dataclass, _build_value
-from audiossl.config.run import CheckpointConfig, RunConfig
+from audiossl.config.json_loader import _build_dataclass, error_messages
+from audiossl.config.run import RunConfig
+from audiossl.config.validation_paths import validation_message
 from audiossl.pretrained.registry import get_pretrained_spec
 
 from audiotrainer.data import DataSource
@@ -33,30 +34,6 @@ _TOP_LEVEL_KEYS = frozenset(
 _EVAL_JSON_KEYS = frozenset({"type", "name", "every_n_steps", "weights"})
 _DATA_CLASS_RESERVED = frozenset({"type"})
 _EVAL_CLASS_RESERVED = frozenset({"type", "name", "every_n_steps", "weights"})
-_RUN_KEYS = frozenset(
-    {
-        "run_dir",
-        "checkpoint",
-        "evaluation",
-        "loader",
-        "stdout_logging",
-        "log_every_n_steps",
-        "loggers",
-        "require_clean_git",
-        "provenance_mismatch",
-    }
-)
-_CHECKPOINT_KEYS = frozenset(
-    {
-        "save_dir",
-        "save_every_n_epochs",
-        "save_every_n_steps",
-        "keep_last_n",
-        "save_best",
-        "monitor",
-        "mode",
-    }
-)
 _PLACEHOLDER_RUN_DIR = "<run-dir>"
 
 
@@ -108,23 +85,32 @@ class RunSpec:
 
         return _build_run_config(self.run, os.fspath(run_dir))
 
-    def to_json(self) -> dict[str, Any]:
+    def to_json(self, *, resolved: bool = False) -> dict[str, Any]:
         """Resolved config for ``config.json`` (reloadable from another directory).
 
         File plugins are written as absolute source paths (normalized at load time).
-        Importable module names are unchanged.
+        With ``resolved``, fill in the operational run and eval defaults too.
         """
 
         return {
             "name": self.name,
             "train": _train_to_mapping(self.train),
             "data": _plugin_instance_to_mapping(self.data),
-            "evals": [_eval_request_to_mapping(request) for request in self.evals],
-            "run": _mapping_to_plain(self.run),
+            "evals": [
+                _eval_request_to_mapping(request, resolved=resolved) for request in self.evals
+            ],
+            "run": _resolved_run(self.run) if resolved else _mapping_to_plain(self.run),
             "init_from": _init_from_to_mapping(self.init_from),
             "devices": self.devices,
             "plugins": list(self.plugin_entries),
         }
+
+
+def _resolved_run(run_raw: Mapping[str, Any]) -> dict[str, Any]:
+    run = _json_safe_tree(_build_run_config(run_raw, _PLACEHOLDER_RUN_DIR))
+    del run["run_dir"]
+    del run["checkpoint"]["save_dir"]
+    return run
 
 
 def run_identity(spec: RunSpec) -> str:
@@ -148,13 +134,15 @@ def run_identity(spec: RunSpec) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def load_run_spec(path: str | Path) -> RunSpec:
+def load_run_spec(path: str | Path, *, allow_stored_identity: bool = False) -> RunSpec:
     """Load one run JSON file."""
 
     config_path = Path(path).expanduser().resolve()
     raw, read_error = _read_json_object(config_path)
     if read_error is not None:
         raise RunSpecValidationError([read_error]) from None
+    if allow_stored_identity:
+        raw.pop("identity", None)
     return load_run_spec_from_mapping(raw, config_path.parent, source_label=config_path)
 
 
@@ -242,9 +230,15 @@ def _parse_run_spec(
         return None, [f"{file_label}: run config must be a JSON object"]
 
     errors.extend(_unknown_keys(raw, _TOP_LEVEL_KEYS, file_label, ""))
-    for required in ("name", "train", "data"):
+    for required, expected in (
+        ("name", f"a string matching {_NAME_PATTERN.pattern!r}"),
+        ("train", "a JSON object with model, objective and trainer"),
+        ("data", f"a JSON object with type in {sorted(DATA_SOURCES)}"),
+    ):
         if required not in raw:
-            errors.append(f"{file_label}: missing required field {required!r}")
+            errors.append(
+                f"{file_label}: missing required field {required!r}, got <missing>; expected {expected}"
+            )
 
     evals_raw = _section(raw, "evals", file_label, errors, default=[], expected=list)
     run_raw = _section(raw, "run", file_label, errors, default={}, expected=Mapping)
@@ -267,9 +261,6 @@ def _parse_run_spec(
     if init_from_raw is not _UNSET:
         errors.extend(_validate_init_from(init_from_raw, file_label))
     errors.extend(_validate_devices(devices_raw, file_label))
-    if isinstance(evals_raw, list):
-        errors.extend(_validate_evals_json(evals_raw, file_label))
-
     plugin_entries: tuple[str, ...] = ()
     if isinstance(plugins_raw, list):
         plugin_entries = _normalize_plugin_entries(
@@ -284,19 +275,22 @@ def _parse_run_spec(
         try:
             plugin_records = tuple(load_plugins(list(plugin_entries), config_dir))
         except Exception as exc:  # noqa: BLE001
-            errors.append(_format_import_error(file_label, exc))
+            errors.append(_format_import_error(
+                f"{file_label}: plugins={plugins_raw!r}", exc
+            ))
+
+    if isinstance(evals_raw, list):
+        errors.extend(_validate_evals_json(evals_raw, file_label))
 
     train: AudioSSLTrainingConfig | None = None
     if "train" in raw:
         if not isinstance(raw["train"], Mapping):
-            errors.append(
-                f"{file_label}: train must be a mapping, got {type(raw['train']).__name__}"
-            )
+            errors.append(f"{file_label}: train must be a mapping, got {raw['train']!r}")
         else:
             try:
-                train = load_config(raw["train"], validate=True, strict_scalars=True)
+                train = load_config(raw["train"], strict_scalars=True, field_path="train")
             except Exception as exc:  # noqa: BLE001
-                errors.append(f"{file_label}: train: {exc}")
+                errors.extend(f"{file_label}: {msg}" for msg in error_messages(exc))
 
     data: DataSource | None = None
     if "data" in raw:
@@ -317,6 +311,7 @@ def _parse_run_spec(
             )
             if request is not None:
                 evals.append(request)
+                _validate_plugin(request.eval, file_label, f"evals[{index}]", errors)
 
     devices = (
         devices_raw
@@ -326,24 +321,17 @@ def _parse_run_spec(
 
     if isinstance(run_raw, Mapping):
         try:
-            validate_config(_build_run_config(run_raw, _PLACEHOLDER_RUN_DIR))
+            run = _build_run_config(run_raw, _PLACEHOLDER_RUN_DIR)
         except Exception as exc:  # noqa: BLE001
-            errors.append(f"{file_label}: run: {exc}")
-
-    for request in evals:
-        validate = getattr(request.eval, "validate", None)
-        if callable(validate):
+            errors.extend(f"{file_label}: {msg}" for msg in error_messages(exc))
+        else:
             try:
-                validate()
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"{file_label}: eval {request.name!r}: {exc}")
+                validate_config(run)
+            except (TypeError, ValueError) as exc:
+                errors.append(f"{file_label}: {validation_message(run, 'run', exc)}")
 
-    data_validate = getattr(data, "validate", None)
-    if callable(data_validate):
-        try:
-            data_validate()
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"{file_label}: data: {exc}")
+    if data is not None:
+        _validate_plugin(data, file_label, "data", errors)
 
     if errors:
         return None, errors
@@ -385,20 +373,15 @@ def _section(
     if key not in raw:
         return default
     value = raw[key]
-    if value is None:
-        if allow_null:
-            return None
-        errors.append(f"{file_label}: {key} must be a mapping or omitted, got null")
-        return _UNSET
+    if value is None and allow_null:
+        return None
     if not isinstance(value, expected):
         type_names = (
             expected.__name__
             if isinstance(expected, type)
-            else " or ".join(t.__name__ for t in expected)
+            else " or ".join("null" if t is type(None) else t.__name__ for t in expected)
         )
-        errors.append(
-            f"{file_label}: {key} must be {type_names}, got {type(value).__name__}"
-        )
+        errors.append(f"{file_label}: {key} must be {type_names}, got {value!r}")
         return _UNSET
     return value
 
@@ -407,35 +390,23 @@ def _build_run_config(run_raw: Mapping[str, Any], run_dir: str) -> RunConfig:
     run_dir = os.fspath(run_dir)
     save_dir = f"{run_dir.rstrip('/')}/checkpoints"
     raw_run = dict(run_raw)
-    checkpoint_raw = raw_run.pop("checkpoint", None)
-    if checkpoint_raw is None:
-        checkpoint = CheckpointConfig(save_dir=save_dir)
-    elif isinstance(checkpoint_raw, Mapping):
-        checkpoint_dict = dict(checkpoint_raw)
-        checkpoint_dict["save_dir"] = save_dir
-        checkpoint = _build_dataclass(
-            CheckpointConfig,
-            checkpoint_dict,
-            "run.checkpoint",
-            strict_scalars=True,
-        )
-    else:
-        raise TypeError("run.checkpoint must be a mapping")
+    checkpoint = raw_run.get("checkpoint")
+    if checkpoint is None:
+        checkpoint = {}
+    if isinstance(checkpoint, Mapping):
+        checkpoint = dict(checkpoint, save_dir=save_dir)
+    raw_run["checkpoint"] = checkpoint
+    raw_run["run_dir"] = run_dir
+    return _build_dataclass(RunConfig, raw_run, "run", strict_scalars=True)
 
-    kwargs: dict[str, Any] = {}
-    hints = get_type_hints(RunConfig)
-    for field in fields(RunConfig):
-        if field.name in {"run_dir", "checkpoint"}:
-            continue
-        if field.name not in raw_run:
-            continue
-        kwargs[field.name] = _build_value(
-            hints[field.name],
-            raw_run[field.name],
-            f"run.{field.name}",
-            strict_scalars=True,
-        )
-    return RunConfig(run_dir=run_dir, checkpoint=checkpoint, **kwargs)
+
+def _validate_plugin(instance: Any, file_label: str, path: str, errors: list[str]) -> None:
+    validate = getattr(instance, "validate", None)
+    if callable(validate):
+        try:
+            validate()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{file_label}: {validation_message(instance, path, exc)}")
 
 
 def _unknown_keys(
@@ -449,7 +420,10 @@ def _unknown_keys(
         field_path = f"{path}.{key}" if path else key
         suggestion = _suggest_key(key, allowed)
         hint = f"; did you mean {suggestion!r}?" if suggestion else ""
-        messages.append(f"{file_label}: unknown field {field_path}{hint}")
+        messages.append(
+            f"{file_label}: unknown field {field_path}={data[key]!r}; "
+            f"allowed fields: {sorted(allowed)}{hint}"
+        )
     return messages
 
 
@@ -460,7 +434,7 @@ def _suggest_key(key: str, allowed: frozenset[str]) -> str | None:
 
 def _validate_name_field(value: Any, file_label: str, field: str) -> list[str]:
     if not isinstance(value, str):
-        return [f"{file_label}: {field} must be str, got {type(value).__name__}"]
+        return [f"{file_label}: {field} must be str, got {type(value).__name__} ({value!r})"]
     if not _NAME_PATTERN.fullmatch(value):
         return [
             f"{file_label}: {field} must match {_NAME_PATTERN.pattern!r}, got {value!r}"
@@ -470,17 +444,13 @@ def _validate_name_field(value: Any, file_label: str, field: str) -> list[str]:
 
 def _validate_run_section(run: Mapping[str, Any], file_label: str) -> list[str]:
     errors: list[str] = []
-    errors.extend(_unknown_keys(run, _RUN_KEYS, file_label, "run"))
     if "run_dir" in run:
-        errors.append(f"{file_label}: run.run_dir is owned by the runner; remove it")
+        errors.append(f"{file_label}: run.run_dir={run['run_dir']!r} is owned by the runner; remove it")
     checkpoint = run.get("checkpoint")
     if isinstance(checkpoint, Mapping):
-        errors.extend(
-            _unknown_keys(checkpoint, _CHECKPOINT_KEYS, file_label, "run.checkpoint")
-        )
         if "save_dir" in checkpoint:
             errors.append(
-                f"{file_label}: run.checkpoint.save_dir is owned by the runner; remove it"
+                f"{file_label}: run.checkpoint.save_dir={checkpoint['save_dir']!r} is owned by the runner; remove it"
             )
         if (
             "save_every_n_epochs" in checkpoint
@@ -488,9 +458,9 @@ def _validate_run_section(run: Mapping[str, Any], file_label: str) -> list[str]:
             and checkpoint.get("save_every_n_epochs") is None
             and checkpoint.get("save_every_n_steps") is None
         ):
-            errors.append(f"{file_label}: run.checkpoint cannot disable checkpointing")
-    elif checkpoint is not None:
-        errors.append(f"{file_label}: run.checkpoint must be a mapping")
+            errors.append(f"{file_label}: run.checkpoint cannot disable checkpointing; "
+                "save_every_n_epochs and save_every_n_steps are both null; "
+                "set at least one to a positive integer")
     return errors
 
 
@@ -498,25 +468,22 @@ def _validate_init_from(value: Any, file_label: str) -> list[str]:
     if value is None:
         return []
     if not isinstance(value, Mapping):
-        return [f"{file_label}: init_from must be a mapping or null"]
+        return [f"{file_label}: init_from must be a mapping or null, got {value!r}"]
     keys = set(value)
     if keys - {"pretrained", "checkpoint"}:
-        extra = sorted(keys - {"pretrained", "checkpoint"})[0]
         allowed = frozenset({"pretrained", "checkpoint"})
-        hint = _suggest_key(extra, allowed)
-        suffix = f"; did you mean {hint!r}?" if hint else ""
-        return [f"{file_label}: unknown field init_from.{extra}{suffix}"]
+        return _unknown_keys(value, allowed, file_label, "init_from")
     has_pretrained = "pretrained" in value
     has_checkpoint = "checkpoint" in value
     if has_pretrained == has_checkpoint:
         return [
-            f"{file_label}: init_from must set exactly one of pretrained and checkpoint"
+            f"{file_label}: init_from must set exactly one of pretrained and checkpoint, got {value!r}"
         ]
     if has_pretrained:
         name = value["pretrained"]
         if not isinstance(name, str):
             return [
-                f"{file_label}: init_from.pretrained must be str, got {type(name).__name__}"
+                f"{file_label}: init_from.pretrained must be str, got {name!r}"
             ]
         try:
             get_pretrained_spec(name)
@@ -526,7 +493,7 @@ def _validate_init_from(value: Any, file_label: str) -> list[str]:
         path = value["checkpoint"]
         if not isinstance(path, str):
             return [
-                f"{file_label}: init_from.checkpoint must be str, got {type(path).__name__}"
+                f"{file_label}: init_from.checkpoint must be str, got {path!r}"
             ]
     return []
 
@@ -545,7 +512,7 @@ def _init_from_from_mapping(value: Any) -> InitFrom | None:
 
 def _validate_devices(value: Any, file_label: str) -> list[str]:
     if isinstance(value, bool) or not isinstance(value, int):
-        return [f"{file_label}: devices must be int, got {type(value).__name__}"]
+        return [f"{file_label}: devices must be int, got {type(value).__name__} ({value!r})"]
     if value < 1:
         return [f"{file_label}: devices must be >= 1, got {value}"]
     return []
@@ -557,29 +524,27 @@ def _validate_evals_json(evals: list[Any], file_label: str) -> list[str]:
     for index, item in enumerate(evals):
         prefix = f"evals[{index}]"
         if not isinstance(item, Mapping):
-            errors.append(f"{file_label}: {prefix} must be a mapping")
-            continue
+            continue  # _build_eval_request reports the object error.
         type_name = item.get("type")
         if not isinstance(type_name, str):
-            errors.append(f"{file_label}: {prefix}.type must be str")
-            continue
+            continue  # _build_eval_request reports the type error.
         name = item.get("name", type_name)
         name_errors = _validate_name_field(name, file_label, f"{prefix}.name")
         errors.extend(name_errors)
         if not name_errors and isinstance(name, str):
             if name in names:
-                errors.append(f"{file_label}: duplicate eval name {name!r}")
+                errors.append(f"{file_label}: {prefix}.name={name!r} is a duplicate; choose a unique name")
             names.add(name)
         weights = item.get("weights", "student")
         if weights not in ("student", "teacher"):
             errors.append(
-                f"{file_label}: {prefix}.weights must be 'student' or 'teacher'"
+                f"{file_label}: {prefix}.weights must be 'student' or 'teacher', got {weights!r}"
             )
         every = item.get("every_n_steps")
         if every is not None:
             if isinstance(every, bool) or not isinstance(every, int):
                 errors.append(
-                    f"{file_label}: {prefix}.every_n_steps must be int or null"
+                    f"{file_label}: {prefix}.every_n_steps must be int or null, got {every!r}"
                 )
             elif every < 1:
                 errors.append(
@@ -596,17 +561,14 @@ def _build_eval_request(
     plugin_records: tuple[PluginRecord, ...],
 ) -> EvalRequest | None:
     if not isinstance(item, Mapping):
-        errors.append(f"{file_label}: {field_prefix} must be a mapping")
+        errors.append(f"{file_label}: {field_prefix} must be a mapping, got {item!r}")
         return None
     type_name = item.get("type")
-    if not isinstance(type_name, str):
-        errors.append(f"{file_label}: {field_prefix}.type must be str")
-        return None
-
     plugin_payload = {
         key: value for key, value in item.items() if key not in _EVAL_JSON_KEYS
     }
-    plugin_payload["type"] = type_name
+    if "type" in item:
+        plugin_payload["type"] = type_name
     eval_instance = _build_plugin(
         EVALS,
         plugin_payload,
@@ -635,18 +597,21 @@ def _build_plugin(
     plugin_records: tuple[PluginRecord, ...],
 ) -> Any | None:
     if not isinstance(payload, Mapping):
-        errors.append(f"{file_label}: {field_prefix} must be a mapping")
+        errors.append(f"{file_label}: {field_prefix} must be a mapping, got {payload!r}")
         return None
 
     type_name = payload.get("type")
     if not isinstance(type_name, str):
-        errors.append(f"{file_label}: {field_prefix}.type must be str")
+        got = repr(type_name) if "type" in payload else "<missing>"
+        errors.append(
+            f"{file_label}: {field_prefix}.type must be one of {sorted(registry)}, got {got}"
+        )
         return None
 
     try:
         cls = registry[type_name]
     except KeyError:
-        available = ", ".join(sorted(registry))
+        available = sorted(registry)
         errors.append(
             f"{file_label}: {field_prefix}.type={type_name!r} is not registered; "
             f"available: {available}"
@@ -661,15 +626,6 @@ def _build_plugin(
         )
         return None
 
-    allowed = {field.name for field in fields(cls)}
-    unexpected = set(payload) - allowed - {"type"}
-    options = allowed | (_EVAL_JSON_KEYS if registry is EVALS else {"type"})
-    for key in sorted(unexpected):
-        suggestion = _suggest_key(key, options)
-        hint = f"; did you mean {suggestion!r}?" if suggestion else ""
-        errors.append(f"{file_label}: unknown field {field_prefix}.{key}{hint}")
-    if unexpected:
-        return None
 
     reserved = _DATA_CLASS_RESERVED if registry is DATA_SOURCES else _EVAL_CLASS_RESERVED
     for field in fields(cls):
@@ -688,7 +644,7 @@ def _build_plugin(
             strict_scalars=True,
         )
     except Exception as exc:  # noqa: BLE001
-        errors.append(f"{file_label}: {field_prefix}: {exc}")
+        errors.extend(f"{file_label}: {msg}" for msg in error_messages(exc))
         return None
 
 
@@ -705,7 +661,7 @@ def _read_json_object(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     except json.JSONDecodeError as exc:
         return None, f"{path}: {exc}"
     if not isinstance(data, dict):
-        return None, f"{path}: run config must be a JSON object"
+        return None, f"{path}: run config must be a JSON object, got {data!r}"
     return data, None
 
 
@@ -728,7 +684,7 @@ def _normalize_plugin_entries(
     for index, entry in enumerate(entries):
         if not isinstance(entry, str):
             errors.append(
-                f"{file_label}: plugins[{index}] must be str, got {type(entry).__name__}"
+                f"{file_label}: plugins[{index}] must be str, got {entry!r}"
             )
             continue
         if entry.endswith(".py"):
@@ -818,12 +774,12 @@ def _plugin_instance_to_mapping(instance: Any) -> dict[str, Any]:
     return data
 
 
-def _eval_request_to_mapping(request: EvalRequest) -> dict[str, Any]:
+def _eval_request_to_mapping(request: EvalRequest, *, resolved: bool) -> dict[str, Any]:
     mapping = _plugin_instance_to_mapping(request.eval)
     mapping["name"] = request.name
-    if request.every_n_steps is not None:
+    if resolved or request.every_n_steps is not None:
         mapping["every_n_steps"] = request.every_n_steps
-    if request.weights != "student":
+    if resolved or request.weights != "student":
         mapping["weights"] = request.weights
     return mapping
 

@@ -10,6 +10,7 @@ from pathlib import Path
 import torch
 
 from audiotrainer.runs.check import check_runs, print_status
+from audiotrainer.runs.config_tools import add_config_commands
 from audiotrainer.runs.execute import IdentityMismatchError
 from audiotrainer.runs.queue import (
     QueueInputError,
@@ -245,6 +246,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="realssl")
     sub = parser.add_subparsers(dest="command", required=True)
+    add_config_commands(sub)
 
     run = sub.add_parser("run", help="Train one or more runs from JSON configs")
     run.add_argument("configs", nargs="+", type=Path)
