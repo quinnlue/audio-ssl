@@ -2,8 +2,9 @@
 
 After a run starts, `inputs.json` records the SHA-256 of each training plugin
 source file and its local Python imports, the data fingerprint, and the SHA-256
-of a local `init_from.checkpoint` when configured. Paths in the code map are
-relative to the run folder. Plugins that register only evals use the normal
+of a local `init_from.checkpoint` when configured. Each entry in the code map is
+named `<plugin module>:<path relative to that plugin's folder>`, so the same code
+in another checkout matches. Plugins that register only evals use the normal
 eval result checks. Existing folders without `inputs.json` can still be skipped
 or resumed.
 

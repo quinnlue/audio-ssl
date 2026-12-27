@@ -477,7 +477,7 @@ def inspect_run(
     changes: tuple[str, ...] = ()
     if manifest.exists():
         try:
-            inputs = capture_inputs(spec, run_dir)
+            inputs = capture_inputs(spec)
             changes = input_changes(manifest, inputs)
         except (OSError, ValueError, SyntaxError) as exc:
             return RunPlan(Action.INVALID, error=f"{manifest}: {exc}")
@@ -987,7 +987,7 @@ def execute_run(
         evals_only = action == Action.EVALS_ONLY
         inputs = plan.inputs
         if training_action and inputs is None:
-            inputs = capture_inputs(spec, run_dir)
+            inputs = capture_inputs(spec)
         if inputs is not None:
             data_fingerprint = inputs["data_fingerprint"]
             if training_action and inputs["init_checkpoint_sha256"] == "":

@@ -132,7 +132,8 @@ def test_queue_reports_plugin_staleness_without_changing_folder(tmp_path, capsys
     run_dir = out / "train"
     assert _run(cfg, run_dir)[1] == 0
     inputs = _read(run_dir / "inputs.json")
-    assert set(inputs["code"]) == {os.path.relpath(path, run_dir) for path in (plugin, helper)}
+    names = {f"{plugin.stem}:{path.name}" for path in (plugin, helper)}
+    assert set(inputs["code"]) == names
 
     with eval_plugin.open("a") as fp:
         fp.write("# eval edit\n")
@@ -150,7 +151,7 @@ def test_queue_reports_plugin_staleness_without_changing_folder(tmp_path, capsys
     assert stale_run.returncode == 1, stale_run.stderr
     rows = [json.loads(line) for line in stale_run.stdout.splitlines()]
     stale = next(row for row in rows if row.get("state") == "stale")
-    expected = {f"plugin {os.path.relpath(path, run_dir)}" for path in (plugin, helper)}
+    expected = {f"plugin {name}" for name in names}
     assert set(stale["changes"]) == expected
     summary = {row["name"]: row for row in _read(out / "queue.json")["runs"]}
     assert set(summary["train"]["changes"]) == expected
@@ -533,3 +534,26 @@ def test_deleted_init_checkpoint_can_be_accepted_for_a_finished_run(tmp_path, mo
     assert inspect_run(spec, finished).changes == ()
     seed.write_bytes(saved + b"different")
     assert plan_run(spec, finished) == Action.STALE
+
+
+def test_identical_code_in_another_checkout_is_not_stale(tmp_path):
+    out = tmp_path / "runs"
+    configs = []
+    for checkout in ("first", "second"):
+        folder = tmp_path / checkout
+        folder.mkdir()
+        (folder / "issue14_checkout_entry.py").write_text("import issue14_checkout_helper\n")
+        (folder / "issue14_checkout_helper.py").write_text("VALUE = 1\n")
+        cfg = write_config(folder / "config.json", name="moved", max_steps=1)
+        _update(cfg, plugins=["issue14_checkout_entry.py"])
+        configs.append(cfg)
+    first = _cli("run", configs[0], "--out", out, "--cpu")
+    assert first.returncode == 0, first.stdout + first.stderr
+    before = _snapshot(out / "moved")
+    second = _cli("run", configs[1], "--out", out, "--cpu")
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert _snapshot(out / "moved") == before
+    (tmp_path / "second" / "issue14_checkout_helper.py").write_text("VALUE = 2\n")
+    changed = _cli("run", configs[1], "--out", out, "--cpu")
+    assert changed.returncode == 1
+    assert "plugin issue14_checkout_entry:issue14_checkout_helper.py" in changed.stdout + changed.stderr

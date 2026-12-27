@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from pathlib import Path
 from typing import Any
 
@@ -28,11 +27,13 @@ def capture_data_fingerprint(spec: RunSpec) -> str:
     return value if isinstance(value, str) else ""
 
 
-def capture_inputs(spec: RunSpec, run_dir: Path) -> dict[str, Any]:
+def capture_inputs(spec: RunSpec) -> dict[str, Any]:
     """Capture current inputs. Empty fingerprints are treated as unavailable."""
+    # Keyed by plugin module and the path beside it, not by where the checkout is.
     code = {
-        os.path.relpath(path, start=run_dir): digest
-        for path, digest in plugin_code_hashes(spec.plugins, training_only=True).items()
+        f"{record.module}:{path.relative_to(Path(record.path).parent).as_posix()}": digest
+        for record in spec.plugins
+        for path, digest in plugin_code_hashes((record,), training_only=True).items()
     }
     init = spec.init_from
     checkpoint = None
