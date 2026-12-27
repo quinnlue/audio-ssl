@@ -8,6 +8,7 @@ so it may change freely between a run and its resume.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Literal
@@ -58,6 +59,8 @@ class HubConfig:
 
     repo_id: str
     private: bool = True
+    #: Limit for one upload during training. ``realssl push`` has none.
+    timeout_seconds: float = 300.0
 
     def validate(self) -> None:
         part = r"[A-Za-z0-9_](?:[A-Za-z0-9._-]{0,94}[A-Za-z0-9_])?"
@@ -71,6 +74,9 @@ class HubConfig:
             raise ValueError(f"hub.repo_id={value!r}; expected 'owner/name' on Hugging Face")
         if type(self.private) is not bool:
             raise TypeError(f"hub.private={self.private!r}; expected true or false")
+        limit = self.timeout_seconds
+        if isinstance(limit, bool) or not isinstance(limit, int | float) or not 0 < limit < math.inf:
+            raise ValueError(f"hub.timeout_seconds={limit!r}; expected a number of seconds above 0")
 
 
 @dataclass(kw_only=True, frozen=True)
