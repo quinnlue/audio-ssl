@@ -14,7 +14,7 @@ from audiossl.config import (
     RunConfig,
     WandBConfig,
 )
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, IterableDataset
 
 from audiotrainer import Checkpoint, MetricsJsonlLogger, StdoutLogger, Trainer, WandBLogger, config_fingerprint
 
@@ -99,8 +99,11 @@ def test_rejects_objective_that_does_not_match_config() -> None:
         )
 
 
-def test_rejects_empty_loader() -> None:
+@pytest.mark.parametrize("max_steps", [None, 5])
+def test_rejects_empty_loader(max_steps) -> None:
     run = DEFAULT_CASE.run(num_batches=1)
+    loop = replace(run.config.trainer.loop, max_steps=max_steps)
+    run.config = replace(run.config, trainer=replace(run.config.trainer, loop=loop))
     run.loader = DataLoader(
         [],
         batch_size=run.config.trainer.batch.per_device_batch_size,
@@ -110,6 +113,26 @@ def test_rejects_empty_loader() -> None:
 
     with pytest.raises(ValueError, match="zero batches"):
         run.trainer()
+
+
+class _NoBatches(IterableDataset):
+    def __iter__(self):
+        return iter(())
+
+
+def test_loader_without_length_that_yields_nothing_stops_instead_of_looping() -> None:
+    run = DEFAULT_CASE.run(num_batches=1)
+    loop = replace(run.config.trainer.loop, max_epochs=None, max_steps=5)
+    run.config = replace(run.config, trainer=replace(run.config.trainer, loop=loop))
+    run.loader = DataLoader(
+        _NoBatches(),
+        batch_size=run.config.trainer.batch.per_device_batch_size,
+        drop_last=run.config.trainer.batch.drop_last,
+        collate_fn=collate_waveforms,
+    )
+
+    with pytest.raises(RuntimeError, match="yielded no batches in epoch 0"):
+        run.trainer().fit()
 
 
 def test_evaluation_requires_a_validation_callback() -> None:
