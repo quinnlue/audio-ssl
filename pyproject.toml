@@ -19,6 +19,7 @@ dependencies = [
     "pyarrow>=14",
     "joblib",
     "wandb",
+    "datasets>=5.2,<6",
 ]
 
 [project.scripts]

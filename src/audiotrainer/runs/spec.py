@@ -18,6 +18,7 @@ from audiossl.config.json_loader import _build_dataclass, _build_value
 from audiossl.config.run import CheckpointConfig, RunConfig
 from audiossl.pretrained.registry import get_pretrained_spec
 
+from audiotrainer.audio_data import AudioDataSource
 from audiotrainer.data import DataSource
 from audiotrainer.fingerprint import _to_plain, experiment_payload
 from audiotrainer.plugins import DATA_SOURCES, EVALS, Eval, PluginRecord, load_plugins
@@ -349,6 +350,12 @@ def _parse_run_spec(
     data_validate = getattr(data, "validate", None)
     if callable(data_validate):
         try:
+            if isinstance(data, AudioDataSource):
+                from audiossl.data.dataset import validate_audio_processor
+
+                data.resolve_paths(config_dir)
+                if train is not None:
+                    validate_audio_processor(train.model.processor, data.sample_rate, data.crop_seconds)
             data_validate()
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{file_label}: data: {exc}")

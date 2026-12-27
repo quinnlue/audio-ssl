@@ -219,6 +219,7 @@ class MelSpectrogramProcessor(BaseProcessor):
         return AudioBatch(
             x=x,
             mask=output_mask,
+            keys=batch.keys,
         )
 
     def compute_amplitude_to_db(self, batch: AudioBatch) -> AudioBatch:
@@ -241,7 +242,7 @@ class MelSpectrogramProcessor(BaseProcessor):
             x = batch.x.transpose(1, 2)
             x = self.amplitude_to_db(x)
             x = x.transpose(1, 2)
-            return AudioBatch(x=x, mask=batch.mask)
+            return AudioBatch(x=x, mask=batch.mask, keys=batch.keys)
         return batch
 
     def compute_batch_norm(self, batch: AudioBatch) -> AudioBatch:
@@ -264,7 +265,7 @@ class MelSpectrogramProcessor(BaseProcessor):
             x = batch.x.transpose(1, 2)
             x = self.batch_norm(x, batch.mask)
             x = x.transpose(1, 2)
-            return AudioBatch(x=x, mask=batch.mask)
+            return AudioBatch(x=x, mask=batch.mask, keys=batch.keys)
         return batch
 
     def reconstruction_target(self, batch: AudioBatch) -> AudioBatch:
