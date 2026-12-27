@@ -124,6 +124,16 @@ class EvalContext:
         targets = torch.cat(labels, dim=0) if saw_labels else None
         return (features, targets, keys) if return_keys else (features, targets)
 
+    @property
+    def run_spec(self):
+        """The run's config: ``train``, ``data`` and so on."""
+
+        if self._spec is None:
+            from audiotrainer.runs.spec import load_run_spec_from_run_folder
+
+            self._spec = load_run_spec_from_run_folder(self.run_dir)
+        return self._spec
+
     def loader_config(self):
         """The run's DataLoader settings (``run.loader``): workers, pinning and so on."""
 

@@ -48,7 +48,8 @@ class Eval:
     always receives its own copy.
 
     Set ``resolve_data`` when the ``data`` field holds a data source entry: its
-    relative paths are then read from the config file's folder.
+    relative paths are then read from the config file's folder, and without it the
+    fingerprint covers the run's own data.
     """
 
     operational_fields: ClassVar[frozenset[str]] = frozenset()

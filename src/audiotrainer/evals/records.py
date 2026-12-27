@@ -13,9 +13,9 @@ from typing import Any
 
 from audiotrainer.evals.rng import isolate_random_state
 from audiotrainer.evals.source import eval_source_record
-from audiotrainer.provenance import collect_provenance
+from audiotrainer.provenance import git_state
 from audiotrainer.runs.files import write_json_atomic
-from audiotrainer.runs.spec import EvalRequest
+from audiotrainer.runs.spec import EvalRequest, RunSpec
 
 SCHEMA_VERSION = 1
 
@@ -28,27 +28,41 @@ def eval_params(eval_obj: Any) -> dict[str, Any]:
     return json.loads(json.dumps(payload, default=str))
 
 
-def eval_fingerprint(eval_obj: Any) -> str | None:
-    """``Eval.fingerprint()``, or ``None`` when it cannot be computed. ``None`` never matches."""
+def compute_fingerprint(eval_obj: Any, spec: RunSpec) -> str:
+    """``Eval.fingerprint()``, plus the run's data when the eval falls back to that.
+
+    Raises what the eval or the data source raises.
+    """
     method = getattr(eval_obj, "fingerprint", None)
-    if not callable(method):
-        return ""  # A plugin from before this method may use the name for a field.
+    # A plugin from before this method may use the name for a field.
+    value = method() if callable(method) else ""
+    if not isinstance(value, str):
+        raise TypeError(f"{type(eval_obj).__name__}.fingerprint() must return str, got {value!r}")
+    if getattr(eval_obj, "resolve_data", False) and getattr(eval_obj, "data", None) is None:
+        data = spec.data.fingerprint()
+        if not isinstance(data, str) or not data:
+            raise ValueError(f"the run's data source has no fingerprint, got {data!r}")
+        value = f"{value}|run:{data}" if value else f"run:{data}"
+    return value
+
+
+def eval_fingerprint(eval_obj: Any, spec: RunSpec) -> str | None:
+    """The fingerprint, or ``None`` when it cannot be computed. ``None`` never matches."""
     try:
         with isolate_random_state():
-            value = method()
+            return compute_fingerprint(eval_obj, spec)
     except Exception:  # noqa: BLE001 — the eval process reports it
         return None
-    return value if isinstance(value, str) else None
 
 
-def describe(request: EvalRequest) -> dict[str, Any]:
+def describe(request: EvalRequest, spec: RunSpec) -> dict[str, Any]:
     """Everything apart from the checkpoint that decides an eval's result."""
     return {
         "type": getattr(type(request.eval), "type_name", type(request.eval).__name__),
         "params": eval_params(request.eval),
         "weights": request.weights,
         "source": eval_source_record(request.eval),
-        "fingerprint": eval_fingerprint(request.eval),
+        "fingerprint": eval_fingerprint(request.eval, spec),
     }
 
 
@@ -58,16 +72,13 @@ def result_key(description: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
-def new_record(request: EvalRequest, checkpoint: dict[str, Any], train_config) -> dict[str, Any]:
+def new_record(request: EvalRequest, checkpoint: dict[str, Any], spec: RunSpec) -> dict[str, Any]:
     """The content of ``evals/<name>.json`` for an eval that has no result yet."""
-    from audiossl.runtime import configure_runtime
-
-    runtime = configure_runtime(train_config.model.runtime, apply_global=False)
-    git = collect_provenance(runtime).get("git") or {}
+    git = git_state()
     return {
         "schema_version": SCHEMA_VERSION,
         "name": request.name,
-        **describe(request),
+        **describe(request, spec),
         "state": "failed",
         "metrics": {},
         "checkpoint": checkpoint,
@@ -95,7 +106,12 @@ def result_path(run_dir: Path, name: str) -> Path:
 
 
 def stored_record(
-    run_dir: Path, request: EvalRequest, checkpoint: dict[str, Any], *, reuse_failed: bool = False,
+    run_dir: Path,
+    request: EvalRequest,
+    checkpoint: dict[str, Any],
+    spec: RunSpec,
+    *,
+    reuse_failed: bool = False,
 ) -> dict[str, Any] | None:
     """The stored result, if it is still the result of this eval on this checkpoint.
 
@@ -114,7 +130,7 @@ def stored_record(
         return None
     if record.get("params") != eval_params(request.eval):
         return None
-    current = describe(request)
+    current = describe(request, spec)
     source = record.get("source") or {}
     if (
         record.get("type") != current["type"]
@@ -202,6 +218,7 @@ def write_step_row(run_dir: Path, name: str, row: dict[str, Any]) -> None:
 
 
 __all__ = [
+    "compute_fingerprint",
     "describe",
     "error_payload",
     "eval_params",

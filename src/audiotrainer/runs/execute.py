@@ -219,7 +219,7 @@ def _eval_results_missing(spec: RunSpec, run_dir: Path) -> bool:
         return any(
             not _completed_eval_result_exists(run_dir, request.name) for request in spec.evals
         )
-    return any(stored_record(run_dir, request, meta) is None for request in spec.evals)
+    return any(stored_record(run_dir, request, meta, spec) is None for request in spec.evals)
 
 
 def _assert_identity(spec: RunSpec, run_dir: Path) -> None:

@@ -25,7 +25,6 @@ from audiotrainer.runs.spec import (
     RunSpec,
     eval_entry,
     load_run_spec_from_run_folder,
-    with_device,
 )
 
 CheckpointChoice = Literal["last", "best"]
@@ -99,7 +98,7 @@ def score_requests(
         on_record(requests[index], record)
 
     def die(index: int, error: dict[str, Any]) -> None:
-        record = new_record(requests[index], checkpoint, with_device(spec.train, device))
+        record = new_record(requests[index], checkpoint, spec)
         record["error"] = error
         record["seconds"] = time.monotonic() - started[0]
         finish(index, record)
@@ -156,7 +155,7 @@ def run_evals_on_folder(
     summaries: dict[str, Any] = {}
     todo = []
     for request in requests:
-        record = stored_record(run_dir, request, meta, reuse_failed=reuse_failed)
+        record = stored_record(run_dir, request, meta, spec, reuse_failed=reuse_failed)
         if record is None:
             todo.append(request)
         else:

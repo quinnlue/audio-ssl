@@ -224,16 +224,18 @@ class InTrainingEvals(Callback):
         if not resumed:
             return None
         if final:
-            record = stored_record(self._run_dir, request, checkpoint, reuse_failed=True)
+            record = stored_record(
+                self._run_dir, request, checkpoint, self._spec, reuse_failed=True
+            )
             if record is None:
                 return None
-            row = {**step_row(record), "result_key": result_key(describe(request))}
+            row = {**step_row(record), "result_key": result_key(describe(request, self._spec))}
             write_step_row(self._run_dir, request.name, row)
             return row
         row = read_step_row(self._run_dir, request.name, checkpoint["optimizer_step"])
         if row is None or row.get("state") not in {"completed", "failed"}:
             return None
-        if "result_key" in row and row["result_key"] != result_key(describe(request)):
+        if "result_key" in row and row["result_key"] != result_key(describe(request, self._spec)):
             return None
         return row
 

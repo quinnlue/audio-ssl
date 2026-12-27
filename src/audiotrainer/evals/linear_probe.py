@@ -9,18 +9,8 @@ import torch
 from audiossl.config.run import LoaderConfig
 
 from audiotrainer.evals.context import EvalContext
-from audiotrainer.evals.data import build_data_source
+from audiotrainer.evals.data import build_data_source, eval_data_source
 from audiotrainer.plugins import Eval, register_eval
-
-
-def _data_source(payload: dict[str, Any] | None, ctx: EvalContext):
-    from audiotrainer.runs.spec import load_run_spec_from_run_folder
-
-    spec = load_run_spec_from_run_folder(ctx.run_dir)
-    batch = spec.train.trainer.batch
-    if payload is None:
-        return spec.data, batch
-    return build_data_source(payload, "linear_probe.data", spec.train.model.processor), batch
 
 
 def _ridge_weights(features: torch.Tensor, labels: torch.Tensor, l2: float) -> torch.Tensor:
@@ -76,11 +66,12 @@ class LinearProbe(Eval):
 
     def fingerprint(self) -> str:
         if self.data is None:
-            return ""  # The run's own data, whose changes make the whole run stale.
+            return ""  # The library adds the run's own data.
         return build_data_source(self.data, "linear_probe.data").fingerprint()
 
     def run(self, model, ctx: EvalContext) -> dict[str, float]:
-        source, batch = _data_source(self.data, ctx)
+        source = eval_data_source(self.data, "linear_probe.data", ctx)
+        batch = ctx.run_spec.train.trainer.batch
         batch = replace(
             batch,
             per_device_batch_size=self.batch_size,

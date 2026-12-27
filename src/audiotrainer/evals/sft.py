@@ -11,7 +11,7 @@ from audiossl.config import SFTHeadConfig, SFTObjectiveConfig, TrainerConfig, va
 from audiossl.config.json_loader import _build_value
 
 from audiotrainer.evals.context import EvalContext, batch_keys
-from audiotrainer.evals.data import build_data_source
+from audiotrainer.evals.data import build_data_source, eval_data_source
 from audiotrainer.plugins import Eval, register_eval
 
 _AUTOCAST = {"bfloat16": torch.bfloat16, "float16": torch.float16}
@@ -36,16 +36,16 @@ def _count_classes(source: Any, loader: Any) -> int | None:
 class SupervisedFineTuning(Eval):
     """Fine-tune the checkpoint on labeled data and report validation accuracy.
 
-    ``data`` is a run-config data source entry with labels and a validation split.
-    ``trainer`` is a trainer config, as under ``train.trainer``. With
+    ``data`` is a run-config data source entry with labels and a validation split,
+    by default the run's own. ``trainer`` is a trainer config, as under ``train.trainer``. With
     ``freeze_backbone`` only the classification head is trained. ``head`` defaults
     to one linear layer.
     """
 
     resolve_data = True
 
-    data: dict[str, Any]
     trainer: dict[str, Any]
+    data: dict[str, Any] | None = None
     freeze_backbone: bool = False
     backbone_lr_scale: float = 1.0
     label_smoothing: float = 0.0
@@ -73,10 +73,12 @@ class SupervisedFineTuning(Eval):
         validate_config(self._objective(2 if self.num_classes is None else self.num_classes))
 
     def fingerprint(self) -> str:
+        if self.data is None:
+            return ""  # The library adds the run's own data.
         return build_data_source(self.data, "sft.data").fingerprint()
 
     def run(self, model, ctx: EvalContext) -> dict[str, float]:
-        source = build_data_source(self.data, "sft.data", model.config.processor)
+        source = eval_data_source(self.data, "sft.data", ctx)
         trainer = _build_value(TrainerConfig, self.trainer, "sft.trainer", strict_scalars=True)
         loader = ctx.loader_config()
         val = source.make_val_loader(
@@ -91,7 +93,7 @@ class SupervisedFineTuning(Eval):
         num_classes = found if self.num_classes is None else self.num_classes
         if num_classes is None or num_classes < 2:
             raise ValueError(
-                f"sft.data.type={self.data['type']!r} has {num_classes or 'no known'} classes, but "
+                f"sft.data (type {source.type_name!r}) has {num_classes or 'no known'} classes, but "
                 "fine-tuning needs labels of at least 2. Set sft.num_classes, or use labeled data."
             )
         if found is not None and found > num_classes:

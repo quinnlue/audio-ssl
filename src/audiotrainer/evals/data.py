@@ -9,6 +9,7 @@ from audiossl.config.json_loader import _build_dataclass
 
 from audiotrainer.audio_data import AudioDataSource
 from audiotrainer.data import DataSource
+from audiotrainer.evals.context import EvalContext
 from audiotrainer.plugins import DATA_SOURCES
 
 
@@ -32,4 +33,11 @@ def build_data_source(payload: Mapping[str, Any], field: str, processor: Any = N
     return source
 
 
-__all__ = ["build_data_source"]
+def eval_data_source(payload: Mapping[str, Any] | None, field: str, ctx: EvalContext) -> DataSource:
+    """The data source of an eval's ``data`` field, or the run's own when it is left out."""
+    if payload is None:
+        return ctx.run_spec.data
+    return build_data_source(payload, field, ctx.run_spec.train.model.processor)
+
+
+__all__ = ["build_data_source", "eval_data_source"]

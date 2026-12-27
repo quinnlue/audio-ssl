@@ -20,7 +20,12 @@ import audiotrainer.synthetic_data  # noqa: F401
 from audiossl.runtime import apply_global_runtime, derive_seed
 from audiotrainer.evals.context import PREDICTIONS_FILENAME, EvalContext
 from audiotrainer.evals.metrics import normalize_eval_metrics
-from audiotrainer.evals.records import error_payload, new_record, step_folder
+from audiotrainer.evals.records import (
+    compute_fingerprint,
+    error_payload,
+    new_record,
+    step_folder,
+)
 from audiotrainer.evals.rng import isolate_random_state
 from audiotrainer.evals.weights import build_model, load_checkpoint_payload, load_eval_weights
 from audiotrainer.plugins import load_plugins
@@ -67,12 +72,11 @@ def _score(request: EvalRequest, job: dict[str, Any], spec: RunSpec, train_confi
     device = torch.device(job["device"])
     run_dir = Path(job["run_dir"])
     seed = derive_seed(train_config.model.runtime.seed, request.name)
-    record = new_record(request, checkpoint, train_config)
+    record = new_record(request, checkpoint, spec)
     started = time.monotonic()
     try:
         if record["fingerprint"] is None:
-            value = request.eval.fingerprint()  # Raises the error that hid the fingerprint.
-            raise TypeError(f"{record['type']}.fingerprint() must return str, got {value!r}")
+            record["fingerprint"] = compute_fingerprint(request.eval, spec)  # Shows the error.
         out_dir = step_folder(run_dir, request.name, checkpoint["optimizer_step"])
         _clear_outputs(out_dir)
         _reset_process(train_config)

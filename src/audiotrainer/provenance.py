@@ -22,7 +22,7 @@ def _package_version(name: str) -> str | None:
         return None
 
 
-def _git_state() -> dict[str, Any]:
+def git_state() -> dict[str, Any]:
     root = Path(__file__).resolve().parents[2]
     try:
         commit = subprocess.run(
@@ -79,7 +79,7 @@ def collect_provenance(applied_runtime: AppliedRuntimeConfig) -> dict[str, Any]:
         "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
         "float32_matmul_precision": matmul_precision,
         "allow_tf32": allow_tf32,
-        "git": _git_state(),
+        "git": git_state(),
     }
 
 
@@ -97,4 +97,4 @@ def assert_clean_git(provenance: dict[str, Any]) -> None:
         )
 
 
-__all__ = ["assert_clean_git", "collect_provenance"]
+__all__ = ["assert_clean_git", "collect_provenance", "git_state"]
