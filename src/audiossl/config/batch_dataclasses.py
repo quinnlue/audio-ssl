@@ -32,6 +32,7 @@ class AudioBatch:
 
     ``labels`` optionally carries per-example class indices with shape ``(B,)``
     and dtype ``torch.long`` for supervised objectives such as SFT classification.
+    ``keys`` optionally names each example in batch order.
     """
 
     x: torch.Tensor
@@ -39,6 +40,7 @@ class AudioBatch:
     positions: torch.Tensor | None = None
     num_prefix_tokens: int = 0
     labels: torch.Tensor | None = None
+    keys: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.num_prefix_tokens, bool) or not isinstance(
@@ -66,6 +68,14 @@ class AudioBatch:
                 raise ValueError(
                     "AudioBatch.positions must match mask shape, "
                     f"got {tuple(self.positions.shape)} and {tuple(self.mask.shape)}"
+                )
+        if self.keys is not None:
+            if not isinstance(self.keys, tuple) or not all(isinstance(key, str) for key in self.keys):
+                raise TypeError("AudioBatch.keys must be a tuple of strings or None")
+            if isinstance(self.x, torch.Tensor) and len(self.keys) != self.x.shape[0]:
+                raise ValueError(
+                    f"AudioBatch.keys length must match batch.x, got {len(self.keys)} "
+                    f"and {self.x.shape[0]}"
                 )
         if self.labels is not None:
             if not isinstance(self.labels, torch.Tensor):

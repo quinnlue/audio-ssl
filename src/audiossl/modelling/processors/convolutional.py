@@ -173,4 +173,4 @@ class ConvolutionalProcessor(BaseProcessor):
 
         x = self.conv_layers(waveform).transpose(1, 2)
 
-        return AudioBatch(x=x, mask=output_mask)
+        return AudioBatch(x=x, mask=output_mask, keys=batch.keys)

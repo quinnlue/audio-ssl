@@ -36,3 +36,4 @@ htmlcov/
 /src.zip
 /.claude/worktrees/
 /runs/
+/examples/audio/data/

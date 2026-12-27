@@ -10,6 +10,7 @@ from pathlib import Path
 import torch
 
 from audiotrainer.runs.check import check_runs, print_status
+from audiotrainer.runs.data_cli import add_data_parser
 from audiotrainer.runs.execute import IdentityMismatchError
 from audiotrainer.runs.queue import (
     QueueInputError,
@@ -309,6 +310,8 @@ def main(argv: list[str] | None = None) -> int:
     ev.add_argument("--gpus", type=str, default=None)
     ev.add_argument("--json", action="store_true")
     ev.set_defaults(func=cmd_eval)
+
+    add_data_parser(sub)
 
     args = parser.parse_args(argv)
     try:

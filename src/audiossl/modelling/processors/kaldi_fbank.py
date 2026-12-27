@@ -15,6 +15,13 @@ from .kaldi_compliance import fbank_batch as kaldi_fbank_batch
 _FRAME_LENGTH_MS = 25.0
 
 
+def kaldi_frame_parameters(config: KaldiFbankProcessorConfig) -> tuple[int, int]:
+    return (
+        int(config.sr * _FRAME_LENGTH_MS / 1000.0),
+        int(config.sr * config.frame_shift_ms / 1000.0),
+    )
+
+
 class KaldiFbankProcessor(BaseProcessor):
     """Convert raw waveform batches to normalized Kaldi fbank features.
 
@@ -37,8 +44,7 @@ class KaldiFbankProcessor(BaseProcessor):
                 f"got {type(config).__name__}"
             )
         self.config = config
-        self.window_size = int(config.sr * _FRAME_LENGTH_MS / 1000.0)
-        self.window_shift = int(config.sr * config.frame_shift_ms / 1000.0)
+        self.window_size, self.window_shift = kaldi_frame_parameters(config)
         if self.window_size <= 0 or self.window_shift <= 0:
             raise ValueError(
                 "KaldiFbankProcessor requires positive window size and shift, got "
@@ -137,7 +143,9 @@ class KaldiFbankProcessor(BaseProcessor):
         mel = self._pad_or_truncate_batch(mel)
         features = self._normalize(mel)
 
-        return AudioBatch(x=features, mask=self.output_mask(mask).to(features.device))
+        return AudioBatch(
+            x=features, mask=self.output_mask(mask).to(features.device), keys=batch.keys
+        )
 
 
 __all__ = ["KaldiFbankProcessor"]
