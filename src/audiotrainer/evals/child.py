@@ -121,7 +121,10 @@ def main(job_path: str) -> None:
     entries = job["evals"]
     # In the order the parent loaded them, so both name the same source files.
     records = load_plugins(job["plugins"], "/")
-    spec = load_run_spec_from_mapping(job["spec"], job["run_dir"], source_label="run config")
+    # The run's own data may be gone; an eval that reads it fails with its own message.
+    spec = load_run_spec_from_mapping(
+        job["spec"], job["run_dir"], source_label="run config", data_must_exist=False
+    )
     requests = build_eval_requests([entry["eval"] for entry in entries], "eval", records)
     device = torch.device(job["device"])
     train_config = with_device(spec.train, device)

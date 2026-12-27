@@ -18,7 +18,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
-from .decode import DECODERS, PCM_DTYPES, decoded_frame_count, open_audio
+from .decode import DECODERS, PCM_DTYPES, check_complete, decoded_frame_count, open_audio
 
 if TYPE_CHECKING:
     from datasets import Dataset, Features
@@ -205,6 +205,7 @@ def _audio_metadata(
     try:
         with open_audio(payload, decoder, sampling_rate=rate, channels=channels) as clip:
             count = decoded_frame_count(clip)
+            check_complete(clip, payload, count)
             if count < 1:
                 raise ValueError("expected at least one audio frame")
             return count, clip.samplerate

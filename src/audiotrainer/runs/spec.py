@@ -17,6 +17,7 @@ from typing import Any, Literal, get_type_hints
 from audiossl.config import AudioSSLTrainingConfig, load_config, validate_config
 from audiossl.config.json_loader import _build_dataclass, _build_value
 from audiossl.config.run import CheckpointConfig, RunConfig
+from audiossl.data.dataset import validate_audio_teacher
 from audiossl.pretrained.registry import get_pretrained_spec
 
 from audiotrainer.audio_data import AudioDataSource, resolve_eval_data
@@ -199,11 +200,16 @@ def load_run_spec_from_mapping(
     config_dir: str | Path,
     *,
     source_label: str | Path | None = None,
+    data_must_exist: bool = True,
 ) -> RunSpec:
-    """Load a run spec from parsed JSON (for ``config.json`` in a run folder)."""
+    """Load a run spec from parsed JSON (for ``config.json`` in a run folder).
+
+    With ``data_must_exist=False`` local audio splits are not opened here, only
+    when something loads them.
+    """
 
     label = Path(source_label) if source_label is not None else Path(config_dir)
-    spec, errors = _parse_run_spec(data, label, Path(config_dir))
+    spec, errors = _parse_run_spec(data, label, Path(config_dir), data_must_exist=data_must_exist)
     if errors:
         raise RunSpecValidationError(errors)
     if spec is None:
@@ -222,7 +228,10 @@ def load_run_spec_from_run_folder(run_dir: str | Path) -> RunSpec:
         raise RunSpecValidationError([read_error]) from None
     payload = dict(raw)
     payload.pop("identity", None)
-    return load_run_spec_from_mapping(payload, run_dir, source_label=config_path)
+    # Scoring a run does not need its training data, which may have moved.
+    return load_run_spec_from_mapping(
+        payload, run_dir, source_label=config_path, data_must_exist=False
+    )
 
 
 def load_run_specs(paths: Sequence[str | Path]) -> list[RunSpec]:
@@ -270,6 +279,8 @@ def _parse_run_spec(
     raw: Mapping[str, Any],
     source_label: Path,
     config_dir: Path,
+    *,
+    data_must_exist: bool = True,
 ) -> tuple[RunSpec | None, list[str]]:
     file_label = str(source_label)
     errors: list[str] = []
@@ -372,7 +383,9 @@ def _parse_run_spec(
         if callable(validate):
             try:
                 validate()
-                resolve_eval_data(request.eval, config_dir, processor)
+                resolve_eval_data(
+                    request.eval, config_dir, processor, must_exist=data_must_exist
+                )
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{file_label}: eval {request.name!r}: {exc}")
 
@@ -381,7 +394,10 @@ def _parse_run_spec(
         try:
             if isinstance(data, AudioDataSource):
                 data.prepare(config_dir, processor)
-            data_validate()
+                if train is not None:
+                    validate_audio_teacher(train.objective, data.sample_rate)
+            if data_must_exist or not isinstance(data, AudioDataSource):
+                data_validate()
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{file_label}: data: {exc}")
 

@@ -159,7 +159,7 @@ def test_kaldi_limit_is_the_processors_own_frame_count(sr: int) -> None:
             validate_audio_processor(config, sr, samples / sr)
 
 
-@pytest.mark.parametrize("processor", [c.melspec(), c.kaldi_fbank()])
+@pytest.mark.parametrize("processor", [c.melspec(), c.kaldi_fbank(), c.wav2vec2_processor()])
 def test_processor_rate_must_match(processor) -> None:
     with pytest.raises(ValueError, match=r"data.sample_rate=8000, expected .*processor.sr=16000"):
         validate_audio_processor(processor, 8_000, 0.02)
