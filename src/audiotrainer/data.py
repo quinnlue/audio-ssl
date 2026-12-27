@@ -82,6 +82,12 @@ class DataSource(DataModule):
         reads across all devices, or ``None`` without ``loop.max_steps``.
         """
 
+    def prepare_training_run(
+        self, run_dir: Path, train: AudioSSLTrainingConfig, devices: int, *, resume: bool = False
+    ) -> None:
+        """Prepare a configured run, including data that needs the batch or loop settings."""
+        self.prepare_run(run_dir, num_positions=run_positions(train, devices), resume=resume)
+
     def use_run(self, run_dir: Path, *, num_positions: int | None) -> None:
         """Optional hook for a DDP rank, to use what :meth:`prepare_run` wrote."""
 

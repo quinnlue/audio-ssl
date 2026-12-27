@@ -7,6 +7,7 @@ import json
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from itertools import islice
 from pathlib import Path
 from typing import ClassVar
 
@@ -14,7 +15,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from audiossl.config import BatchConfig
+from audiossl.config import AudioSSLTrainingConfig, BatchConfig
 from audiossl.config.json_loader import _build_dataclass
 from audiossl.config.run import LoaderConfig
 from audiossl.data.dataset import (
@@ -33,10 +34,11 @@ from audiossl.data.mixture import (
     shared_labels,
     source_summary,
 )
-from audiossl.data.sampler import ScheduleSampler
+from audiossl.data.sampler import ResumableSampler, ScheduleSampler
 from audiossl.data.schedule import WEIGHT_UNITS, Schedule, SourceRows, integer_weights
+from audiossl.runtime import derive_seed
 
-from .data import DataSource, make_loader
+from .data import DataSource, make_loader, run_positions
 from .plugins import register_data
 
 _SPLITS = ("train", "val")
@@ -111,6 +113,10 @@ class LocalAudioSource(DataSource):
             dataset, replace(batch, shuffle=False, drop_last=False), loader,
             generator=generator, collate_fn=collate_audio,
         )
+
+    def summary_for_run(self, train: AudioSSLTrainingConfig, devices: int) -> dict:
+        """Summarize the data planned for the configured run."""
+        return self.summary(run_positions(train, devices))
 
     def _refuse_changed_data(self, run_dir: Path, *, resume: bool) -> None:
         """Before a resume overwrites what the run trained on so far."""
@@ -207,36 +213,99 @@ class AudioDataSource(LocalAudioSource):
             rank=rank, world_size=world_size, carry_epoch=True,
         )
 
-    def summary(self, num_positions: int | None) -> dict:
-        """What a run of ``num_positions`` examples trains on."""
+    def summary_for_run(self, train: AudioSSLTrainingConfig, devices: int) -> dict:
+        return self.summary(None, train=train, devices=devices)
+
+    def summary(
+        self, num_positions: int | None, *,
+        train: AudioSSLTrainingConfig | None = None, devices: int = 1,
+    ) -> dict:
+        """Report the planned positions and cropped duration."""
         split = load_split(self._path("train"), self._filter_paths())
-        seconds = float(split.micros(self.crop_seconds).sum()) / 1e6
-        passes = None if num_positions is None else num_positions / len(split.kept)
+        seconds = None
+        if train is not None:
+            num_positions, seconds = _audio_plan(split.micros(self.crop_seconds), train, devices)
         row = source_summary(
             split,
             written_path=self.train,
             written_filters=self.filters or [],
             positions=num_positions,
             total_positions=num_positions,
-            # A pass trains every kept example once.
-            seconds=None if passes is None else seconds * passes,
-            total_seconds=None if passes is None else seconds * passes,
-            passes=passes,
+            seconds=seconds,
+            total_seconds=seconds,
+            passes=None if num_positions is None else num_positions / len(split.kept),
         )
         return {
             "type": "audio",
+            "counts": "planned",
             "crop_seconds": float(self.crop_seconds),
             "positions": num_positions,
             "data_fingerprint": self.fingerprint(),
             "sources": [row],
         }
 
+    def prepare_training_run(
+        self, run_dir: Path, train: AudioSSLTrainingConfig, devices: int, *, resume: bool = False
+    ) -> None:
+        self.prepare_run(run_dir, num_positions=None, resume=resume, train=train, devices=devices)
+
     def prepare_run(
-        self, run_dir: Path, *, num_positions: int | None, resume: bool = False
+        self, run_dir: Path, *, num_positions: int | None, resume: bool = False,
+        train: AudioSSLTrainingConfig | None = None, devices: int = 1,
     ) -> None:
         if self.filters:
             self._refuse_changed_data(run_dir, resume=resume)
-            _write_summary(run_dir, self.summary(num_positions))
+            _write_summary(run_dir, self.summary(num_positions, train=train, devices=devices))
+
+
+def _audio_plan(
+    micros: np.ndarray, train: AudioSSLTrainingConfig, devices: int,
+) -> tuple[int, float]:
+    """Examples and cropped seconds for the ordinary sampler, assuming every step succeeds."""
+    batch, loop = train.trainer.batch, train.trainer.loop
+    size, accum = batch.per_device_batch_size, batch.gradient_accumulation_steps
+    samplers = [
+        ResumableSampler(
+            len(micros), batch_size=size, shuffle=batch.shuffle, generator=torch.Generator(),
+            drop_last=batch.drop_last, rank=rank, world_size=devices,
+        )
+        for rank in range(devices)
+    ]
+    per_rank = len(samplers[0])
+    batches = per_rank // size if batch.drop_last else math.ceil(per_rank / size)
+    if batches == 0:
+        return 0, 0.0
+    steps_per_epoch = math.ceil(batches / accum)
+    limits = [limit for limit in (
+        loop.max_steps, None if loop.max_epochs is None else loop.max_epochs * steps_per_epoch,
+    ) if limit is not None]
+    epochs, tail_steps = divmod(min(limits), steps_per_epoch)
+    epoch_rows = min(per_rank, batches * size)
+    tail_rows = min(per_rank, tail_steps * accum * size)
+    positions = (epochs * epoch_rows + tail_rows) * devices
+
+    def epoch_micros(epoch: int, rows: int) -> int:
+        seed = derive_seed(train.model.runtime.seed, f"data/epoch/{epoch}")
+        total = 0
+        for sampler in samplers:
+            sampler.seed_epoch(seed)
+            indices = np.fromiter(islice(sampler, rows), dtype=np.int64, count=rows)
+            total += sum(map(int, micros[indices]))
+        return total
+
+    if int(micros.min()) == int(micros.max()):
+        return positions, positions * int(micros[0]) / 1e6
+    total = 0
+    if epochs:
+        if epoch_rows * devices == len(micros):
+            total = epochs * sum(map(int, micros))
+        elif not batch.shuffle:
+            total = epochs * epoch_micros(0, epoch_rows)
+        else:
+            total = sum(epoch_micros(epoch, epoch_rows) for epoch in range(epochs))
+    if tail_rows:
+        total += epoch_micros(epochs, tail_rows)
+    return positions, total / 1e6
 
 
 @dataclass(kw_only=True)
@@ -407,20 +476,21 @@ class MixtureDataSource(LocalAudioSource):
             taken = schedule.count(num_positions)
         seconds = schedule.seconds(taken)
         rows = []
-        for source, split, positions, trained in zip(self.sources, self._load(), taken, seconds):
+        for source, split, positions, planned_seconds in zip(self.sources, self._load(), taken, seconds):
             row = source_summary(
                 split,
                 written_path=source.path,
                 written_filters=source.filters or [],
                 positions=positions,
                 total_positions=num_positions,
-                seconds=trained,
+                seconds=planned_seconds,
                 total_seconds=sum(seconds),
                 passes=positions / len(split.kept),
             )
             rows.append({"weight": source.weight, **row})
         return {
             "type": "mixture",
+            "counts": "planned",
             "weight_unit": self.weight_unit,
             "seed": self.seed,
             "crop_seconds": float(self.crop_seconds),

@@ -1096,9 +1096,8 @@ def execute_run(
             interrupt_cb = _InterruptCallback(stop, run_dir)
             interrupt_cb.check_startup()
             status_cb = _StatusCallback(run_dir, status)
-            spec.data.prepare_run(
-                run_dir,
-                num_positions=run_positions(train_config, spec.devices),
+            spec.data.prepare_training_run(
+                run_dir, train_config, spec.devices,
                 resume=resume_from is not None,
             )
             if spec.devices > 1:
