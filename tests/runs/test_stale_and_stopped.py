@@ -570,3 +570,37 @@ def test_unimported_local_file_with_a_syntax_error_is_hashed_not_parsed(tmp_path
     assert set(before) == {plugin, broken}
     broken.write_text("def still_broken(:\n")
     assert plugin_code_hashes(records, training_only=True)[broken] != before[broken]
+
+
+def test_stopped_after_a_kill_before_the_first_checkpoint_restarts(tmp_path, monkeypatch):
+    cfg = write_config(tmp_path / "config.json", max_steps=4, save_every=100)
+    run_dir = tmp_path / "run"
+    hook = execute._InterruptCallback.on_optimizer_step
+
+    def interrupt(callback, state, ctx):
+        callback._stop.requested = True
+        hook(callback, state, ctx)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(execute._InterruptCallback, "on_optimizer_step", interrupt)
+        assert _run(cfg, run_dir)[1] == 4
+    # What a kill at step 3 leaves behind: still "running", with no checkpoint.
+    (run_dir / "checkpoints" / "last.pt").unlink()
+    _update(run_dir / "status.json", state="running", optimizer_step=3)
+    request_stop(run_dir, "dead worker")
+    assert _run(cfg, run_dir)[0].state == "stopped"
+
+    assert plan_run(load_run_spec(cfg), run_dir, resume_stopped=True) == Action.START
+    build = execute._build_trainer
+    seen = []
+
+    def watch(*args, **kwargs):
+        seen.append(_read(run_dir / "status.json")["optimizer_step"])
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(execute, "_build_trainer", watch)
+    result, code = _run(cfg, run_dir, resume_stopped=True)
+    assert code == 0 and result.state == "completed" and result.optimizer_steps == 4
+    assert seen == [0]
+    assert _read(run_dir / "attempts" / "0002.json")["resumed_from_optimizer_step"] is None
+    assert len((run_dir / "metrics.jsonl").read_text().splitlines()) > 0

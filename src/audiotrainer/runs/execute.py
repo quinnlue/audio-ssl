@@ -414,11 +414,8 @@ def _plan_action(
     if state == "stopped":
         if status.get("training_finished"):
             return Action.EVALS_ONLY, None
-        if last.is_file():
-            return Action.RESUME, None
-        if status.get("optimizer_step") == 0:
-            return Action.START, None
-        return Action.INVALID, f"{last} is required to resume a stopped run"
+        # With no checkpoint there is nothing to continue: train again from step 0.
+        return (Action.RESUME if last.is_file() else Action.START), None
     raise AssertionError(f"Unhandled run state: {state!r}")
 
 
@@ -1046,7 +1043,10 @@ def execute_run(
             "pid": os.getpid(),
             "started_at": started_at,
             "updated_at": _utc_now(),
-            "optimizer_step": _known_optimizer_step(run_dir, last_ckpt, resumed_step),
+            "optimizer_step": (
+                0 if training_action and resume_from is None
+                else _known_optimizer_step(run_dir, last_ckpt, resumed_step)
+            ),
             "total_optimizer_steps": total_steps,
             "current_eval": None,
             "error": None,
