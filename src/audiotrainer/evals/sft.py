@@ -9,7 +9,7 @@ import torch
 
 from audiossl.config import SFTHeadConfig, SFTObjectiveConfig, TrainerConfig, validate_config
 from audiossl.config.json_loader import _build_value
-from audiossl.config.validation_paths import validate_child
+from audiossl.config.validation_paths import validate_child, validation_message
 
 from audiotrainer.evals.context import EvalContext, batch_keys
 from audiotrainer.evals.data import build_data_source, eval_data_source
@@ -71,7 +71,11 @@ class SupervisedFineTuning(Eval):
             raise ValueError("sft.trainer.devices is not a field: an eval trains on one device")
         trainer = _build_value(TrainerConfig, self.trainer, "sft.trainer", strict_scalars=True)
         validate_child("trainer", trainer, validate_config)
-        validate_config(self._objective(2 if self.num_classes is None else self.num_classes))
+        objective = self._objective(2 if self.num_classes is None else self.num_classes)
+        try:
+            validate_config(objective)
+        except (TypeError, ValueError) as exc:
+            raise type(exc)(validation_message(objective, "sft", exc)) from exc
 
     def fingerprint(self) -> str:
         if self.data is None:

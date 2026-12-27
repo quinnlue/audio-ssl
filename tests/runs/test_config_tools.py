@@ -720,3 +720,21 @@ def test_show_resolves_nested_eval_defaults_and_preserves_reuse(payload, tmp_pat
     copy.write_text(json.dumps(shown))
     changed = load_run_spec(copy)
     assert stored_record(tmp_path, changed.evals[1], checkpoint, changed) is None
+
+
+def test_check_reports_full_sft_objective_paths(payload, tmp_path):
+    payload["evals"] = [
+        {"type": "sft", "trainer": payload["train"]["trainer"], "num_classes": 1},
+        {
+            "type": "sft", "name": "bad-head", "trainer": payload["train"]["trainer"],
+            "head": {"depth": 1, "dropout_p": 2.0},
+        },
+    ]
+    path = tmp_path / "eval-objective-errors.json"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(RunSpecValidationError) as exc:
+        load_run_spec(path)
+    classes, head = exc.value.messages
+    assert classes.startswith(f"{path}: evals[0].num_classes=1")
+    assert head.startswith(f"{path}: evals[1].head.dropout_p=2.0")
