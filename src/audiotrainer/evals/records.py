@@ -138,13 +138,13 @@ def stored_record(
         return None
     if record.get("checkpoint") != checkpoint or record.get("weights") != request.weights:
         return None
-    type_name = request.eval.type_name
     params = eval_params(request.eval)
     stored_params = record.get("params")
-    if stored_params != params and _comparison_params(type_name, stored_params) != _comparison_params(
-        type_name, params
-    ):
-        return None
+    if stored_params != params:
+        cls = type(request.eval)
+        type_name = getattr(cls, "type_name", cls.__name__)
+        if _comparison_params(type_name, stored_params) != _comparison_params(type_name, params):
+            return None
     current = describe(request, spec)
     source = record.get("source") or {}
     if (
