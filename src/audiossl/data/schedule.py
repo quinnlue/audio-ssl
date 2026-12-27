@@ -49,7 +49,11 @@ def cropped_micros(durations: np.ndarray, crop_seconds: float) -> np.ndarray:
 
 
 def integer_weights(weights: Sequence[float]) -> list[int]:
-    """The smallest integers in the ratio of ``weights``: 0.7 and 0.3 give 7 and 3."""
+    """The smallest integers in the ratio of ``weights``: 0.7 and 0.3 give 7 and 3.
+
+    Weights with no common denominator below ``2**53`` are rounded to 52-bit
+    ratios, so every weight stays exact as a float.
+    """
     fractions = []
     for weight in weights:
         if type(weight) not in (int, float) or not 0 < weight < math.inf:
@@ -63,7 +67,8 @@ def integer_weights(weights: Sequence[float]) -> list[int]:
     divisor = math.gcd(*integers)
     integers = [value // divisor for value in integers]
     if max(integers) >= 2**53:
-        raise ValueError(f"weights={list(weights)!r}, expected ratios with at most 15 digits")
+        largest = max(fractions)
+        integers = [max(1, round(fraction / largest * 2**52)) for fraction in fractions]
     return integers
 
 
