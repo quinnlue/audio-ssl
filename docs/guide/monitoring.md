@@ -87,6 +87,55 @@ validations at steps [4, 8]
 {"error": null, "name": "tiny-mae", "optimizer_step": 8, "seconds_since_update": ..., "state": "completed", "total_optimizer_steps": 8}
 ```
 
+## Requesting a stop
+
+A monitor can stop runs without signalling any process:
+`realssl stop RUN_DIR... --reason "text"`. It writes `stop_requested.json` into each run
+folder and returns at once; read `status.json` to see when the run has stopped.
+
+<!-- file: long.py -->
+```python
+import json
+
+config = json.load(open("mae.json"))
+config["name"] = "long-mae"
+config["run"] = {}
+config["train"]["trainer"]["loop"]["max_steps"] = 1000
+json.dump(config, open("long.json", "w"), indent=2)
+```
+
+<!-- run -->
+```bash
+python long.py
+realssl run long.json --cpu --out runs > queue.log 2>&1 &
+queue=$!
+until [ -s runs/long-mae/metrics.jsonl ] || ! kill -0 $queue; do sleep 0.2; done
+realssl stop runs/long-mae --reason "loss is flat"
+wait $queue
+cat queue.log
+realssl status runs
+realssl run long.json --cpu --out runs
+realssl run long.json --cpu --out runs --resume-stopped
+```
+
+<!-- output -->
+```text
+runs/long-mae: stop requested
+long-mae: stopped
+0 completed, 0 failed, 1 stopped, 0 other
+long-mae: stopped  step .../1000  updated ... ago  reason: loss is flat
+1 runs: 0 to start, 0 to resume, 0 done, 1 stopped
+long-mae: completed
+```
+
+- Training stops after the current optimizer step, saves `checkpoints/last.pt` and records
+  the state. Validation already running finishes first. All devices of a run stop together.
+- A queued run stops before training. A running eval gets 2 seconds to finish and is then
+  ended; finished results are kept.
+- A run that already ended (`completed`, `failed`, `evals_failed`) keeps its state.
+- A normal rerun skips a `stopped` run, and stopped runs do not make the exit code fail.
+  `--resume-stopped` continues it. `realssl eval` can score it if it has a checkpoint.
+
 ## status.json
 
 The current state of a run.
@@ -95,7 +144,7 @@ The current state of a run.
 |---|---|
 | `schema_version` | 1 |
 | `name` | Run name |
-| `state` | `pending`, `running`, `evaluating`, `completed`, `interrupted`, `failed` or `evals_failed` ([what they mean](run.md#states)) |
+| `state` | `pending`, `running`, `evaluating`, `completed`, `interrupted`, `failed`, `evals_failed` or `stopped` ([what they mean](run.md#states)) |
 | `attempt` | 0 while queued, 1 on the first start, +1 each time training starts again |
 | `devices` | GPUs of this run |
 | `pid` | Process working on the run (null while queued) |
@@ -103,6 +152,7 @@ The current state of a run.
 | `optimizer_step`, `total_optimizer_steps` | Progress |
 | `current_eval` | Name of the eval running after training, else null |
 | `error` | null, or `type`, `message`, `traceback_tail`, `log` (file name in the run folder) |
+| `stop_reason` | Only when `stopped`: the `--reason` text, or null |
 
 During training, `status.json` is rewritten at most every 10 seconds, and not while one eval
 runs. An old `updated_at` alone does not mean the process died. `realssl status` checks that:
@@ -119,7 +169,7 @@ again. A failed run has one too.
 | Field | Meaning |
 |---|---|
 | `schema_version`, `name` | As above |
-| `state` | `evaluating`, `completed`, `evals_failed` or `failed` |
+| `state` | `evaluating`, `completed`, `evals_failed`, `failed` or `stopped` |
 | `identity` | Hash of `train`, `data`, `init_from`, `devices` |
 | `config_fingerprint`, `data_fingerprint` | Hashes of the training config and data. Can be empty on a failed run |
 | `optimizer_steps`, `train_seconds` | Weight updates done, time spent training |
@@ -150,8 +200,8 @@ When a run resumes, rows after the checkpoint's step are removed.
 
 ## Exit codes and events
 
-`realssl run` exits 0 (all completed), 1 (at least one run is not completed), 2 (bad input,
-nothing started) or 128 + the signal number (stopped). With `--json` it prints one JSON
+`realssl run` exits 0 (every run `completed` or `stopped`), 1 (any other state), 2 (bad
+input, nothing started) or 128 + the signal number (the queue got a signal). With `--json` it prints one JSON
 object per line, with `event` set to:
 
 | `event` | Other fields |
@@ -159,12 +209,15 @@ object per line, with `event` set to:
 | `summary_plan` | `line` |
 | `start` | `name`, `slot` |
 | `state` | `name`, `state`, and usually `error`, `log` |
-| `final` | `completed`, `failed`, `total`, `line` |
+| `final` | `completed`, `failed`, `stopped`, `stale`, `total`, `line` |
 
 Bad input gives a single `{"ok": false, "errors": [...]}` object instead.
 
 `queue.json` in the output folder lists `name`, `state`, `gpu` (the slot, or null if the run
-was not started this time) and `run_dir` for the runs of the last command.
+was not started this time) and `run_dir` for the runs of the last command. A refused run has
+`state` `stale` (or `failed`) and an `error`; a stale one also lists `changes`, for example
+`"plugin scaled_mae:scaled_mae.py"`, `"data fingerprint"` or `"init_from.checkpoint"`. Its
+`status.json` is left as it was.
 
 ## Common errors
 

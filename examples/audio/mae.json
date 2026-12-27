@@ -1,0 +1,31 @@
+{
+  "name": "audio-mae",
+  "train": {
+    "model": {
+      "d_model": 32,
+      "processor": {"type": "melspec", "sr": 16000, "n_mels": 16, "n_fft": 512,
+                    "win_length": 400, "hop_length": 160, "log_mel": true},
+      "tokenizer": {"type": "patchify", "patch_shape": [4, 4], "padding_strategy": "truncate"},
+      "embedding": {"type": "linear",
+                    "positional_encoding": {"type": "learnable_2d", "max_t": 64, "max_f": 4}},
+      "encoder": {"type": "transformer", "num_layers": 2, "final_norm": true,
+                  "mha": {"num_heads": 4}, "mlp": {"d_ff": 64}}
+    },
+    "objective": {
+      "type": "mae",
+      "decoder_d_model": 32,
+      "decoder": {"type": "transformer", "num_layers": 1, "final_norm": true,
+                  "mha": {"num_heads": 4}, "mlp": {"d_ff": 64}},
+      "decoder_positional_encoding": {"type": "learnable_2d", "max_t": 64, "max_f": 4}
+    },
+    "trainer": {
+      "optimizer": {"type": "adamw", "lr": 0.001},
+      "scheduler": {"type": "constant"},
+      "batch": {"per_device_batch_size": 4},
+      "loop": {"max_steps": 8}
+    }
+  },
+  "data": {"type": "audio", "train": "data/train", "val": "data/val",
+           "sample_rate": 16000, "crop_seconds": 1.0},
+  "evals": [{"type": "linear_probe", "name": "probe"}]
+}

@@ -203,39 +203,8 @@ schedule is built over `max_steps`.
 {"dtype": "float16", "grad_scaler": true}
 ```
 
-Prefer `bfloat16`. `float16` needs a GPU (a `--cpu` run fails), and it can stop at the first
-step with `non-finite grad_norm` when the gradient scaler overflows. Setting
-`loop.nonfinite_policy` to `"skip"` gets past that.
-
-## Validation, checkpoints and logging
-
-Everything in `run` is optional, and none of it changes the trained model or the run's
-identity.
-
-<!-- fragment: mae.json at run -->
-```json
-{"evaluation": {"every_n_epochs": 1, "before_train": true, "at_train_end": true},
- "checkpoint": {"save_every_n_epochs": null, "save_every_n_steps": 4, "keep_last_n": 3,
-                "save_best": true, "monitor": "val/loss", "mode": "min"},
- "loader": {"num_workers": 2, "pin_memory": true, "persistent_workers": true,
-            "prefetch_factor": 2},
- "log_every_n_steps": 10,
- "require_clean_git": false,
- "provenance_mismatch": "warn",
- "loggers": [{"type": "wandb", "project": "audio-ssl", "mode": "offline"}]}
-```
-
-- `evaluation` turns on validation (`val/loss`, and `val/accuracy` for `sft`). The data
-  source needs a validation split. Give `every_n_steps` or `every_n_epochs`, not both.
-- `checkpoint.save_every_n_epochs` is **1 by default**, also when you set
-  `save_every_n_steps`. `keep_last_n` limits the numbered copies of each kind.
-- `save_best` writes `best.pt` when `monitor` improves (`mode` `min` or `max`). A `val/...`
-  monitor needs `evaluation`.
-- `loader.num_workers` defaults to 0.
-- `loggers` can send metrics to Weights & Biases. Local files are written either way.
-- `require_clean_git` refuses to train from a source tree with uncommitted changes.
-  `provenance_mismatch: "raise"` refuses to resume on different software or hardware.
-- The runner owns all paths: do not set `run_dir` or `checkpoint.save_dir`.
+Prefer `bfloat16`. `float16` needs a GPU (a `--cpu` run fails). Steps where its gradient scaler
+overflows are skipped, not treated as errors.
 
 ## Data
 
@@ -248,8 +217,9 @@ The built-in source, `synthetic`, makes tones in memory, for trying things out:
 | `num_classes` | 0 | Above 0, clips have labels and each class has its own pitch |
 | `seed` | 0 | Noise seed |
 
-To train on your own audio today, write a data source
-([extend.md](extend.md#your-own-data-source)).
+To train on your own audio, use the built-in `audio` source ([data.md](data.md)), and
+[mixtures.md](mixtures.md) to filter or weight several datasets. For anything else, write a data
+source ([extend.md](extend.md#your-own-data-source)).
 
 ## Augmentation
 
@@ -362,15 +332,14 @@ typo.json...max_step...did you mean 'max_steps'?
 
 | Message | Fix |
 |---|---|
-| `...scheduler.type='cosine' does not match...` | Use one of the `type` values in the tables above |
-| `...missing 1 required keyword-only argument: 'num_heads'` | Add the field to that section |
+| `...scheduler.type='cosine' must be one of [...]` | Use one of the listed values |
+| `...mha.num_heads is required, got <missing>; expected int` | Add the field to that section |
 | `... requires at least one of max_epochs or max_steps` | Set one in `loop` |
 | `RunConfig.evaluation is required when CheckpointConfig.save_best=True...` | Add `run.evaluation`, or monitor a `train/...` metric |
 | `RunConfig.evaluation is set but DataModule.make_val_loader returned None` | Give the data source a validation split |
 | `SFTObjective.forward requires batch.labels` | The data source must give labels (`synthetic`: `num_classes` above 0) |
 | `No module named 'sklearn'` | `hubert` needs `uv pip install scikit-learn` |
 | `HuBERT teacher and student frame rates disagree` | Use the wav2vec2 front end for `hubert` |
-| `non-finite grad_norm` with `float16` | `"nonfinite_policy": "skip"`, or use `bfloat16` |
 | `... does not use an augmentor` | Remove `augmentor` for this objective |
 | `... requires a non-None augmentor` | Add `trainer.augmentor` for `byol`, `dino` or `contrastive` |
-| Run hangs at step 0 | Fewer training clips than the batch size with `drop_last` true |
+| `train_loader has zero batches` | Fewer training clips than the batch size with `drop_last` true |

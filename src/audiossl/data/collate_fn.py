@@ -17,7 +17,7 @@ def validate_labels(labels: list[int]) -> None:
         raise ValueError("Labels must be a list of integers")
 
 
-def collate_fn(batch: dict[str, list[torch.Tensor]]) -> AudioBatch:
+def collate_fn(batch: dict[str, list]) -> AudioBatch:
     if not isinstance(batch, dict):
         raise TypeError(f"batch must be dict[str, list[torch.Tensor]], got {type(batch).__name__}")
 
@@ -46,7 +46,8 @@ def collate_fn(batch: dict[str, list[torch.Tensor]]) -> AudioBatch:
         x[i, :length] = item
         mask[i, :length] = True
 
-    return AudioBatch(x=x, mask=mask)
+    keys = batch.get("keys")
+    return AudioBatch(x=x, mask=mask, keys=None if keys is None else tuple(keys))
 
 
 def collate_labeled_fn(batch: dict[str, list]) -> AudioBatch:
@@ -73,12 +74,13 @@ def collate_labeled_fn(batch: dict[str, list]) -> AudioBatch:
 
     validate_labels(ys)
 
-    padded = collate_fn({"x": xs})
+    padded = collate_fn(batch)
     labels = torch.tensor(ys, dtype=torch.long)
     return AudioBatch(
         x=padded.x,
         mask=padded.mask,
         labels=labels,
+        keys=padded.keys,
     )
 
 

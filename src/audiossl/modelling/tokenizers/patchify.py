@@ -123,7 +123,7 @@ class PatchifyTokenizer(nn.Module):
         if num_time_patches == 0:
             x = x.new_empty((B, 0, self.config.output_dim))
             patch_mask = mask.new_empty((B, 0))
-            return AudioBatch(x=x, mask=patch_mask)
+            return AudioBatch(x=x, mask=patch_mask, keys=batch.keys)
 
         # Extract patches: (B, N, pt*pf)
         x = x.unfold(1, pt, st).unfold(2, pf, sf).contiguous()
@@ -147,7 +147,7 @@ class PatchifyTokenizer(nn.Module):
             .reshape(B, num_time_patches * num_feat_patches)
         )
 
-        return AudioBatch(x=x, mask=patch_mask)
+        return AudioBatch(x=x, mask=patch_mask, keys=batch.keys)
 
     def output_lengths(self, input_lengths: torch.Tensor) -> torch.Tensor:
         """Map valid feature-frame counts to valid token counts.

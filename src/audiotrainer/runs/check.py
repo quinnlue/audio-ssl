@@ -19,6 +19,7 @@ import torch
 from audiossl.distributed import gather_objects, is_main
 from audiossl.modelling.model import AudioModel
 from audiotrainer.callbacks import Callback, Checkpoint
+from audiotrainer.data import run_positions
 from audiotrainer.runs.execute import (
     _StopController,
     _apply_init_weights,
@@ -142,6 +143,7 @@ def execute_worker_smoke(
 
     selected = torch.device(device)
     assert_devices_available(spec.devices, selected)
+    spec.data.prepare_training_run(run_dir, spec.train, spec.devices)
     stop = _StopController()
     stop.install()
     try:
@@ -185,6 +187,12 @@ def execute_smoke(
     if spec.init_from is not None:
         model = AudioModel(train_config.model)
         _apply_init_weights(model, spec.init_from, device=device_obj)
+
+    num_positions = run_positions(train_config, spec.devices)
+    if is_torchrun_rank():
+        spec.data.use_run(run_dir, num_positions=num_positions)
+    else:
+        spec.data.prepare_training_run(run_dir, train_config, spec.devices)
 
     timer = _StepTimer()
     stopper = _StopAfterSteps(steps)
@@ -258,21 +266,13 @@ def _smoke_evals(spec: RunSpec, run_dir: Path, device: torch.device) -> None:
         return
     from audiotrainer.evals.runner import evals_failed, run_evals_on_folder
 
-    summaries = run_evals_on_folder(
-        run_dir,
-        spec.evals,
-        device=device,
-        checkpoint="last",
-        smoke=True,
-        spec=spec,
-    )
+    summaries, _ = run_evals_on_folder(run_dir, spec.evals, device=device, smoke=True, spec=spec)
     if evals_failed(summaries, spec.evals):
-        names = [
-            name
-            for name, entry in summaries.items()
-            if (entry or {}).get("state") != "completed"
+        problems = [
+            f"{name} ({entry['error']['type']}: {entry['error']['message']})"
+            for name, entry in summaries.items() if entry["state"] != "completed"
         ]
-        raise RuntimeError(f"smoke eval failed: {', '.join(names) or 'unknown'}")
+        raise RuntimeError(f"smoke eval failed: {', '.join(problems)}")
 
 
 def _print_check(reports: Sequence[CheckReport], *, json_output: bool) -> None:
@@ -486,6 +486,7 @@ def read_status_rows(out_dir: str | Path) -> list[dict[str, Any]]:
                 "total_optimizer_steps": status.get("total_optimizer_steps"),
                 "seconds_since_update": age,
                 "error": error_line,
+                **({"stop_reason": status.get("stop_reason")} if state == "stopped" else {}),
             }
         )
     return rows
@@ -510,6 +511,8 @@ def print_status(out_dir: str | Path, *, json_output: bool = False) -> int:
         )
         if row.get("error"):
             line += f"  error: {row['error']}"
+        if row.get("stop_reason"):
+            line += f"  reason: {row['stop_reason']}"
         print(line, flush=True)
     return 0
 

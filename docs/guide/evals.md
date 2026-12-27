@@ -4,6 +4,9 @@ An eval scores a trained model and returns named numbers. List evals in a run co
 they run after training (and during it, if you ask). `realssl eval` scores finished runs
 later. One eval class covers both.
 
+Every eval runs in its own process, on a saved checkpoint and one device. It can train on
+that checkpoint, crash or run out of memory without touching the run.
+
 ## Example
 
 A tiny run with the built-in `linear_probe`: it fits a linear classifier on the frozen
@@ -47,8 +50,8 @@ validation split.
 
 ## Check it
 
-`realssl check` also runs each eval, with `ctx.embed` limited to 2 batches and `ctx.smoke`
-set, so a broken eval fails before the real training.
+`realssl check` also runs each eval, with `ctx.embed` limited to 2 batches, `ctx.fit` to 2
+steps and `ctx.smoke` set, so a broken eval fails before the real training.
 
 <!-- run -->
 ```bash
@@ -67,7 +70,17 @@ tiny-mae: completed
 "state": "completed",
 ```
 
-The numbers are in `evals/<name>.json` and, per eval, under `evals` in `result.json`.
+| In the run folder | Content |
+|---|---|
+| `evals/<name>.json` | The last result: metrics, checkpoint, settings, and the error if it failed |
+| `evals/<name>.log` | What the eval printed |
+| `evals/<name>/step_<N>/` | The eval's files for step N (8 digits), such as `predictions.parquet` |
+| `evals/<name>.steps.jsonl` | One line per result, for evals that run during training |
+| `result.json` | All final results, under `evals` |
+
+`linear_probe` and `sft` save `predictions.parquet`: one row per validation example, with
+`key`, `label` and `prediction` (`sft` adds `score`, the probability of the prediction).
+`key` is the example's key, or its position if the data has no keys.
 
 ## Score a finished run
 
@@ -99,6 +112,52 @@ prints only which folders it scores, so read the result files.
 
 A failed eval changes the run's state to `evals_failed`, also when you added it later.
 
+## Fine-tune the checkpoint
+
+`sft` trains a classifier on a copy of the checkpoint and reports validation `accuracy` and
+`loss`. `trainer` is written like `train.trainer` in a run config.
+
+<!-- file: sft.json -->
+```json
+{
+  "type": "sft",
+  "name": "finetune",
+  "backbone_lr_scale": 0.1,
+  "trainer": {
+    "optimizer": {"type": "adamw", "lr": 0.001},
+    "scheduler": {"type": "constant"},
+    "batch": {"per_device_batch_size": 8},
+    "loop": {"max_steps": 10}
+  }
+}
+```
+
+<!-- run -->
+```bash
+realssl eval runs/tiny-mae --eval sft.json --cpu
+grep -A3 '"metrics"' runs/tiny-mae/evals/finetune.json
+ls runs/tiny-mae/evals/finetune/step_00000008
+```
+
+<!-- output -->
+```text
+"accuracy": ...
+"loss": ...
+fit
+predictions.parquet
+```
+
+`fit/metrics.jsonl` has the fine-tuning's own losses. They are not added to the run's
+metrics or to W&B. To fine-tune during training too, put the same entry in the run config's
+`evals` with `every_n_steps`:
+
+<!-- fragment: mae.json at evals -->
+```json
+[{"type": "sft", "name": "finetune", "every_n_steps": 4, "freeze_backbone": true,
+  "trainer": {"optimizer": {"type": "adamw", "lr": 0.001}, "scheduler": {"type": "constant"},
+              "batch": {"per_device_batch_size": 8}, "loop": {"max_steps": 10}}}]
+```
+
 ## The eval entry
 
 | Field | Default | Meaning |
@@ -118,6 +177,18 @@ A failed eval changes the run's state to `evals_failed`, also when you added it 
 | `l2` | 1.0 | Ridge penalty |
 | `batch_size` | 8 | Batch size for embedding |
 
+`sft` fields:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `trainer` | required | Optimizer, scheduler, batch, loop, `mixed_precision`, `augmentor` |
+| `data` | the run's `data` | A data source with labels and a validation split |
+| `freeze_backbone` | false | Train only the classification head and keep the backbone in eval mode |
+| `backbone_lr_scale` | 1.0 | Learning rate of the backbone, relative to the head's |
+| `label_smoothing` | 0.0 | As in the `sft` objective |
+| `head` | one linear layer | `depth`, `hidden_dim` and so on, as in the `sft` objective |
+| `num_classes` | from the data | Set it if the data source does not tell |
+
 ## Write your own
 
 An eval is a class with annotated fields (read from the JSON) and a `run(model, ctx)` method
@@ -132,12 +203,14 @@ from torch import nn
 from audiossl.config import BatchConfig
 from audiossl.config.run import LoaderConfig
 from audiotrainer.evals import Eval, EvalContext, register_eval
-from audiotrainer.plugins import DATA_SOURCES
+from audiotrainer.evals.data import build_data_source
 
 
 @register_eval("mlp_probe")
 class MLPProbe(Eval):
     """Train a small classifier on the checkpoint's embeddings."""
+
+    resolve_data = True  # relative paths in `data` start at the config file
 
     data: dict  # a data source entry with labels and a validation split
     steps: int = 100
@@ -147,16 +220,18 @@ class MLPProbe(Eval):
         if self.steps < 1:
             raise ValueError(f"mlp_probe.steps must be >= 1, got {self.steps}")
 
+    def fingerprint(self):  # changes when the data changes, so old results are not reused
+        return build_data_source(self.data, "mlp_probe.data").fingerprint()
+
     def run(self, model, ctx: EvalContext):
-        fields = dict(self.data)
-        source = DATA_SOURCES[fields.pop("type")](**fields)
+        source = build_data_source(self.data, "mlp_probe.data")
         batch = BatchConfig(per_device_batch_size=8, shuffle=False, drop_last=False)
         seeded = torch.Generator().manual_seed(ctx.seed)
         train = source.make_train_loader(batch, LoaderConfig(), generator=seeded)
         val = source.make_val_loader(batch, LoaderConfig(), generator=seeded)
 
         train_x, train_y = ctx.embed(model, train)  # embeddings and labels, on the CPU
-        val_x, val_y = ctx.embed(model, val)
+        val_x, val_y, keys = ctx.embed(model, val, return_keys=True)
         mean, std = train_x.mean(0), train_x.std(0).clamp_min(1e-6)
         train_x, val_x = (train_x - mean) / std, (val_x - mean) / std
 
@@ -171,7 +246,10 @@ class MLPProbe(Eval):
 
         with torch.no_grad():
             predictions = head(val_x).argmax(1)
-        (ctx.out_dir / "predictions.txt").write_text("\n".join(map(str, predictions.tolist())))
+        ctx.save_predictions(
+            {"key": key, "label": label, "prediction": prediction}
+            for key, label, prediction in zip(keys, val_y.tolist(), predictions.tolist())
+        )
         return {"accuracy": (predictions == val_y).float().mean(), "train_loss": loss}
 ```
 
@@ -199,16 +277,16 @@ json.dump(config, open("with-plugin.json", "w"), indent=2)
 python with_plugin.py
 realssl run with-plugin.json --cpu --out runs
 cat runs/with-plugin/evals/mlp.steps.jsonl
-ls runs/with-plugin/evals/mlp runs/with-plugin/checkpoints
+ls runs/with-plugin/checkpoints runs/with-plugin/evals/mlp/step_00000008
 ```
 
 <!-- output -->
 ```text
 with-plugin: completed
-"optimizer_step": 4, "state": "completed"}
-"optimizer_step": 8, "state": "completed"}
+"optimizer_step": 4, ... "state": "completed"}
+"optimizer_step": 8, ... "state": "completed"}
 best.pt
-predictions.txt
+predictions.parquet
 ```
 
 ### What the eval gets
@@ -221,14 +299,66 @@ it as you like. It is in training mode, so call `model.eval()` before using it d
 |---|---|
 | `device` | Where to put tensors |
 | `seed` | Seed for this eval. Random state is seeded with it and restored afterwards |
-| `out_dir` | `evals/<name>/`, for files you want to keep |
+| `out_dir` | `evals/<name>/step_<N>/`, for files you want to keep |
 | `run_dir`, `optimizer_step` | The run folder and the step being scored |
+| `run_spec` | The run's config, for example `run_spec.data` |
 | `smoke` | True under `realssl check`; keep the work small |
-| `embed(model, loader, pooling="mean", max_batches=None)` | `(embeddings, labels)` on the CPU. `labels` is None without labels |
+| `embed(model, loader, pooling="mean", max_batches=None, return_keys=False)` | `(embeddings, labels)` on the CPU. `labels` is None without labels. `return_keys=True` adds a list of keys |
+| `fit(model, objective=, trainer=, data=)` | Train `model` in place and get the trained objective; see below |
+| `save_predictions(rows)` | Write `predictions.parquet` in `out_dir`. Each row is a dict with string column names and a text `key` |
 | `load_objective()` | The trained objective, with its heads, for example to compute its loss |
 
 Returned metric names may use letters, digits, `_ . @ -`. A value must be a finite number or
 a one-element tensor. Field names `type`, `name`, `every_n_steps` and `weights` are taken.
+
+The eval process imports your plugin file when it starts, so do not edit the file while a run
+that uses it is going.
+
+### Train inside an eval
+
+`ctx.fit` trains the model with the library's trainer. The arguments are written as in a run
+config: `objective` and `trainer` as under `train`, `data` as at the top.
+
+<!-- file: more_mae.py -->
+```python
+import json
+
+from audiotrainer.evals import Eval, register_eval
+
+
+@register_eval("more_mae")
+class MoreMAE(Eval):
+    """The training loss after a few more steps of the run's own objective."""
+
+    trainer: dict
+
+    def run(self, model, ctx):
+        spec = ctx.run_spec
+        ctx.fit(model, objective=spec.train.objective, trainer=self.trainer, data=spec.data)
+        rows = (ctx.out_dir / "fit" / "metrics.jsonl").read_text().splitlines()
+        return {"loss": json.loads(rows[-1])["train/loss"]}
+```
+
+<!-- file: more_mae.json -->
+```json
+{"type": "more_mae", "plugins": ["more_mae.py"],
+ "trainer": {"optimizer": {"type": "adamw", "lr": 0.001}, "scheduler": {"type": "constant"},
+             "batch": {"per_device_batch_size": 4}, "loop": {"max_steps": 4}}}
+```
+
+<!-- run -->
+```bash
+realssl eval runs/tiny-mae --eval more_mae.json --cpu
+grep -A2 '"metrics"' runs/tiny-mae/evals/more_mae.json
+```
+
+<!-- output -->
+```text
+"loss": ...
+```
+
+It writes only to `out_dir/fit`, uses one device, and stops after 2 steps under `realssl
+check`.
 
 ### Using the objective
 
@@ -274,20 +404,40 @@ grep -A2 '"metrics"' runs/tiny-mae/evals/clip_loss.json
 "loss": ...
 ```
 
-## When evals run, and when they are reused
+## When evals run
 
-- After training, every eval in the config scores `last.pt`, in its own stage. The state is
-  `evaluating`, then `completed` or `evals_failed`. Training is not repeated on a rerun.
-- With `every_n_steps`, the eval also runs **inside the training process** every N steps and
-  once when training ends. Those values go to `evals/<name>.steps.jsonl` and to
-  `metrics.jsonl` as `val/<name>/<metric>`. A failure there is recorded and training goes on.
-  Keep such evals light: training waits for them.
+- Final evals score `last.pt` in config order. Runs with only final evals enter `evaluating`
+  before scoring. The terminal state is `completed` or `evals_failed`.
+- With `every_n_steps`, the eval also runs every N steps and once at the end. The run saves
+  `last.pt`, waits for the eval process, and goes on. Weights, optimizer and random state are
+  the same as without evals.
+- Those values go to `evals/<name>.steps.jsonl`, to W&B, and to `metrics.jsonl` as
+  `val/<name>/<metric>`. W&B plots validation against `val/optimizer_step`, including
+  evals completed after a resume. The result at the last step is also the final result.
+- On resume, evals without a reusable result for the saved step run again.
 - To monitor `val/<name>/<metric>` with `save_best`, `run.evaluation` must be set too, so the
   data needs a validation split.
-- A completed result is reused, not recomputed, when the eval's fields, its source file, the
-  weights and the checkpoint are all unchanged. A replaced result moves to `evals/history/`.
-  Changing a file the eval **reads** is not noticed: give the eval a new `name`.
 - Adding an eval to a finished run's config and rerunning `realssl run` runs only that eval.
+
+Training waits during an eval, so mind the cost: a few seconds to start the process, plus the
+eval itself. Each eval uses the first of the run's GPUs. During training, the trainer
+still holds its memory there.
+
+If an eval fails, the error and the end of its traceback are recorded, and training goes on.
+`realssl stop` and Ctrl-C give a running eval 2 seconds, then end it; it runs again when you
+resume.
+
+## When results are reused
+
+A completed result is kept as long as nothing that decides it has changed: the eval's fields,
+its source file and the helper files it imports, the weights choice, the checkpoint's
+SHA-256, and `fingerprint()`. Otherwise the eval runs again and the old result moves to
+`evals/history/`. Older results without a checkpoint hash can be reused when the
+fingerprint is empty.
+
+`linear_probe` and `sft` cover the data they read, also the run's own data. If your eval
+reads files, return something from `fingerprint()` that changes with them, as `mlp_probe`
+does above. Without it, a change in those files is not noticed.
 
 ## Common errors
 
@@ -320,6 +470,8 @@ tiny-mae: evals_failed
 | `...type='x' requires '/path/file.py' in plugins` | Every config that uses a plugin must list it itself |
 | `this objective has no teacher` | Use `weights: "student"` |
 | `run is still training` | Wait for the run to finish |
+| `EvalProcessDied` | The process crashed or was killed. `traceback_tail` in `evals/<name>.json` has the end of its log |
+| `sft.data has no validation split...` | Set `val`, or `num_val_examples` above 0 |
 | `no usable best checkpoint` | The run did not set `save_best`; use `--checkpoint last` |
 | `evals_failed` after `run` | Read `evals/<name>.json`, fix, then `realssl run ... --retry-failed` |
-| A relative path in `data` is not found | It is read from the folder you run `realssl` in |
+| A relative path in `data` is not found | It is read from the folder of the config or eval file. In your own eval, set `resolve_data = True` |

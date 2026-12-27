@@ -7,6 +7,7 @@ run config's `plugins`. Nothing in the library has to change.
 |---|---|
 | A way to load your data | `register_data` ([below](#your-own-data-source)) |
 | A training objective | `register_config("objective")` and `OBJECTIVES` ([below](#your-own-objective)) |
+| A change to a built-in objective | A subclass of it ([below](#change-a-built-in-objective)) |
 | A model part | `register_config(...)` and the part's registry ([below](#your-own-model-part)) |
 | An eval | `register_eval` ([evals.md](evals.md#write-your-own)) |
 
@@ -17,8 +18,8 @@ run config's `plugins`. Nothing in the library has to change.
   already does.
 - A plugin file is imported under its file name, so give it a name no installed module has,
   without dots in it. Files next to it can be imported from it.
-- `plugins` is not part of the run's identity: **editing plugin code does not rerun a finished
-  run**. Give the config a new `name`.
+- `plugins` is not part of the run's identity, but editing a training plugin makes its runs
+  `stale` ([below](#change-a-built-in-objective), [run.md](run.md#stale-runs)).
 - A run folder records the plugin files by absolute path. `realssl eval` needs them there.
 
 ## Example
@@ -288,6 +289,72 @@ What an objective can use:
   `uses_augmentor = True` to receive `augmentor=`.
 - Hooks such as `on_after_optimizer_step(ctx)` can be overridden, for a moving-average teacher
   for example.
+
+## Change a built-in objective
+
+Subclass its config and its class, and register both under a new `type`. The built-in fields
+and checks still apply; your validator adds its own. This MAE scales its loss:
+
+<!-- file: scaled_mae.py -->
+```python
+from dataclasses import dataclass, replace
+from typing import Literal
+
+from audiossl.config import MAEObjectiveConfig, register_config, register_validator
+from audiossl.modelling.objectives.mae.mae import MAEObjective
+from audiossl.modelling.registry import OBJECTIVES
+
+
+@register_config("objective")
+@dataclass(kw_only=True, frozen=True)
+class ScaledMAEConfig(MAEObjectiveConfig):
+    type: Literal["scaled_mae"] = "scaled_mae"  # required: a new name
+    scale: float = 1.0
+
+
+@register_validator(ScaledMAEConfig)
+def _validate(config, **context):
+    if config.scale <= 0:
+        raise ValueError(f"ScaledMAEConfig.scale must be > 0, got {config.scale!r}")
+
+
+@OBJECTIVES.register("scaled_mae")
+class ScaledMAE(MAEObjective):
+    def forward(self, batch):
+        output = super().forward(batch)
+        return replace(output, loss=output.loss * self.config.scale)
+```
+
+<!-- file: scaled.py -->
+```python
+import json
+
+config = json.load(open("wav_mae.json"))
+config["name"] = "scaled-mae"
+config["train"]["objective"].update(type="scaled_mae", scale=2.0)
+config["plugins"] = ["wav_data.py", "scaled_mae.py"]
+json.dump(config, open("scaled.json", "w"), indent=2)
+```
+
+The second half edits the plugin after the run, which makes the run stale:
+
+<!-- run -->
+```bash
+python scaled.py
+realssl run scaled.json --cpu --out runs
+echo "# edited" >> scaled_mae.py
+realssl run scaled.json --cpu --out runs || echo "exit code $?"
+```
+
+<!-- output -->
+```text
+scaled-mae: completed
+scaled-mae: stale
+Changed inputs: plugin scaled_mae:scaled_mae.py. Use --accept-stale or a new name.
+exit code 1
+```
+
+`--accept-stale` keeps the old result; a new `name` trains with the new code.
 
 ## Your own model part
 

@@ -101,7 +101,7 @@ from .capabilities import check_objective_compatibility
 from .json_loader import load_config
 from .logging import LoggerConfig, WandBConfig
 from .registry import register_config, register_validator
-from .run import CheckpointConfig, EvaluationConfig, LoaderConfig, RunConfig
+from .run import CheckpointConfig, EvaluationConfig, HubConfig, LoaderConfig, RunConfig
 from .validate_config import validate_config
 
 # Backward-compatible alias used by a few tests/docs during the migration.
@@ -182,6 +182,7 @@ __all__ = [
     "LearnableTimeFrequencyPositionalEncodingConfig",
     "LinearEmbeddingConfig",
     "RopePositionalEncodingConfig",
+    "HubConfig",
     "RunConfig",
     "SGDOptimizerConfig",
     "Sinusoidal2DPositionalEncodingConfig",

@@ -99,7 +99,7 @@ class PretrainedApiTests(unittest.TestCase):
                 self.assertEqual(spec.name, "wav2vec2-base")
                 self.assertEqual(spec.architecture, "wav2vec2-base")
                 self.assertEqual(spec.hf_repo_id, "facebook/wav2vec2-base")
-                self.assertEqual(spec.checkpoint_filename, "model.safetensors")
+                self.assertEqual(spec.checkpoint_filename, "pytorch_model.bin")
 
     def test_hubert_pretrained_aliases_return_spec(self) -> None:
         for name in (

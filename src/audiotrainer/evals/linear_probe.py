@@ -6,38 +6,11 @@ from dataclasses import replace
 from typing import Any
 
 import torch
-from audiossl.config.json_loader import _build_dataclass
 from audiossl.config.run import LoaderConfig
 
 from audiotrainer.evals.context import EvalContext
-from audiotrainer.plugins import DATA_SOURCES, Eval, register_eval
-
-
-def _data_source(payload: dict[str, Any] | None, ctx: EvalContext):
-    from audiotrainer.runs.spec import load_run_spec_from_run_folder
-
-    if payload is None:
-        spec = load_run_spec_from_run_folder(ctx.run_dir)
-        return spec.data, spec.train.trainer.batch
-    type_name = payload.get("type")
-    if not isinstance(type_name, str):
-        raise ValueError("linear_probe.data.type must be str")
-    try:
-        cls = DATA_SOURCES[type_name]
-    except KeyError as exc:
-        available = ", ".join(sorted(DATA_SOURCES))
-        raise ValueError(
-            f"linear_probe.data.type={type_name!r} is not registered; available: {available}"
-        ) from exc
-    fields = {key: value for key, value in payload.items() if key != "type"}
-    source = _build_dataclass(cls, fields, "linear_probe.data", strict_scalars=True)
-    validate = getattr(source, "validate", None)
-    if callable(validate):
-        validate()
-    from audiotrainer.runs.spec import load_run_spec_from_run_folder
-
-    spec = load_run_spec_from_run_folder(ctx.run_dir)
-    return source, spec.train.trainer.batch
+from audiotrainer.evals.data import build_data_source, eval_data_source
+from audiotrainer.plugins import Eval, register_eval
 
 
 def _ridge_weights(features: torch.Tensor, labels: torch.Tensor, l2: float) -> torch.Tensor:
@@ -66,8 +39,11 @@ class LinearProbe(Eval):
 
     ``data`` is a run-config data source entry and must provide labels. When
     omitted, the run's own data source is used. Features are standardized with
-    training statistics; accuracy is measured on the validation loader.
+    training statistics; accuracy is measured on the validation loader. Its
+    predictions are saved.
     """
+
+    resolve_data = True
 
     data: dict[str, Any] | None = None
     pooling: str = "mean"
@@ -88,8 +64,14 @@ class LinearProbe(Eval):
         if self.data is not None and not isinstance(self.data, dict):
             raise ValueError("linear_probe.data must be a mapping or omitted")
 
+    def fingerprint(self) -> str:
+        if self.data is None:
+            return ""  # The library adds the run's own data.
+        return build_data_source(self.data, "linear_probe.data").fingerprint()
+
     def run(self, model, ctx: EvalContext) -> dict[str, float]:
-        source, batch = _data_source(self.data, ctx)
+        source = eval_data_source(self.data, "linear_probe.data", ctx)
+        batch = ctx.run_spec.train.trainer.batch
         batch = replace(
             batch,
             per_device_batch_size=self.batch_size,
@@ -110,7 +92,7 @@ class LinearProbe(Eval):
                 "or provide a data source with validation examples"
             )
         train_x, train_y = ctx.embed(model, train_loader, pooling=self.pooling)
-        val_x, val_y = ctx.embed(model, val_loader, pooling=self.pooling)
+        val_x, val_y, keys = ctx.embed(model, val_loader, pooling=self.pooling, return_keys=True)
         if train_y is None or val_y is None:
             raise ValueError("linear_probe data source must provide labels")
         train_x, val_x = _standardize(train_x.float(), val_x.float())
@@ -118,6 +100,10 @@ class LinearProbe(Eval):
         ones = torch.ones(val_x.shape[0], 1, dtype=val_x.dtype)
         logits = torch.cat([val_x, ones], dim=1) @ weights
         pred = logits.argmax(dim=1)
+        ctx.save_predictions(
+            {"key": key, "label": label, "prediction": prediction}
+            for key, label, prediction in zip(keys, val_y.tolist(), pred.tolist(), strict=True)
+        )
         accuracy = float((pred == val_y.long()).float().mean().item())
         return {"accuracy": accuracy}
 

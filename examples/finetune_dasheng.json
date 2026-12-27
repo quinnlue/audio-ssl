@@ -1,0 +1,46 @@
+{
+  "name": "finetune-dasheng",
+  "train": {
+    "model": {
+      "d_model": 768,
+      "processor": {
+        "n_mels": 64,
+        "type": "melspec",
+        "n_fft": 512,
+        "f_max": 8000.0,
+        "win_length": 512,
+        "hop_length": 160,
+        "log_mel": true,
+        "batch_norm": true,
+        "frame_validity": "overlap_any"
+      },
+      "tokenizer": {"type": "patchify", "patch_shape": [4, 64], "padding_strategy": "truncate"},
+      "embedding": {
+        "positional_encoding": {"type": "learnable_2d", "max_t": 252, "max_f": 1},
+        "type": "linear"
+      },
+      "encoder": {
+        "mha": {"num_heads": 12},
+        "mlp": {"d_ff": 3072, "activation": "gelu"},
+        "type": "transformer",
+        "num_layers": 12,
+        "layer_norm_eps": 1e-06,
+        "final_norm": true
+      }
+    },
+    "objective": {
+      "type": "sft",
+      "num_classes": 3,
+      "head": {"depth": 1, "hidden_dim": 32, "activation": "gelu"},
+      "backbone_lr_scale": 0.1
+    },
+    "trainer": {
+      "optimizer": {"type": "adamw", "lr": 0.001},
+      "scheduler": {"type": "constant"},
+      "batch": {"per_device_batch_size": 2},
+      "loop": {"max_steps": 3}
+    }
+  },
+  "data": {"num_examples": 16, "length": 16000, "num_classes": 3, "seed": 1, "type": "synthetic"},
+  "init_from": {"pretrained": "dasheng-base"}
+}

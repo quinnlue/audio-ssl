@@ -20,6 +20,9 @@ from .capabilities import (
 )
 
 
+REQUIRED_NON_NULL = "required_non_null"
+
+
 @dataclass(kw_only=True, frozen=True)
 class RuntimeConfig:
     """Device, RNG, and tensor dtype settings applied when building a model.
@@ -691,7 +694,7 @@ class HuBERTTeacherConfig:
 
     type: Literal["pretrained_hubert_kmeans"] = "pretrained_hubert_kmeans"
     encoder_id: str = "facebook/hubert-base-ls960"
-    encoder_revision: str | None = None
+    encoder_revision: str | None = field(default=None, metadata={REQUIRED_NON_NULL: True})
     feature_layer: int = 9
     num_codes: int = 500
     target_sample_rate: int = 16000
@@ -1036,9 +1039,10 @@ class TrainingLoopConfig:
     At least one of ``max_epochs`` / ``max_steps`` must be set; ``max_steps``
     is required when the train loader has no length. ``nonfinite_policy``
     decides what a non-finite loss or gradient norm does: ``"raise"`` aborts,
-    ``"skip"`` drops that optimizer step and counts it. More than
-    ``max_consecutive_skipped_steps`` skipped steps in a row (from either cause
-    or from GradScaler overflow) always aborts.
+    ``"skip"`` drops that optimizer step and counts it. A GradScaler overflow
+    is routine, so it is skipped and counted under both policies. More than
+    ``max_consecutive_skipped_steps`` skipped steps in a row (from any of these
+    causes) always aborts.
     """
 
     max_epochs: int | None = None

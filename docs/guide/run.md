@@ -115,6 +115,7 @@ runs/
     stdout.log        everything the training process printed
     train.log         the library's log
     provenance.json   environment of the latest attempt
+    inputs.json       hashes of the plugin code, data and init checkpoint it trained with
     attempts/         one record per attempt, plus the uncommitted code diff
     checkpoints/      last.pt, model.safetensors, best.pt if asked for, numbered copies
     evals/            eval results, when the config has evals
@@ -136,6 +137,10 @@ ends ([model.md](model.md) shows how to load it).
 | `interrupted` | Stopped by Ctrl-C or SIGTERM after saving | Resumes |
 | `failed` | Training raised an error, or its process was killed | Skips it unless `--retry-failed` |
 | `evals_failed` | Training done, an eval failed | Skips it unless `--retry-failed`, which only reruns evals |
+| `stopped` | Stopped on request (`realssl stop`) | Skips it unless `--resume-stopped` |
+
+`realssl stop RUN_DIR... --reason "text"` asks runs to stop and keep a checkpoint
+([monitoring.md](monitoring.md#requesting-a-stop)).
 
 `realssl status` shows `interrupted` for a `running` run whose process is gone (for example
 after a reboot), even though `status.json` still says `running`.
@@ -226,6 +231,8 @@ realssl run sweep/ --cpu --cpu-slots 2 --out sweep-runs
 | `--cpu-slots N` | N runs at once on the CPU |
 | `--gpus 0,2` | Which of the visible GPUs to use (positions in `CUDA_VISIBLE_DEVICES`) |
 | `--retry-failed` | Also rerun `failed` and `evals_failed` runs |
+| `--accept-stale` | Accept changed inputs ([stale runs](#stale-runs)) |
+| `--resume-stopped` | Continue runs stopped with `realssl stop` |
 | `--grace SECONDS` | Time to save after a stop signal |
 | `--json` | Events as JSON lines |
 
@@ -245,8 +252,59 @@ starting anything. Use a new `name` (or another `--out`).
 `run`, `evals` and `plugins` are not in the identity. You can add an eval to a finished
 run's config and rerun: only the new eval runs.
 
-**Not detected:** editing plugin code, or changing the files behind a data source, does not
-rerun a finished run. It stays `completed` with its old result. Give the config a new `name`.
+## Stale runs
+
+A run can also go out of date while its config stays the same. After a run starts,
+`inputs.json` records:
+
+- each training plugin's source file and the local Python files it imports. Only files in
+  the plugin's own folder or below are tracked;
+- the data fingerprint;
+- the contents of `init_from.checkpoint`, if set.
+
+If one of these changed, `realssl run` reports the run as `stale`, leaves its folder alone,
+runs the rest of the queue and exits nonzero. `queue.json` lists the changes. Here a run
+starts from a checkpoint file that is then overwritten:
+
+<!-- file: warm.py -->
+```python
+import json
+import shutil
+
+config = json.load(open("mae.json"))
+config["name"] = "warm-mae"
+config["init_from"] = {"checkpoint": "init.pt"}
+json.dump(config, open("warm.json", "w"), indent=2)
+shutil.copy("runs/tiny-mae/checkpoints/last.pt", "init.pt")
+```
+
+<!-- run -->
+```bash
+python warm.py
+realssl run warm.json --cpu --out runs
+cp runs/long-mae/checkpoints/last.pt init.pt
+realssl run warm.json --cpu --out runs || echo "exit code $?"
+realssl run warm.json --cpu --out runs --accept-stale
+```
+
+<!-- output -->
+```text
+warm-mae: completed
+1 runs: 0 to start, 0 to resume, 0 done, 1 stale
+warm-mae: stale
+Changed inputs: init_from.checkpoint. Use --accept-stale or a new name.
+exit code 1
+1 runs: 0 to start, 0 to resume, 1 done
+```
+
+- `--accept-stale` records the new inputs: a finished run keeps its result, an unfinished
+  one resumes. Resuming from a checkpoint still needs the same data fingerprint.
+- To train again with the new inputs, use a new `name`.
+- A run that trained nothing yet (for example a plugin crashed at startup) is never stale.
+  Fix it and use `--retry-failed`.
+
+Plugins that only register evals are not inputs: [evals.md](evals.md) says when eval results
+are reused.
 
 ## Common errors
 
@@ -281,12 +339,13 @@ run folder .../runs/tiny-mae has identity '...', expected '...'
 | `run.run_dir is owned by the runner; remove it` | Delete `run_dir` and `checkpoint.save_dir` from `run` |
 | `smoke run ended at optimizer step 2 before reaching 3` | The run is shorter than the check: `realssl check --steps 2` |
 | `... 1 failed earlier (use --retry-failed)` | Read `error` in `status.json` and `stdout.log`, fix, add `--retry-failed` |
-| `Trainer.from_checkpoint: fingerprint mismatch` | The data or config changed since the checkpoint. Use a new `name` |
+| `Changed inputs: ... Use --accept-stale or a new name.` | See [stale runs](#stale-runs) |
+| `Trainer.from_checkpoint: fingerprint mismatch` | The data changed since the checkpoint. Use a new `name` |
 | `worker died from signal 9` | The process was killed, often for memory. Lower the batch size, `--retry-failed` |
 | `GPU mode error: ...` | Do not mix `devices: 1` and `devices: N` in one queue |
 | `another queue holds .../.queue.lock` | A `realssl run` is already using this `--out` |
-| `check` or `run` hangs at step 0 | The training set has fewer clips than `per_device_batch_size` (times `devices`) while `drop_last` is true. Lower the batch size or set `"drop_last": false` |
+| `Trainer: train_loader has zero batches` | Fewer clips than `per_device_batch_size` (times `devices`) while `drop_last` is true. Lower the batch size or set `"drop_last": false` |
 
-Relative paths inside `data` and `evals` are read from the folder you run `realssl` in, and
-`plugins` paths from the config file's folder. Use absolute paths (also for
-`init_from.checkpoint`), or run from the config's folder.
+Relative paths in `plugins`, `init_from.checkpoint` and the built-in
+[`audio` data source](data.md) are read from the config file's folder. Paths in your own data
+sources and evals are read from the folder you run `realssl` in.

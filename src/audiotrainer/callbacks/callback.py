@@ -11,13 +11,14 @@ from audiossl.config.batch_dataclasses import AudioBatch, ObjectiveOutput
 from ..state import TrainerState
 from ..step import StepContext
 
-CallbackPhase = Literal["evaluate", "checkpoint", "log", "observe"]
+CallbackPhase = Literal["evaluate", "checkpoint", "eval", "log", "observe"]
 
 _PHASE_ORDER: dict[str, int] = {
     "evaluate": 0,
     "checkpoint": 1,
-    "log": 2,
-    "observe": 3,
+    "eval": 2,  # Evals in their own process need the checkpoint first.
+    "log": 3,
+    "observe": 4,
 }
 
 
@@ -26,7 +27,7 @@ class Callback:
 
     Subclass and override the hooks you care about; the defaults are no-ops.
     ``phase`` controls ordering relative to sibling callbacks at shared
-    boundaries: evaluate -> checkpoint -> log -> observe.
+    boundaries: evaluate -> checkpoint -> eval -> log -> observe.
     """
 
     phase: ClassVar[CallbackPhase] = "observe"

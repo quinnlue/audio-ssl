@@ -79,7 +79,9 @@ class EATEmbedding(BaseEmbedding):
                 [batch.positions.new_zeros((batch_size, 1)), batch.positions + 1], dim=1
             )
         x = self.pos_drop(self.entry_layer_norm(x))
-        return AudioBatch(x=x, mask=mask, positions=positions, num_prefix_tokens=1)
+        return AudioBatch(
+            x=x, mask=mask, positions=positions, num_prefix_tokens=1, keys=batch.keys
+        )
 
 
 __all__ = ["EATEmbedding"]

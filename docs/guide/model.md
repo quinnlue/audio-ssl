@@ -233,14 +233,20 @@ realssl run continued.json --cpu --out runs
 continued: completed
 ```
 
-Use an absolute checkpoint path, or run `realssl` from the config file's folder.
+A relative checkpoint path is read from the config file's folder.
 
 ### Presets and pretrained weights
 
-Four architectures are built in: `dasheng-base`, `eat-base`, `hubert-base-ls960`,
-`wav2vec2-base`. The first three have pretrained weights under the same name. The
-`wav2vec2-base` download fails today (`Entry Not Found ... model.safetensors`), so only its
-architecture is usable. Do not type a preset's model section by hand. This script writes a fine-tuning config around the preset:
+Four architectures are built in, each with pretrained weights under the same name:
+`dasheng-base`, `eat-base`, `hubert-base-ls960`, `wav2vec2-base`. Do not type a preset's model
+section by hand. Print it:
+
+<!-- run -->
+```bash
+realssl schema --preset dasheng-base > preset-model.json
+```
+
+or build a config around it. This script writes a fine-tuning config:
 
 <!-- file: finetune.py -->
 ```python
@@ -321,7 +327,6 @@ incompatible with model capabilities
 | Message | Fix |
 |---|---|
 | `... is incompatible with model capabilities ...` / `requires model capabilities ...` | Use an encoder, embedding or processor the objective allows (table above) |
-| `Entry Not Found for url: ...wav2vec2-base/...` | Known problem, see above |
 | `checkpoint missing model_state: ...safetensors` | `init_from.checkpoint` needs a `.pt` checkpoint |
 | Missing or unexpected keys, or size mismatch, when loading | `train.model` differs from the source of the weights |
 | `AudioModel.pipeline expected AudioBatch while gradients are enabled` | Call a plain tensor model under `torch.no_grad()` |
