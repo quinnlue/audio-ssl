@@ -91,11 +91,13 @@ class Checkpoint(Callback):
         self.save_dir = Path(config.save_dir)
         self._last_step_checkpoint: int | None = None
         self._last_last_pt_optimizer_step: int | None = None
+        self._last_is_current = False
         self._callback_states_provider: Any = None
         self._scaler_state_provider: Any = None
 
     def on_optimizer_step(self, state: TrainerState, ctx) -> None:
         del ctx
+        self._last_is_current = False
         if self.config.save_every_n_steps is None:
             return
         if state.optimizer_step <= 0:
@@ -108,6 +110,7 @@ class Checkpoint(Callback):
         self._last_step_checkpoint = state.optimizer_step
 
     def on_train_epoch_end(self, state: TrainerState) -> None:
+        self._last_is_current = False
         epoch_completed = state.epoch + 1
         if (
             self.config.save_every_n_epochs is not None
@@ -122,6 +125,7 @@ class Checkpoint(Callback):
             self._write_last(state)
 
     def on_validation_end(self, state: TrainerState) -> None:
+        self._last_is_current = False
         if self.config.save_best and self.config.monitor.startswith("val/"):
             self._maybe_write_best(state)
 
@@ -145,6 +149,7 @@ class Checkpoint(Callback):
     def _write_last(self, state: TrainerState) -> None:
         payload = self._payload(state)
         self._last_last_pt_optimizer_step = state.optimizer_step
+        self._last_is_current = True
         if not is_main():
             return
         last_path = self.save_dir / "last.pt"
@@ -156,9 +161,15 @@ class Checkpoint(Callback):
         self._write_last(state)
         return self.save_dir / "last.pt"
 
+    def ensure_last(self, state: TrainerState) -> None:
+        """Write ``last.pt`` unless it already describes this exact point of training."""
+        if not self._last_is_current:
+            self._write_last(state)
+
     def _write_checkpoint(self, state: TrainerState, snapshot_name: str) -> None:
         payload = self._payload(state)
         self._last_last_pt_optimizer_step = state.optimizer_step
+        self._last_is_current = True
         if not is_main():
             return
         last_path = self.save_dir / "last.pt"

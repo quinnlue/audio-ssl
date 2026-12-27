@@ -177,7 +177,7 @@ class AudioDataSource(LocalAudioSource):
             "crop_seconds": float(self.crop_seconds),
         }
         for split in _SPLITS:
-            path = self._path(split)
+            path = self._open_split(split)
             manifest = None if path is None else read_manifest(path)
             fields[split] = manifest and _manifest_identity(manifest)
         if self.filters:
@@ -325,6 +325,12 @@ class MixtureDataSource(LocalAudioSource):
         resolved = self.resolved_sources and self.resolved_sources[number]
         return Path(resolved or self.sources[number].path).expanduser()
 
+    def _open_source(self, number: int) -> Path:
+        return self._open(
+            f"data.sources[{number}].path", self.sources[number].path,
+            self._source_path(number), "data.resolved_sources",
+        )
+
     def _source_filters(self, number: int) -> list[Path]:
         resolved = self.resolved_filters and self.resolved_filters[number]
         return _paths(self.sources[number].filters or [], resolved)
@@ -356,7 +362,7 @@ class MixtureDataSource(LocalAudioSource):
         The index, its length and the number of devices are left out, so a run
         may be resumed with a larger ``max_steps``.
         """
-        val = self._path("val")
+        val = self._open_split("val")
         return "mixture:v1:" + _digest({
             "weight_unit": self.weight_unit,
             "seed": self.seed,
@@ -365,7 +371,7 @@ class MixtureDataSource(LocalAudioSource):
             "weights": integer_weights([source.weight for source in self.sources]),
             "sources": [
                 {
-                    "content": _manifest_identity(read_manifest(self._source_path(i))),
+                    "content": _manifest_identity(read_manifest(self._open_source(i))),
                     "filters": sorted(file_sha256(path) for path in self._source_filters(i)),
                 }
                 for i in range(len(self.sources))
@@ -377,14 +383,8 @@ class MixtureDataSource(LocalAudioSource):
         """Read every source and its filters, once per process."""
         if self._splits is None:
             splits = [
-                load_split(
-                    self._open(
-                        f"data.sources[{i}].path", source.path, self._source_path(i),
-                        "data.resolved_sources",
-                    ),
-                    self._source_filters(i),
-                )
-                for i, source in enumerate(self.sources)
+                load_split(self._open_source(i), self._source_filters(i))
+                for i in range(len(self.sources))
             ]
             check_distinct_keys(splits)
             self._splits = splits
@@ -599,10 +599,8 @@ def resolve_eval_data(
     *,
     must_exist: bool = True,
 ) -> None:
-    """Treat an ``audio`` source inside a ``linear_probe`` like the run's own data."""
-    from audiotrainer.evals.linear_probe import LinearProbe
-
-    if not isinstance(eval_obj, LinearProbe):
+    """Treat an ``audio`` source in an eval's ``data`` field like the run's own data."""
+    if not getattr(eval_obj, "resolve_data", False):
         return
     payload = eval_obj.data
     if not isinstance(payload, dict):

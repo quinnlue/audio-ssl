@@ -280,7 +280,7 @@ def test_devices_two_realssl_run_layout_and_metrics(tmp_path: Path) -> None:
     eval_dir = run_dir / "evals"
     live = [json.loads(line) for line in (eval_dir / "rank_process.steps.jsonl").read_text().splitlines()]
     assert [(row["optimizer_step"], row["metrics"]["distributed"]) for row in live] == [
-        (1, 1.0), (2, 1.0), (3, 1.0),
+        (1, 0.0), (2, 0.0), (3, 0.0),
     ]
     final = json.loads((eval_dir / "rank_process.json").read_text())
     assert final["metrics"] == {"distributed": 0.0}

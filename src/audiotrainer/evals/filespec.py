@@ -7,14 +7,12 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from audiotrainer.audio_data import resolve_eval_data
 from audiotrainer.plugins import load_plugins
 from audiotrainer.runs.spec import (
     EvalRequest,
     RunSpecValidationError,
-    _build_eval_request,
     _normalize_plugin_entries,
-    _validate_evals_json,
+    build_eval_requests,
 )
 
 
@@ -48,21 +46,15 @@ def load_eval_file(path: str | Path) -> tuple[EvalRequest, tuple[str, ...]]:
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{file_label}: {exc}")
 
-    errors.extend(_validate_evals_json([payload], file_label))
-    request = _build_eval_request(
-        payload, file_label, "eval", errors, plugin_records
-    )
-    if request is not None:
-        validate = getattr(request.eval, "validate", None)
-        if callable(validate):
-            try:
-                validate()
-                resolve_eval_data(request.eval, eval_path.parent)
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"{file_label}: eval {request.name!r}: {exc}")
-    if errors or request is None:
-        raise RunSpecValidationError(errors or [f"{file_label}: eval file failed validation"])
-    return request, plugin_entries
+    try:
+        requests = build_eval_requests(
+            [payload], file_label, plugin_records, base_dir=eval_path.parent
+        )
+    except RunSpecValidationError as exc:
+        errors.extend(exc.messages)
+    if errors:
+        raise RunSpecValidationError(errors)
+    return requests[0], plugin_entries
 
 
 __all__ = ["load_eval_file"]
