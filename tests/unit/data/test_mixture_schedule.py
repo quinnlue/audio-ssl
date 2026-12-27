@@ -207,3 +207,20 @@ def test_index_must_hold_whole_batches() -> None:
     schedule = Schedule(_sources((9, 4)), (2, 1), unit="examples", seed=0)
     with pytest.raises(ValueError, match="whole number of batches"):
         _sampler(schedule, 10, batch_size=4)
+
+
+def test_long_rows_cannot_wrap_the_schedule_totals() -> None:
+    micros = 2**62
+    sources = [SourceRows(np.array([i]), np.array([micros])) for i in range(2)]
+    schedule = Schedule(sources, [1, 1], unit="seconds", seed=0)
+    pieces = schedule.positions(chunk=4)
+    first = next(pieces)
+    assert len(first) > 0
+    assert first["source"].tolist() == ([0, 1] * len(first))[:len(first)]
+    assert schedule.seconds([5, 7]) == [5 * micros / 1e6, 7 * micros / 1e6]
+
+
+def test_merge_advances_even_at_a_large_start_position() -> None:
+    schedule = Schedule(_sources((1,)), [1], unit="examples", seed=0)
+    first = next(schedule.positions([2**54], chunk=2))
+    assert len(first) > 0

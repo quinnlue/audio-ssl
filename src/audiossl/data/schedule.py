@@ -29,6 +29,7 @@ INDEX_DTYPE = np.dtype([("source", "<i4"), ("row", "<i8")])
 """One position of the index: 12 bytes."""
 WEIGHT_UNITS = ("examples", "seconds")
 _MICROS = 1_000_000
+_INT64_MAX = (1 << 63) - 1
 # Passes over a small source are shuffled in blocks of about this many items.
 _BLOCK = 1 << 16
 # How many positions of each source are merged at a time. It changes speed only.
@@ -45,7 +46,16 @@ class SourceRows(NamedTuple):
 def cropped_micros(durations: np.ndarray, crop_seconds: float) -> np.ndarray:
     """``min(duration, crop_seconds)`` as whole microseconds, at least one."""
     seconds = np.minimum(np.asarray(durations, dtype=np.float64), crop_seconds)
-    return np.maximum(np.rint(seconds * _MICROS).astype(np.int64), 1)
+    micros = np.rint(seconds * _MICROS)
+    if np.any(micros >= 2**63):
+        raise ValueError(f"crop_seconds={crop_seconds!r}: cropped durations must fit in int64 microseconds")
+    return np.maximum(micros.astype(np.int64), 1)
+
+
+def _sum_micros(sizes: np.ndarray, max_micros: int) -> int:
+    if len(sizes) * max_micros <= _INT64_MAX:
+        return int(sizes.sum())
+    return sum(map(int, sizes))
 
 
 def integer_weights(weights: Sequence[float]) -> list[int]:
@@ -80,6 +90,10 @@ class _Walk:
         self.micros = np.asarray(source.micros, dtype=np.int64)
         if not len(self.rows) or len(self.rows) != len(self.micros):
             raise ValueError(f"source {number}: expected one length for each of at least one row")
+        self.max_micros = int(self.micros.max())
+        if int(self.micros.min()) < 1:
+            raise ValueError(f"source {number}: expected positive durations in microseconds")
+        self._pass_micros = _sum_micros(self.micros, self.max_micros)
         self.seed = seed
         self.number = number
         self.passes_per_block = max(1, _BLOCK // len(self.rows))
@@ -106,9 +120,9 @@ class _Walk:
     def micros_before(self, taken: int) -> int:
         """Exact total length of the first ``taken`` items."""
         block, offset = divmod(taken, self.block_length)
-        total = block * self.passes_per_block * int(self.micros.sum())
+        total = block * self.passes_per_block * self._pass_micros
         if offset:
-            total += int(self.micros[self.block(block)[:offset]].sum())
+            total += _sum_micros(self.micros[self.block(block)[:offset]], self.max_micros)
         return total
 
 
@@ -167,20 +181,31 @@ class Schedule:
                     order = walk.take(given[i], missing)
                     if self.unit == "seconds":
                         sizes = walk.micros[order]
-                        before = units[i] + np.cumsum(sizes) - sizes
-                        units[i] += int(sizes.sum())
+                        if units[i] + len(sizes) * walk.max_micros > _INT64_MAX:
+                            sizes = sizes.astype(object)
+                        cumulative = np.cumsum(sizes)
+                        before = cumulative - sizes + units[i]
+                        units[i] += int(cumulative[-1])
                     else:
-                        before = np.arange(units[i], units[i] + len(order), dtype=np.int64)
-                        units[i] += len(order)
-                    new_times.append(before / self.weights[i])
+                        end = units[i] + len(order)
+                        offsets = np.arange(len(order), dtype=np.int64)
+                        if end - 1 > _INT64_MAX:
+                            offsets = offsets.astype(object)
+                        before = units[i] + offsets
+                        units[i] = end
+                    new_times.append(np.asarray(before / self.weights[i], dtype=np.float64))
                     new_rows.append(walk.rows[order])
                     given[i] += len(order)
                     missing -= len(order)
                 times[i] = np.concatenate(new_times)
                 rows[i] = np.concatenate(new_rows)
-            # Everything earlier than this is known: no walk can still add to it.
-            horizon = min(buffer[-1] for buffer in times)
-            cuts = [int(np.searchsorted(buffer, horizon, side="left")) for buffer in times]
+            # Emit through the earliest buffered tail, including its source's ties.
+            # This always consumes at least that source's buffer.
+            horizon, source = min((buffer[-1], i) for i, buffer in enumerate(times))
+            cuts = [
+                int(np.searchsorted(buffer, horizon, side="right" if i <= source else "left"))
+                for i, buffer in enumerate(times)
+            ]
             merged = np.concatenate([buffer[:cut] for buffer, cut in zip(times, cuts)])
             # A stable sort of the sources laid end to end breaks ties by source.
             order = np.argsort(merged, kind="stable")
