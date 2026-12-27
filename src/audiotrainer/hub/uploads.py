@@ -63,6 +63,9 @@ class HubUploads:
     def __init__(self, run: Path, cfg: HubConfig) -> None:
         self.run = run
         self.cfg = cfg
+        # What this process published. An earlier process's entries are checked against
+        # the Hub again: a resumed run can reach the same step with other weights.
+        self._done: set[str] = set()
 
     def _read(self) -> dict:
         path = self.run / "hub.json"
@@ -92,7 +95,7 @@ class HubUploads:
         ledger["snapshots"][path.name] = label
         entry = ledger["steps"].setdefault(label, {"attempts": 0})
         ledger_path = self.run / "hub.json"
-        if not verify and entry.get("state") == "completed":
+        if not verify and label in self._done:
             write_json_atomic(ledger_path, ledger)
             return True, should_stop()
         for _ in range(ATTEMPTS):
@@ -109,6 +112,8 @@ class HubUploads:
             write_json_atomic(ledger_path, ledger)
             if state != "failed":
                 break
+        if state == "completed":
+            self._done.add(label)
         return state == "completed", state == "interrupted" or should_stop()
 
     def retain_pending(self, excess: list[Path]) -> set[Path]:

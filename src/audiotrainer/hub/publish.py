@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 
 from audiossl.config.run import HubConfig
-from audiotrainer.evals.weights import checkpoint_step
+from audiotrainer.evals.weights import checkpoint_step, export_objective
 from audiotrainer.hub.format import (
     CONFIG,
     META,
@@ -17,6 +17,7 @@ from audiotrainer.hub.format import (
     json_object,
     plugin_file,
     read_manifest,
+    sha256,
     step_name,
 )
 from audiotrainer.hub.transport import Hub, Revision
@@ -49,18 +50,19 @@ def publish(hub: Hub, cfg: HubConfig, run: Path, checkpoint: Path, target: Path,
         revision = hub.revision(cfg.repo_id)
     revision = _visible(revision, cfg)
     files = checked_files(hub, cfg.repo_id, revision.commit, step)
-    try:
-        manifest = (
-            read_manifest(hub.download(cfg.repo_id, revision.commit, f"{step}/{META}"), step)
-            if META in files else None
-        )
-    except (OSError, ValueError):
-        manifest = None
+    manifest = None
+    if META in files:
+        # A download that fails says nothing about the step, so only bad contents count.
+        meta_path = hub.download(cfg.repo_id, revision.commit, f"{step}/{META}")
+        try:
+            manifest = read_manifest(meta_path, step)
+        except ValueError:
+            pass
+    complete = False
     if manifest is not None:
         if manifest["identity"] != json_object(run / CONFIG).get("identity"):
             raise HubError(f"{step} already belongs to another run in this repository")
-        if set(manifest["files"]) | {META} == files:
-            return
+        complete = set(manifest["files"]) <= files
 
     try:
         payload = torch.load(checkpoint, map_location="cpu", weights_only=False, mmap=True)
@@ -68,6 +70,16 @@ def publish(hub: Hub, cfg: HubConfig, run: Path, checkpoint: Path, target: Path,
         payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
     if step_name(checkpoint_step(payload)) != step:
         raise HubError("the local checkpoint step changed before it could be uploaded")
+    if complete:
+        # A published step is never replaced, and only equal weights count as published.
+        weights = target / WEIGHTS
+        export_objective(weights, payload)
+        if sha256(weights) != manifest["files"][WEIGHTS]:
+            raise HubError(
+                f"{step} is already published with different weights and is not replaced; "
+                "set run.hub.repo_id to use another repository"
+            )
+        return
     bundle = build_bundle(run, payload, target)
     # Check again at the write boundary. Parent matching protects against a concurrent
     # writer creating/replacing the same step while this process was preparing files.
