@@ -111,11 +111,17 @@ _WANDB_MODES = {"online", "offline", "disabled"}
 
 
 def _has_registered_type(config: Any, category: str) -> bool:
-    """Allow renamed built-in subclasses only under their registered discriminator."""
-    return (
-        isinstance(config.type, str)
-        and registered_configs(category).get(config.type) is type(config)
-    )
+    """Check a registered class's discriminator and report whether it is registered."""
+    cls = type(config)
+    for name, registered_cls in registered_configs(category).items():
+        if registered_cls is cls:
+            if config.type != name:
+                raise ValueError(
+                    f"{cls.__name__}.type got {config.type!r}, expected {name!r} "
+                    f"from the {category} config registry"
+                )
+            return True
+    return False
 
 
 def _validate_registered_subclass(config: Any, category: str, **context: Any) -> None:
