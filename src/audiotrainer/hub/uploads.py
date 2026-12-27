@@ -135,6 +135,7 @@ class HubUploads:
         ledger["snapshots"][path.name] = label
         entry = ledger["steps"].setdefault(label, {"state": "pending", "attempts": 0})
         if not push and (label in self._done or label in self._failed):
+            entry["state"] = "completed" if label in self._done else "failed"
             self._write(ledger)
             return label in self._done, should_stop()
         if push:
