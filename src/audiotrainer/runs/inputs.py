@@ -1,0 +1,70 @@
+"""Input fingerprints for a run, independent of its configuration identity."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+from audiotrainer.plugins import plugin_code_hashes
+from audiotrainer.runs.spec import InitFromCheckpoint, RunSpec
+
+INPUTS_FILENAME = "inputs.json"
+
+
+def checkpoint_sha256(path: Path) -> str:
+    """Hash the contents of an initialization checkpoint with bounded memory."""
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def capture_data_fingerprint(spec: RunSpec) -> str:
+    try:
+        value = spec.data.fingerprint()
+    except Exception:
+        return ""
+    return value if isinstance(value, str) else ""
+
+
+def capture_inputs(spec: RunSpec, run_dir: Path) -> dict[str, Any]:
+    """Capture current inputs. Empty fingerprints are treated as unavailable."""
+    code = {
+        os.path.relpath(path, start=run_dir): digest
+        for path, digest in plugin_code_hashes(spec.plugins, training_only=True).items()
+    }
+    init = spec.init_from
+    checkpoint = None
+    if isinstance(init, InitFromCheckpoint):
+        try:
+            checkpoint = checkpoint_sha256(Path(init.checkpoint).expanduser())
+        except OSError:
+            checkpoint = ""
+    return {
+        "schema_version": 1,
+        "code": code,
+        "data_fingerprint": capture_data_fingerprint(spec),
+        "init_checkpoint_sha256": checkpoint,
+    }
+
+
+def input_changes(path: Path, current: dict[str, Any]) -> tuple[str, ...]:
+    """Describe changes since the last recorded inputs."""
+    previous = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(previous, dict)
+        or previous.get("schema_version") != 1
+        or not isinstance(previous.get("code"), dict)
+    ):
+        raise ValueError(f"{path}: expected a version 1 inputs manifest")
+    before, after = previous["code"], current["code"]
+    changes = [
+        f"plugin {name}" for name in sorted(before.keys() | after.keys())
+        if before.get(name) != after.get(name)
+    ]
+    if not current["data_fingerprint"] or previous.get("data_fingerprint") != current["data_fingerprint"]:
+        changes.append("data fingerprint")
+    if current["init_checkpoint_sha256"] == "" or previous.get("init_checkpoint_sha256") != current["init_checkpoint_sha256"]:
+        changes.append("init_from.checkpoint")
+    return tuple(changes)

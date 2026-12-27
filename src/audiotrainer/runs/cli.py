@@ -21,6 +21,7 @@ from audiotrainer.runs.queue import (
     select_slots,
 )
 from audiotrainer.runs.spec import RunSpecValidationError
+from audiotrainer.runs.stop import request_stop
 
 
 def _pick_device(cpu_flag: bool) -> str:
@@ -48,6 +49,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             cpu=args.cpu,
             cpu_slots=args.cpu_slots,
             retry_failed=args.retry_failed,
+            accept_stale=args.accept_stale,
+            resume_stopped=args.resume_stopped,
             grace=args.grace,
             json_output=args.json,
         )
@@ -61,6 +64,19 @@ def cmd_run(args: argparse.Namespace) -> int:
         _print_input_errors([str(exc)], json_output=args.json)
         return 2
     return queue_exit_code(results)
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    failed = False
+    for path in args.run_dirs:
+        try:
+            request_stop(path.expanduser(), args.reason)
+        except OSError as exc:
+            print(f"{path}: cannot write stop_requested.json: {exc}", file=sys.stderr)
+            failed = True
+        else:
+            print(f"{path}: stop requested")
+    return int(failed)
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -253,9 +269,16 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--cpu-slots", type=int, default=None)
     run.add_argument("--gpus", type=str, default=None)
     run.add_argument("--retry-failed", action="store_true")
+    run.add_argument("--accept-stale", action="store_true", help="Accept changed run inputs")
+    run.add_argument("--resume-stopped", action="store_true", help="Resume deliberately stopped runs")
     run.add_argument("--grace", type=float, default=120.0)
     run.add_argument("--json", action="store_true")
     run.set_defaults(func=cmd_run)
+
+    stop = sub.add_parser("stop", help="Request a cooperative stop for one or more runs")
+    stop.add_argument("run_dirs", nargs="+", type=Path)
+    stop.add_argument("--reason")
+    stop.set_defaults(func=cmd_stop)
 
     check = sub.add_parser("check", help="Validate configs and optionally smoke-run them")
     check.add_argument("configs", nargs="+", type=Path)

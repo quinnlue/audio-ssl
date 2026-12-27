@@ -10,13 +10,23 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from audiotrainer.runs.execute import Action, IdentityMismatchError, RunResult, plan_run
+from audiotrainer.runs.execute import (
+    WORKER_REFUSED_EXIT,
+    Action,
+    IdentityMismatchError,
+    RunPlan,
+    RunResult,
+    _assert_identity,
+    inspect_run,
+    stop_queued_run,
+)
 from audiotrainer.runs.files import RunLock, write_json_atomic
+from audiotrainer.runs.inputs import INPUTS_FILENAME
 from audiotrainer.runs.spec import (
     RunSpec,
     RunSpecValidationError,
@@ -24,6 +34,7 @@ from audiotrainer.runs.spec import (
     load_run_specs,
     run_identity,
 )
+from audiotrainer.runs.stop import read_stop_request
 
 SCHEMA_VERSION = 1
 WORKER_BUSY_EXIT = 5
@@ -422,6 +433,9 @@ def _worker_command(
     *,
     device: str,
     retry_failed: bool,
+    accept_stale: bool,
+    resume_stopped: bool,
+    resume_request_id: str | None,
 ) -> list[str]:
     cmd = [
         sys.executable,
@@ -431,9 +445,16 @@ def _worker_command(
         str(run_dir),
         "--device",
         device,
+        "--from-queue",
     ]
     if retry_failed:
         cmd.append("--retry-failed")
+    if accept_stale:
+        cmd.append("--accept-stale")
+    if resume_stopped:
+        cmd.append("--resume-stopped")
+        if resume_request_id is not None:
+            cmd.extend(("--resume-request-id", resume_request_id))
     return cmd
 
 
@@ -487,6 +508,12 @@ def _plan_line(counts: dict[str, int], total: int) -> str:
         line += f", {failed} failed earlier (use --retry-failed)"
     if busy:
         line += f", {busy} already running"
+    if counts.get("stale"):
+        line += f", {counts['stale']} stale"
+    if counts.get("stopped"):
+        line += f", {counts['stopped']} stopped"
+    if counts.get("invalid"):
+        line += f", {counts['invalid']} invalid run states"
     return line
 
 
@@ -495,47 +522,29 @@ def _identity_errors(specs: Sequence[RunSpec], out: Path) -> list[str]:
     for spec in specs:
         run_dir = out / spec.name
         try:
-            plan_run(spec, run_dir)
+            _assert_identity(spec, run_dir)
         except IdentityMismatchError as exc:
             errors.append(str(exc))
     return errors
 
 
-def _classify_plans(
-    specs: Sequence[RunSpec],
-    out: Path,
-    *,
-    retry_failed: bool,
-) -> tuple[list[Action], dict[str, int]]:
-    actions: list[Action] = []
-    counts = {"start": 0, "resume": 0, "done": 0, "failed": 0, "busy": 0}
-    for spec in specs:
-        action = plan_run(spec, out / spec.name)
-        actions.append(action)
-        if action == Action.START:
-            counts["start"] += 1
-        elif action in {Action.RESUME, Action.EVALS_ONLY}:
-            counts["resume"] += 1
-        elif action == Action.SKIP:
-            counts["done"] += 1
-        elif action == Action.NEEDS_RETRY_FLAG:
-            if retry_failed:
-                counts["resume"] += 1
-            else:
-                counts["failed"] += 1
-        elif action == Action.BUSY:
-            counts["busy"] += 1
-        else:
-            counts["start"] += 1
-    return actions, counts
+def _plan_counts(plans: Sequence[RunPlan]) -> dict[str, int]:
+    labels = {
+        Action.SKIP: "done",
+        Action.EVALS_ONLY: "resume",
+        Action.NEEDS_RETRY_FLAG: "failed",
+    }
+    counts: dict[str, int] = {}
+    for plan in plans:
+        label = labels.get(plan.action, plan.action.value)
+        counts[label] = counts.get(label, 0) + 1
+    return counts
 
 
-def _should_launch(action: Action, *, retry_failed: bool) -> bool:
-    if action in {Action.START, Action.RESUME, Action.EVALS_ONLY}:
-        return True
-    if action == Action.NEEDS_RETRY_FLAG and retry_failed:
-        return True
-    return False
+def _should_launch(plan: RunPlan) -> bool:
+    return plan.action in {Action.START, Action.RESUME, Action.EVALS_ONLY} or (
+        plan.action == Action.SKIP and bool(plan.changes or plan.stop_request)
+    )
 
 
 def _signal_job(pid: int, signum: int) -> None:
@@ -561,6 +570,7 @@ def run_jobs(
     grace: float = 120.0,
     on_start: Callable[[ScheduledJob, str], None] | None = None,
     on_finish: Callable[[ScheduledJob, JobOutcome], None] | None = None,
+    before_start: Callable[[ScheduledJob], bool] | None = None,
     stop_state: dict[str, Any] | None = None,
 ) -> tuple[list[JobOutcome], int | None]:
     """Run jobs on free slots. Independent of training internals.
@@ -631,6 +641,8 @@ def run_jobs(
             else:
                 while pending and free_slots and stop_signum is None:
                     job = pending.pop(0)
+                    if before_start is not None and not before_start(job):
+                        continue
                     slot = free_slots.pop(0)
                     job.run_dir.mkdir(parents=True, exist_ok=True)
                     job.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -670,23 +682,35 @@ def run_jobs(
     return ordered, stop_signum
 
 
+def _refusal_fields(plan: RunPlan) -> dict[str, Any]:
+    fields = {
+        "state": "stale" if plan.action == Action.STALE else "failed",
+        "error": plan.error,
+    }
+    if plan.changes:
+        fields["changes"] = list(plan.changes)
+    return fields
+
+
 def _write_queue_summary(
     out: Path,
     specs: Sequence[RunSpec],
     slot_by_name: dict[str, str | None],
+    refusals: dict[str, RunPlan],
 ) -> None:
     rows = []
     for spec in specs:
         run_dir = out / spec.name
         status = _read_json(run_dir / "status.json") or {}
-        rows.append(
-            {
-                "name": spec.name,
-                "state": status.get("state"),
-                "gpu": slot_by_name.get(spec.name),
-                "run_dir": spec.name,
-            }
-        )
+        row = {
+            "name": spec.name,
+            "state": status.get("state"),
+            "gpu": slot_by_name.get(spec.name),
+            "run_dir": spec.name,
+        }
+        if (plan := refusals.get(spec.name)) is not None:
+            row.update(_refusal_fields(plan))
+        rows.append(row)
     write_json_atomic(out / "queue.json", {"schema_version": SCHEMA_VERSION, "runs": rows})
 
 
@@ -699,7 +723,7 @@ def _reconcile_finished_run(
     state = str(status.get("state") or "pending")
     held = RunLock.is_held(run_dir)
     code = outcome.returncode
-    if state in {"completed", "failed", "evals_failed", "interrupted"}:
+    if state in {"completed", "failed", "evals_failed", "interrupted", "stopped"}:
         return state
     if held:
         return state
@@ -747,6 +771,8 @@ def run_queue(
     cpu: bool = False,
     cpu_slots: int | None = None,
     retry_failed: bool = False,
+    accept_stale: bool = False,
+    resume_stopped: bool = False,
     grace: float = 120.0,
     json_output: bool = False,
     physical_count: int | None = None,
@@ -799,24 +825,36 @@ def run_queue(
 
     results: list[RunResult] = []
     try:
-        actions, counts = _classify_plans(specs, out_dir, retry_failed=retry_failed)
-        for spec, action in zip(specs, actions, strict=True):
+        options = dict(retry_failed=retry_failed, accept_stale=accept_stale, resume_stopped=resume_stopped)
+        plans = {spec.name: inspect_run(spec, out_dir / spec.name, **options) for spec in specs}
+        refusals = {
+            name: plan for name, plan in plans.items() if plan.action in {Action.STALE, Action.INVALID}
+        }
+        for spec in specs:
             run_dir = out_dir / spec.name
-            if action == Action.START and not (run_dir / "status.json").exists():
+            action = plans[spec.name].action
+            if action == Action.START and (
+                not (run_dir / "status.json").exists() or not (run_dir / "config.json").exists()
+            ):
                 _write_pending_run(spec, run_dir)
-            elif action == Action.START and not (run_dir / "config.json").exists():
-                _write_pending_run(spec, run_dir)
-        printer.emit("summary_plan", line=_plan_line(counts, len(specs)))
+            elif action == Action.STOPPED:
+                stop_queued_run(spec, run_dir)
+        printer.emit("summary_plan", line=_plan_line(_plan_counts(tuple(plans.values())), len(specs)))
 
         jobs: list[ScheduledJob] = []
         spec_by_name = {spec.name: spec for spec in specs}
         last_state: dict[str, str] = {}
         slot_by_name: dict[str, str | None] = {spec.name: None for spec in specs}
-        for spec, action in zip(specs, actions, strict=True):
+        for spec in specs:
             run_dir = out_dir / spec.name
+            plan = plans[spec.name]
             status = _read_json(run_dir / "status.json") or {}
-            last_state[spec.name] = str(status.get("state") or action.value)
-            if not _should_launch(action, retry_failed=retry_failed):
+            last_state[spec.name] = str(status.get("state") or plan.action.value)
+            if spec.name in refusals:
+                printer.emit("state", name=spec.name, **_refusal_fields(plan))
+            elif plan.action == Action.STOPPED:
+                printer.emit("state", name=spec.name, state="stopped", reason=status.get("stop_reason"))
+            if not _should_launch(plan):
                 continue
             config_path = path_by_name.get(spec.name)
             if config_path is None:
@@ -829,36 +867,65 @@ def run_queue(
                         run_dir,
                         device=device,
                         retry_failed=retry_failed,
+                        accept_stale=accept_stale,
+                        resume_stopped=resume_stopped,
+                        resume_request_id=plan.stop_request.id if plan.stop_request else None,
                     ),
                     run_dir=run_dir,
                     log_path=run_dir / "stdout.log",
                 )
             )
 
-        _write_queue_summary(out_dir, specs, slot_by_name)
+        _write_queue_summary(out_dir, specs, slot_by_name, refusals)
 
         def on_start(job: ScheduledJob, slot: str) -> None:
             slot_by_name[job.name] = slot
             printer.emit("start", name=job.name, slot=slot)
-            _write_queue_summary(out_dir, specs, slot_by_name)
+            _write_queue_summary(out_dir, specs, slot_by_name, refusals)
+
+        def before_start(job: ScheduledJob) -> bool:
+            if (job.run_dir / INPUTS_FILENAME).is_file():
+                latest = inspect_run(spec_by_name[job.name], job.run_dir, **options)
+                if latest.action in {Action.STALE, Action.INVALID}:
+                    refusals[job.name] = latest
+                    printer.emit("state", name=job.name, **_refusal_fields(latest))
+                    _write_queue_summary(out_dir, specs, slot_by_name, refusals)
+                    return False
+            planned_request = plans[job.name].stop_request
+            resumed_id = planned_request.id if resume_stopped and planned_request else None
+            request = read_stop_request(job.run_dir)
+            if request is None or request.id == resumed_id:
+                return True
+            stop_queued_run(spec_by_name[job.name], job.run_dir, resume_request_id=resumed_id)
+            status = _read_json(job.run_dir / "status.json") or {}
+            if status.get("state") != "stopped":
+                return True  # A live worker owns the run and will handle the request.
+            last_state[job.name] = "stopped"
+            printer.emit("state", name=job.name, state="stopped", reason=status.get("stop_reason"))
+            _write_queue_summary(out_dir, specs, slot_by_name, refusals)
+            return False
 
         def on_finish(job: ScheduledJob, outcome: JobOutcome) -> None:
             spec = spec_by_name[job.name]
-            state = _reconcile_finished_run(spec, job.run_dir, outcome)
-            last_state[job.name] = state
-            status = _read_json(job.run_dir / "status.json") or {}
-            error = None
-            if isinstance(status.get("error"), dict):
-                error = status["error"].get("message")
-            printer.emit(
-                "state",
-                name=job.name,
-                state=state,
-                error=error,
-                log=str(job.log_path),
-            )
             slot_by_name[job.name] = outcome.slot
-            _write_queue_summary(out_dir, specs, slot_by_name)
+            if outcome.returncode == WORKER_REFUSED_EXIT:
+                plan = inspect_run(spec, job.run_dir, **options)
+                if plan.action not in {Action.STALE, Action.INVALID}:
+                    plan = RunPlan(Action.INVALID, error=f"{job.run_dir}: run inputs or state changed at launch")
+                refusals[job.name] = plan
+                printer.emit("state", name=job.name, **_refusal_fields(plan))
+            else:
+                state = _reconcile_finished_run(spec, job.run_dir, outcome)
+                last_state[job.name] = state
+                status = _read_json(job.run_dir / "status.json") or {}
+                error = None
+                if isinstance(status.get("error"), dict):
+                    error = status["error"].get("message")
+                printer.emit(
+                    "state", name=job.name, state=state, error=error, log=str(job.log_path),
+                    **({"reason": status.get("stop_reason")} if state == "stopped" else {}),
+                )
+            _write_queue_summary(out_dir, specs, slot_by_name, refusals)
 
         _outcomes, stop_signum = run_jobs(
             jobs,
@@ -867,29 +934,45 @@ def run_queue(
             grace=grace,
             on_start=on_start,
             on_finish=on_finish,
+            before_start=before_start,
         )
 
-        # Refresh states for skipped / left-alone runs and any worker that
-        # finished without on_finish (should not happen).
         for spec in specs:
             run_dir = out_dir / spec.name
-            status = _read_json(run_dir / "status.json") or {}
-            state = str(status.get("state") or last_state.get(spec.name) or "pending")
-            if spec.name not in {job.name for job in jobs} and state != last_state.get(spec.name):
-                printer.emit("state", name=spec.name, state=state)
-            last_state[spec.name] = state
-            results.append(_result_from_run(spec, run_dir))
+            if (plan := refusals.get(spec.name)) is not None:
+                state = _refusal_fields(plan)["state"]
+                results.append(replace(_result_from_run(spec, run_dir), state=state, error={
+                    "type": "StaleInputs" if state == "stale" else "InvalidRunState",
+                    "message": plan.error,
+                }))
+                continue
+            if not _should_launch(plans[spec.name]) and plans[spec.name].action != Action.BUSY:
+                stop_queued_run(spec, run_dir)
+            result = _result_from_run(spec, run_dir)
+            if result.state != last_state[spec.name]:
+                printer.emit("state", name=spec.name, state=result.state)
+            results.append(result)
 
         completed = sum(1 for item in results if item.state == "completed")
         failed = sum(1 for item in results if item.state in {"failed", "evals_failed"})
+        stopped = sum(1 for item in results if item.state == "stopped")
+        stale = sum(1 for item in results if item.state == "stale")
+        other = len(results) - completed - failed - stopped - stale
+        summary = f"{completed} completed, {failed} failed"
+        if stopped:
+            summary += f", {stopped} stopped"
+        if stale:
+            summary += f", {stale} stale"
         printer.emit(
             "final",
-            line=f"{completed} completed, {failed} failed, {len(results) - completed - failed} other",
+            line=f"{summary}, {other} other",
             completed=completed,
             failed=failed,
+            stopped=stopped,
+            stale=stale,
             total=len(results),
         )
-        _write_queue_summary(out_dir, specs, slot_by_name)
+        _write_queue_summary(out_dir, specs, slot_by_name, refusals)
         if stop_signum is not None:
             raise QueueStopped(stop_signum, results)
         return results
@@ -898,13 +981,7 @@ def run_queue(
 
 
 def queue_exit_code(results: Sequence[RunResult]) -> int:
-    if any(item.state in {"failed", "evals_failed"} for item in results):
-        return 1
-    if results and all(item.state == "completed" for item in results):
-        return 0
-    if any(item.state != "completed" for item in results):
-        return 1
-    return 0
+    return int(any(item.state not in {"completed", "stopped"} for item in results))
 
 
 __all__ = [
