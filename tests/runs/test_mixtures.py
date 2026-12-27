@@ -223,7 +223,10 @@ def _source(**changes) -> dict:
 @pytest.mark.parametrize(
     "data, message",
     [
-        ({k: v for k, v in _mixture().items() if k != "weight_unit"}, "weight_unit"),
+        (
+            {k: v for k, v in _mixture().items() if k != "weight_unit"},
+            "data.weight_unit=None, expected one of examples, seconds",
+        ),
         (_mixture(weight_unit="hours"), "data.weight_unit='hours', expected one of examples"),
         (_mixture(sources=[]), r"data.sources=\[\]"),
         (_source(weight=0), r"data.sources\[0\].weight=0.0, expected a positive number"),

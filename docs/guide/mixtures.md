@@ -57,7 +57,8 @@ to `val`. A row's random crops are the same with and without a filter.
 Weights are relative: `0.7, 0.3` and `7, 3` give the same order. The two units give very
 different mixes when clip lengths differ, so there is no default.
 
-A mixture requires `train.trainer.loop.max_steps`.
+A mixture requires `train.trainer.loop.max_steps`. Its order replaces shuffling, so
+`batch.shuffle` and `batch.drop_last` do nothing to a mixture run.
 
 ### The order
 

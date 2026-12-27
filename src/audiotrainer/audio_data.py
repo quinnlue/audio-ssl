@@ -177,15 +177,15 @@ class AudioDataSource(LocalAudioSource):
         rank: int = 0,
         world_size: int = 1,
     ):
+        path = self._path("train")
         dataset = AudioDataset(
-            self._path("train"),
+            path,
             sample_rate=self.sample_rate,
             crop_seconds=self.crop_seconds,
             # Read before the trainer re-seeds the generator for each epoch.
             crop_seed=generator.initial_seed(),
+            rows=load_split(path, self._filter_paths()).kept if self.filters else None,
         )
-        if self.filters:
-            dataset.kept = load_split(self._path("train"), self._filter_paths()).kept
         return make_loader(
             dataset, batch, loader, generator=generator, collate_fn=collate_audio,
             rank=rank, world_size=world_size, carry_epoch=True,
@@ -243,9 +243,10 @@ class MixtureDataSource(LocalAudioSource):
     """
 
     sources: list[MixtureSource]
-    weight_unit: str
     sample_rate: int
     crop_seconds: float
+    # Required. It has a default only so that leaving it out names the allowed values.
+    weight_unit: str | None = None
     seed: int = 0
     val: str | None = None
     resolved_sources: list[str | None] | None = None
