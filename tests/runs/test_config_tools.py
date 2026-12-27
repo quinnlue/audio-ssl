@@ -2,16 +2,20 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from audiossl.config.registry import CONFIG_CATEGORIES, config_types
+from audiossl.pretrained.registry import list_pretrained
 from audiotrainer.fingerprint import config_fingerprint
 from audiotrainer.plugins import DATA_SOURCES, EVALS
 from audiotrainer.runs.cli import main
 from audiotrainer.runs.config_tools import config_schema
 from audiotrainer.runs.execute import _write_config
+from audiotrainer.runs.queue import _write_pending_run
 from audiotrainer.runs.spec import (
     RunSpecValidationError,
     load_run_spec,
@@ -32,7 +36,7 @@ def plugin(tmp_path_factory):
     folder = tmp_path_factory.mktemp("schema_plugin")
     path = folder / "schema_example_plugin.py"
     path.write_text(
-        '''from dataclasses import dataclass
+        '''from dataclasses import dataclass, field
 from typing import Literal
 
 from audiossl.config.registry import register_config
@@ -50,6 +54,16 @@ class ExampleProcessorConfig:
 class ExampleDataSource(SyntheticDataSource):
     added_field: tuple[int, ...] = (1, 2)
     marker: str
+
+
+@register_data("schema_scale")
+class ScaleDataSource(SyntheticDataSource):
+    scale: float = 1
+
+
+@register_data("schema_derived")
+class DerivedDataSource(SyntheticDataSource):
+    derived: int = field(init=False, default=17)
 
 
 @register_eval("schema_eval")
@@ -202,3 +216,343 @@ def test_example_validates_and_resolves(path, tmp_path):
     assert config_fingerprint(
         resolved.train, data_fingerprint=resolved.data.fingerprint()
     ) == config_fingerprint(spec.train, data_fingerprint=spec.data.fingerprint())
+
+    validation_only = path.stem in {"synthetic_hubert", "finetune_dasheng"}
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "audiotrainer.runs.cli", "check", str(path),
+            "--cpu", "--smoke", "none" if validation_only else "all",
+            "--steps", "3", "--json",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, "OMP_NUM_THREADS": "1", "TMPDIR": str(tmp_path)},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(result.stdout)
+    assert report["ok"]
+    if validation_only:
+        assert report["parameter_count"] is None
+    else:
+        assert report["parameter_count"] > 0
+        assert report["seconds_per_step"] > 0
+
+
+@pytest.mark.parametrize(
+    ("source_type", "input_fields", "expected_scale"),
+    [("schema_scale", {}, None), ("schema_scale", {"scale": 1}, 1.0),
+     ("schema_derived", {}, None)],
+    ids=["implicit-float-default", "explicit-float", "non-init-field"],
+)
+def test_show_and_saved_config_preserve_plugin_identity(
+    source_type, input_fields, expected_scale, payload, plugin, tmp_path, capsys
+):
+    payload["plugins"] = [str(plugin)]
+    payload["data"].update(type=source_type, **input_fields)
+    path = tmp_path / "input.json"
+    path.write_text(json.dumps(payload))
+    original = load_run_spec(path)
+    identity = run_identity(original)
+
+    assert main(["show", str(path)]) == 0
+    shown = tmp_path / "shown.json"
+    shown.write_text(capsys.readouterr().out)
+    assert run_identity(load_run_spec(shown)) == identity
+    data = json.loads(shown.read_text())["data"]
+    assert "derived" not in data
+    assert data.get("scale") == expected_scale
+    if expected_scale is not None:
+        assert isinstance(data["scale"], float)
+
+    _write_config(original, tmp_path)
+    stored = json.loads((tmp_path / "config.json").read_text())
+    assert stored["data"] == data
+    assert stored["identity"] == run_identity(load_run_spec_from_run_folder(tmp_path)) == identity
+
+
+def test_schema_requires_rope_type_in_optional_object():
+    schema = config_schema("per_block_positional_encoding", "rope")
+    assert schema["fields"]["type"]["required"]
+
+
+def test_schema_requires_nested_decoder_type():
+    schema = config_schema("objective", "mae")
+    selected = schema["fields"]["decoder"]["variants"]["transformer"]
+    assert schema["definitions"][selected]["fields"]["type"]["required"]
+
+
+def test_schema_requires_hubert_teacher_revision(tmp_path):
+    schema = config_schema("objective", "hubert")
+    teacher = schema["definitions"]["HuBERTTeacherConfig"]["fields"]
+    assert teacher["encoder_revision"] == {"type": "str", "required": True}
+
+    payload = json.loads((EXAMPLES / "synthetic_hubert.json").read_text())
+    payload["train"]["objective"]["teacher"]["encoder_revision"] = None
+    path = tmp_path / "hubert.json"
+    path.write_text(json.dumps(payload))
+    with pytest.raises(RunSpecValidationError, match="train.objective.teacher.encoder_revision=None"):
+        load_run_spec(path)
+
+
+def test_schema_lists_plugin_alternatives_inside_run_loggers(tmp_path, capsys):
+    plugin = tmp_path / "config_tools_logger_plugin.py"
+    plugin.write_text(
+        """from dataclasses import dataclass
+from typing import Literal
+
+from audiossl.config.registry import register_config
+
+
+@register_config("logger")
+@dataclass(kw_only=True, frozen=True)
+class MoreLoggerConfig:
+    type: Literal["more"] = "more"
+    verbose: bool = True
+"""
+    )
+    assert main(["schema", "run", "run", "--plugin", str(plugin), "--json"]) == 0
+    schema = json.loads(capsys.readouterr().out)
+    assert "MoreLoggerConfig" in schema["fields"]["loggers"]["type"]
+    assert schema["definitions"]["MoreLoggerConfig"]["fields"]["type"]["required"]
+    assert not schema["definitions"]["WandBConfig"]["fields"]["type"]["required"]
+    assert config_schema("logger", "more")["fields"]["type"]["required"]
+
+
+def test_check_json_reports_empty_pretrained_name(payload, tmp_path, capsys):
+    payload["init_from"] = {"pretrained": ""}
+    path = tmp_path / "empty-pretrained.json"
+    path.write_text(json.dumps(payload))
+    assert main(["check", str(path), "--cpu", "--smoke", "none", "--json"]) == 2
+    error, = json.loads(capsys.readouterr().out)["errors"]
+    assert f"{path}: init_from.pretrained=''" in error
+    assert all(name in error for name in list_pretrained())
+
+
+def test_pending_run_writes_resolved_config(tmp_path):
+    spec = load_run_spec(EXAMPLES / "synthetic_mae.json")
+    _write_pending_run(spec, tmp_path)
+    stored = json.loads((tmp_path / "config.json").read_text())
+    assert stored == {**spec.to_json(resolved=True), "identity": run_identity(spec)}
+    assert json.loads((tmp_path / "status.json").read_text())["state"] == "pending"
+
+
+_PROJECTION = {"depth": 1, "hidden_dim": 8, "output_dim": 8, "activation": "gelu",
+               "final_l2_normalize": False}
+_CGMLP = {"linear_units": 32, "conv_kernel_size": 3}
+_LOUDNESS = {"type": "loudness", "p": 0.5, "min_gain_db": 3.0, "max_gain_db": -3.0}
+_QUANTIZER = "train.objective.quantizer."
+_DECAY = _QUANTIZER + "temperature_scheduler."
+_MEL = "train.model.processor."
+
+# id: (example, {dotted path: new value}, each "path=value" the error must name)
+CROSS_FIELD_CASES = {
+    "tokenizer-width": (
+        "mae",
+        {"train.model.tokenizer": {"type": "none", "_output_dim": 7}},
+        ("train.model.tokenizer._output_dim=7", "train.model.processor.output_dim=8"),
+    ),
+    "wav2vec2-convolution-lengths": (
+        "mae",
+        {"train.model.processor": {"type": "wav2vec2_feature_extractor", "conv_dim": [8, 8],
+                                   "conv_kernel": [10], "conv_stride": [5]}},
+        (_MEL + "conv_dim=(8, 8)", _MEL + "conv_kernel=(10,)", _MEL + "conv_stride=(5,)"),
+    ),
+    "wav2vec2-group-norm": (
+        "wav2vec2",
+        {"train.model.processor.group_norm_num_groups": 3},
+        (_MEL + "group_norm_num_groups=3", _MEL + "conv_dim=(16, 16"),
+    ),
+    "encoder-heads": (
+        "mae",
+        {"train.model.encoder.mha.num_heads": 3},
+        ("train.model.d_model=16", "train.model.encoder.mha.num_heads=3"),
+    ),
+    "decoder-heads": (
+        "mae",
+        {"train.objective.decoder.mha.num_heads": 3},
+        ("train.objective.decoder_d_model=16", "train.objective.decoder.mha.num_heads=3"),
+    ),
+    "melspec-f-min": (
+        "mae", {_MEL + "f_min": 9000.0}, (_MEL + "f_min=9000.0", _MEL + "sr=16000"),
+    ),
+    "melspec-f-order": (
+        "mae",
+        {_MEL + "f_min": 100.0, _MEL + "f_max": 50.0},
+        (_MEL + "f_max=50.0", _MEL + "f_min=100.0"),
+    ),
+    "melspec-f-max": (
+        "mae", {_MEL + "f_max": 9000.0}, (_MEL + "f_max=9000.0", _MEL + "sr=16000"),
+    ),
+    "melspec-window": (
+        "mae", {_MEL + "win_length": 128}, (_MEL + "win_length=128", _MEL + "n_fft=64"),
+    ),
+    "branchformer-mlp": (
+        "mae",
+        {"train.model.encoder": {"type": "ebranchformer", "mha": {"num_heads": 2},
+                                 "cgmlp": _CGMLP, "merge": {"conv_kernel_size": 3},
+                                 "use_ffn": True}},
+        ("train.model.encoder.mlp=None", "train.model.encoder.use_ffn=True",
+         "train.model.encoder.macaron_ffn="),
+    ),
+    "convolutional-position-groups": (
+        "mae",
+        {"train.model.embedding.positional_encoding":
+         {"type": "conv1d", "kernel_size": 3, "groups": 3}},
+        ("train.model.d_model=16", "train.model.embedding.positional_encoding.groups=3"),
+    ),
+    "byol-widths": (
+        "mae",
+        {"train.objective": {"type": "byol", "projector": _PROJECTION,
+                             "predictor": {**_PROJECTION, "output_dim": 4}}},
+        ("train.objective.predictor.output_dim=4", "train.objective.projector.output_dim=8"),
+    ),
+    "temporal-span": (
+        "jepa",
+        {"train.objective.masking": {"min_span_len": 4, "max_span_len": 2}},
+        ("train.objective.masking.max_span_len=2", "train.objective.masking.min_span_len=4"),
+    ),
+    "scheduler-range": (
+        "wav2vec2",
+        {_QUANTIZER + "temperature_scheduler":
+         {"type": "exponential_decay", "start": 0.5, "end": 2.0, "decay": 0.9}},
+        (_DECAY + "end=2.0", _DECAY + "start=0.5"),
+    ),
+    "quantizer-groups": (
+        "wav2vec2",
+        {_QUANTIZER + "vq_dim": 15},
+        (_QUANTIZER + "vq_dim=15", _QUANTIZER + "num_groups=2"),
+    ),
+    "wav2vec2-negatives": (
+        "wav2vec2",
+        {"train.objective.num_negatives": 0},
+        ("train.objective.num_negatives=0", "train.objective.cross_sample_negatives=0"),
+    ),
+    "hubert-kmeans-download": (
+        "hubert",
+        {"train.objective.teacher.km_url": "https://example.invalid/km.bin"},
+        ("train.objective.teacher.km_url='https", "train.objective.teacher.km_sha256=None"),
+    ),
+    "hubert-loss-weights": (
+        "hubert",
+        {"train.objective.masked_loss_weight": 0.0,
+         "train.objective.unmasked_loss_weight": 0.0},
+        ("train.objective.masked_loss_weight=0.0",
+         "train.objective.unmasked_loss_weight=0.0"),
+    ),
+    "loudness-range": (
+        "mae",
+        {"train.trainer.augmentor": {"augmentations": [_LOUDNESS]}},
+        ("train.trainer.augmentor.augmentations[0].min_gain_db=3.0",
+         "train.trainer.augmentor.augmentations[0].max_gain_db=-3.0"),
+    ),
+    "loop-length": (
+        "mae",
+        {"train.trainer.loop": {"max_steps": None, "max_epochs": None}},
+        ("train.trainer.loop.max_epochs=None", "train.trainer.loop.max_steps=None"),
+    ),
+    "mixed-precision": (
+        "mae",
+        {"train.trainer.mixed_precision": {"dtype": "bfloat16", "grad_scaler": True}},
+        ("train.trainer.mixed_precision.dtype='bfloat16'",
+         "train.trainer.mixed_precision.grad_scaler=True"),
+    ),
+    "objective-capabilities": (
+        "wav2vec2",
+        {"train.objective": {"type": "mae", "decoder_d_model": 16,
+                             "decoder": {"type": "transformer", "mha": {"num_heads": 2},
+                                         "mlp": {"d_ff": 32}},
+                             "decoder_positional_encoding": {"type": "sinusoidal_2d",
+                                                             "max_time_patches": 64,
+                                                             "max_freq_patches": 2}}},
+        ("train.objective.type='mae'", "train.model.tokenizer.type='none'"),
+    ),
+    "mae-position-time": (
+        "mae",
+        {"train.objective.decoder_positional_encoding.max_t": 64},
+        ("train.objective.decoder_positional_encoding.max_t=64",
+         "train.model.embedding.positional_encoding.max_t=128"),
+    ),
+    "mae-position-frequency": (
+        "mae",
+        {"train.objective.decoder_positional_encoding.max_f": 3},
+        ("train.objective.decoder_positional_encoding.max_f=3",
+         "train.model.embedding.positional_encoding.max_f=2"),
+    ),
+    "loader-workers": (
+        "mae",
+        {"run": {"loader": {"persistent_workers": True, "num_workers": 0}}},
+        ("run.loader.persistent_workers=True", "run.loader.num_workers=0"),
+    ),
+    "evaluation-triggers": (
+        "mae",
+        {"run": {"evaluation": {"every_n_epochs": 1, "every_n_steps": 1}}},
+        ("run.evaluation.every_n_epochs=1", "run.evaluation.every_n_steps=1"),
+    ),
+    "evaluation-disabled": (
+        "mae",
+        {"run": {"evaluation": {"every_n_epochs": None, "every_n_steps": None,
+                                "before_train": False, "at_train_end": False}}},
+        ("run.evaluation.every_n_epochs=None", "run.evaluation.before_train=False",
+         "run.evaluation.at_train_end=False"),
+    ),
+    "best-checkpoint": (
+        "mae",
+        {"run": {"checkpoint": {"save_best": True, "monitor": "val/loss",
+                                "save_every_n_steps": 1}}},
+        ("run.evaluation=None", "run.checkpoint.save_best=True",
+         "run.checkpoint.monitor='val/loss'"),
+    ),
+}
+
+
+@pytest.mark.parametrize("case", CROSS_FIELD_CASES)
+def test_cross_field_error_reports_each_path_and_value(tmp_path, case):
+    example, changes, expected = CROSS_FIELD_CASES[case]
+    payload = json.loads((EXAMPLES / f"synthetic_{example}.json").read_text())
+    for dotted, value in changes.items():
+        *parents, name = dotted.split(".")
+        target = payload
+        for part in parents:
+            target = target[part]
+        target[name] = value
+    path = tmp_path / "bad-config.json"
+    path.write_text(json.dumps(payload))
+    with pytest.raises(RunSpecValidationError) as exc:
+        load_run_spec(path)
+    error = str(exc.value)
+    assert error.startswith(f"{path}: ")
+    assert all(item in error for item in expected), error
+    assert "Config(" not in error, error
+
+
+def test_missing_data_lists_types_from_loaded_plugins(payload, tmp_path):
+    plugin = tmp_path / "data_registered_on_load.py"
+    plugin.write_text(
+        "from audiotrainer.plugins import register_data\n"
+        "from audiotrainer.synthetic_data import SyntheticDataSource\n"
+        "@register_data('new_data')\n"
+        "class NewDataSource(SyntheticDataSource):\n"
+        "    pass\n"
+    )
+    payload["plugins"] = [str(plugin)]
+    del payload["data"]
+    path = tmp_path / "missing-data.json"
+    path.write_text(json.dumps(payload))
+    with pytest.raises(RunSpecValidationError) as exc:
+        load_run_spec(path)
+    error = str(exc.value)
+    assert f"{path}: missing required field 'data'" in error
+    assert "'synthetic'" in error and "'new_data'" in error
+
+
+def test_eval_typo_suggests_wrapper_field(payload, plugin, tmp_path):
+    payload["plugins"] = [str(plugin)]
+    payload["evals"] = [{"type": "schema_eval", "weigths": "student"}]
+    path = tmp_path / "bad-eval.json"
+    path.write_text(json.dumps(payload))
+    with pytest.raises(RunSpecValidationError) as exc:
+        load_run_spec(path)
+    error = str(exc.value)
+    assert "evals[0].weigths='student'" in error
+    assert "did you mean 'weights'?" in error

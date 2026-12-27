@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import math
 import warnings
-from functools import partial
+from dataclasses import fields
 from typing import Any
 
 from audiossl.modelling.registry import ACTIVATION_REGISTRY, INITIALIZATION_REGISTRY
 
 from .capabilities import PREFIX_TOKEN, check_objective_compatibility, component_capabilities
 from .config import (
+    REQUIRED_NON_NULL,
     AdamWOptimizerConfig,
     AltTransformerEncoderConfig,
     AudioAugmentorConfig,
@@ -91,7 +92,7 @@ from .config import (
 from .logging import WandBConfig
 from .registry import config_types, in_category, validator_for
 from .run import CheckpointConfig, EvaluationConfig, LoaderConfig, RunConfig
-from .validation_paths import validate_child
+from .validation_paths import field_values_error, validate_child, width_field
 from .logging import LoggerConfig
 
 _MELSPEC_PAD_MODES = {"constant", "reflect", "replicate", "circular"}
@@ -206,10 +207,13 @@ def _validate_runtime(config: RuntimeConfig) -> None:
 def _validate_mha(config: MultiHeadAttentionConfig, *, d_model: int | None = None) -> None:
     _require_int("MultiHeadAttentionConfig.num_heads", config.num_heads, minimum=1)
     if d_model is not None and d_model % config.num_heads != 0:
-        raise ValueError(
+        error = field_values_error(
             "AudioModelConfig.d_model must be divisible by "
-            f"MultiHeadAttentionConfig.num_heads, got {d_model} and {config.num_heads}"
+            f"MultiHeadAttentionConfig.num_heads, got {d_model} and {config.num_heads}",
+            {"num_heads": config.num_heads},
         )
+        error._needs_parent_width = True
+        raise error
     _require_number(
         "MultiHeadAttentionConfig.dropout_p",
         config.dropout_p,
@@ -692,7 +696,13 @@ def _validate_melspectrogram_processor(config: MelSpectrogramProcessorConfig) ->
     _require_int("MelSpectrogramProcessorConfig.sr", config.sr, minimum=1)
     nyquist_hz = float(config.sr) / 2.0
     if float(config.f_min) >= nyquist_hz:
-        raise ValueError("MelSpectrogramProcessorConfig.f_min must be less than sr / 2")
+        raise field_values_error(
+            "MelSpectrogramProcessorConfig.f_min must be less than sr / 2",
+            {
+                "f_min": config.f_min,
+                "sr": config.sr,
+            },
+        )
     if config.f_max is not None:
         _require_number(
             "MelSpectrogramProcessorConfig.f_max",
@@ -701,12 +711,30 @@ def _validate_melspectrogram_processor(config: MelSpectrogramProcessorConfig) ->
             minimum=0.0,
         )
         if float(config.f_max) <= float(config.f_min):
-            raise ValueError("MelSpectrogramProcessorConfig.f_max must be greater than f_min")
+            raise field_values_error(
+                "MelSpectrogramProcessorConfig.f_max must be greater than f_min",
+                {
+                    "f_max": config.f_max,
+                    "f_min": config.f_min,
+                },
+            )
         if float(config.f_max) > nyquist_hz:
-            raise ValueError("MelSpectrogramProcessorConfig.f_max must be <= sr / 2")
+            raise field_values_error(
+                "MelSpectrogramProcessorConfig.f_max must be <= sr / 2",
+                {
+                    "f_max": config.f_max,
+                    "sr": config.sr,
+                },
+            )
     _require_int("MelSpectrogramProcessorConfig.win_length", config.win_length, minimum=1)
     if config.win_length > config.n_fft:
-        raise ValueError("MelSpectrogramProcessorConfig.win_length must be <= n_fft")
+        raise field_values_error(
+            "MelSpectrogramProcessorConfig.win_length must be <= n_fft",
+            {
+                "win_length": config.win_length,
+                "n_fft": config.n_fft,
+            },
+        )
     _require_int("MelSpectrogramProcessorConfig.hop_length", config.hop_length, minimum=1)
     _require_int("MelSpectrogramProcessorConfig.pad", config.pad, minimum=0)
     _require_str("MelSpectrogramProcessorConfig.window_fn", config.window_fn)
@@ -788,9 +816,13 @@ def _validate_convolutional_processor(config: ConvolutionalProcessorConfig) -> N
     )
     _require_int_sequence("ConvolutionalProcessorConfig.strides", config.strides, minimum=1)
     if len(config.kernel_sizes) != len(config.strides):
-        raise ValueError(
+        raise field_values_error(
             "ConvolutionalProcessorConfig.kernel_sizes and strides must have the same length, "
-            f"got {len(config.kernel_sizes)} and {len(config.strides)}"
+            f"got {len(config.kernel_sizes)} and {len(config.strides)}",
+            {
+                "kernel_sizes": config.kernel_sizes,
+                "strides": config.strides,
+            },
         )
     _require_int("ConvolutionalProcessorConfig.groups", config.groups, minimum=1)
     _require_int("ConvolutionalProcessorConfig.padding", config.padding, minimum=0)
@@ -808,9 +840,21 @@ def _validate_convolutional_processor(config: ConvolutionalProcessorConfig) -> N
             f"expected one of {sorted(INITIALIZATION_REGISTRY)}"
         )
     if config.in_channels % config.groups != 0:
-        raise ValueError("ConvolutionalProcessorConfig.groups must divide in_channels")
+        raise field_values_error(
+            "ConvolutionalProcessorConfig.groups must divide in_channels",
+            {
+                "groups": config.groups,
+                "in_channels": config.in_channels,
+            },
+        )
     if config.out_channels % config.groups != 0:
-        raise ValueError("ConvolutionalProcessorConfig.groups must divide out_channels")
+        raise field_values_error(
+            "ConvolutionalProcessorConfig.groups must divide out_channels",
+            {
+                "groups": config.groups,
+                "out_channels": config.out_channels,
+            },
+        )
 
 
 def _validate_wav2vec2_feature_extractor_processor(
@@ -842,11 +886,16 @@ def _validate_wav2vec2_feature_extractor_processor(
         == len(config.conv_kernel)
         == len(config.conv_stride)
     ):
-        raise ValueError(
+        raise field_values_error(
             "Wav2Vec2FeatureExtractorProcessorConfig conv_dim, conv_kernel, "
             "and conv_stride must have the same length, got "
             f"{len(config.conv_dim)}, {len(config.conv_kernel)}, "
-            f"and {len(config.conv_stride)}"
+            f"and {len(config.conv_stride)}",
+            {
+                "conv_dim": config.conv_dim,
+                "conv_kernel": config.conv_kernel,
+                "conv_stride": config.conv_stride,
+            },
         )
     _require_bool(
         "Wav2Vec2FeatureExtractorProcessorConfig.conv_bias",
@@ -876,9 +925,13 @@ def _validate_wav2vec2_feature_extractor_processor(
         config.extractor_mode == "default"
         and config.conv_dim[0] % config.group_norm_num_groups != 0
     ):
-        raise ValueError(
+        raise field_values_error(
             "Wav2Vec2FeatureExtractorProcessorConfig.group_norm_num_groups "
-            "must divide conv_dim[0]"
+            "must divide conv_dim[0]",
+            {
+                "group_norm_num_groups": config.group_norm_num_groups,
+                "conv_dim": config.conv_dim,
+            },
         )
     _require_str(
         "Wav2Vec2FeatureExtractorProcessorConfig.initialization",
@@ -1019,9 +1072,14 @@ def _validate_encoder(
         _require_bool(f"{type(config).__name__}.macaron_ffn", config.macaron_ffn)
         if config.use_ffn or config.macaron_ffn:
             if config.mlp is None:
-                raise ValueError(
+                raise field_values_error(
                     "EBranchformerEncoderConfig.mlp must be set when "
-                    "use_ffn or macaron_ffn is True"
+                    "use_ffn or macaron_ffn is True",
+                    {
+                        "mlp": config.mlp,
+                        "use_ffn": config.use_ffn,
+                        "macaron_ffn": config.macaron_ffn,
+                    },
                 )
             _require_type(f"{type(config).__name__}.mlp", config.mlp, MLPConfig)
             validate_child("mlp", config.mlp, _validate_mlp)
@@ -1073,9 +1131,13 @@ def _validate_model(config: AudioModelConfig) -> None:
         isinstance(config.tokenizer, NoOpTokenizerConfig)
         and config.tokenizer.output_dim != config.processor.output_dim
     ):
-        raise ValueError(
+        raise field_values_error(
             "NoOpTokenizerConfig.output_dim must match processor.output_dim, "
-            f"got {config.tokenizer.output_dim} and {config.processor.output_dim}"
+            f"got {config.tokenizer.output_dim} and {config.processor.output_dim}",
+            {
+                "tokenizer._output_dim": config.tokenizer.output_dim,
+                "processor.output_dim": config.processor.output_dim,
+            },
         )
     validate_child("embedding", config.embedding, _validate_embedding)
     positional_encoding = getattr(config.embedding, "positional_encoding", None)
@@ -1083,21 +1145,30 @@ def _validate_model(config: AudioModelConfig) -> None:
         isinstance(positional_encoding, ConvolutionalPositionalEncodingConfig)
         and config.d_model % positional_encoding.groups != 0
     ):
-        raise ValueError(
+        raise field_values_error(
             "AudioModelConfig.d_model must be divisible by "
             "ConvolutionalPositionalEncodingConfig.groups, "
-            f"got {config.d_model} and {positional_encoding.groups}"
+            f"got {config.d_model} and {positional_encoding.groups}",
+            {
+                "d_model": config.d_model,
+                "embedding.positional_encoding.groups": positional_encoding.groups,
+            },
         )
     _require_type("AudioModelConfig.runtime", config.runtime, RuntimeConfig)
     validate_child("runtime", config.runtime, _validate_runtime)
-    validate_child("encoder", config.encoder, _validate_encoder, d_model=config.d_model)
+    with width_field("d_model", config.d_model):
+        validate_child("encoder", config.encoder, _validate_encoder, d_model=config.d_model)
     if (
         getattr(config.encoder, "pooling", None) == "cls"
         and PREFIX_TOKEN not in component_capabilities(config.embedding)
     ):
-        raise ValueError(
+        raise field_values_error(
             f"{type(config.encoder).__name__}.pooling='cls' requires an embedding that adds "
-            f"a prefix token; {type(config.embedding).__name__} does not"
+            f"a prefix token; {type(config.embedding).__name__} does not",
+            {
+                "encoder.pooling": config.encoder.pooling,
+                "embedding.type": getattr(config.embedding, "type", None),
+            },
         )
 
 
@@ -1223,10 +1294,14 @@ def _validate_byol_objective(config: BYOLObjectiveConfig) -> None:
     if config.predictor.final_l2_normalize:
         raise ValueError("BYOLObjectiveConfig.predictor.final_l2_normalize must be False")
     if config.predictor.output_dim != config.projector.output_dim:
-        raise ValueError(
+        raise field_values_error(
             "BYOLObjectiveConfig.predictor.output_dim must match "
             "projector.output_dim, got "
-            f"{config.predictor.output_dim} and {config.projector.output_dim}"
+            f"{config.predictor.output_dim} and {config.projector.output_dim}",
+            {
+                "predictor.output_dim": config.predictor.output_dim,
+                "projector.output_dim": config.projector.output_dim,
+            },
         )
 
 
@@ -1277,9 +1352,13 @@ def _validate_temporal_masking(config: TemporalMaskingConfig) -> None:
     _require_int("TemporalMaskingConfig.min_span_len", config.min_span_len, minimum=1)
     _require_int("TemporalMaskingConfig.max_span_len", config.max_span_len, minimum=1)
     if config.max_span_len < config.min_span_len:
-        raise ValueError(
+        raise field_values_error(
             "TemporalMaskingConfig.max_span_len must be >= min_span_len, "
-            f"got {config.max_span_len} and {config.min_span_len}"
+            f"got {config.max_span_len} and {config.min_span_len}",
+            {
+                "max_span_len": config.max_span_len,
+                "min_span_len": config.min_span_len,
+            },
         )
     _require_bool("TemporalMaskingConfig.allow_overlap", config.allow_overlap)
 
@@ -1357,9 +1436,13 @@ def _validate_exponential_decay_scalar_scheduler(
         exclusive_minimum=True,
     )
     if config.end > config.start:
-        raise ValueError(
+        raise field_values_error(
             "ExponentialDecayScalarSchedulerConfig.end must be <= start, "
-            f"got {config.end} and {config.start}"
+            f"got {config.end} and {config.start}",
+            {
+                "end": config.end,
+                "start": config.start,
+            },
         )
 
 
@@ -1383,9 +1466,13 @@ def _validate_wav2vec2_quantizer(config: Wav2Vec2QuantizerConfig) -> None:
     _require_int("Wav2Vec2QuantizerConfig.num_vars", config.num_vars, minimum=1)
     _require_int("Wav2Vec2QuantizerConfig.vq_dim", config.vq_dim, minimum=1)
     if config.vq_dim % config.num_groups != 0:
-        raise ValueError(
+        raise field_values_error(
             "Wav2Vec2QuantizerConfig.vq_dim must be divisible by num_groups, "
-            f"got {config.vq_dim} and {config.num_groups}"
+            f"got {config.vq_dim} and {config.num_groups}",
+            {
+                "vq_dim": config.vq_dim,
+                "num_groups": config.num_groups,
+            },
         )
     if not isinstance(config.temperature_scheduler, ScalarSchedulerConfig):
         raise TypeError(
@@ -1465,9 +1552,17 @@ def _validate_mae_objective(config: MAEObjectiveConfig) -> None:
     if config.type != "mae":
         raise ValueError(f"Unsupported MAEObjectiveConfig.type {config.type!r}; expected 'mae'")
     _require_int("MAEObjectiveConfig.decoder_d_model", config.decoder_d_model, minimum=1)
-    validate_child("decoder", config.decoder, _validate_encoder, d_model=config.decoder_d_model)
+    with width_field("decoder_d_model", config.decoder_d_model):
+        validate_child(
+            "decoder", config.decoder, _validate_encoder, d_model=config.decoder_d_model
+        )
     if getattr(config.decoder, "pooling", None) == "cls":
-        raise ValueError("MAEObjectiveConfig.decoder pooling must not be 'cls'")
+        raise field_values_error(
+            "MAEObjectiveConfig.decoder pooling must not be 'cls'",
+            {
+                "decoder.pooling": config.decoder.pooling,
+            },
+        )
     if not isinstance(config.decoder_positional_encoding, EmbeddingPositionalEncodingConfig):
         raise TypeError(
             "MAEObjectiveConfig.decoder_positional_encoding must be an embedding "
@@ -1535,7 +1630,13 @@ def _validate_wav2vec2_objective(config: Wav2Vec2ObjectiveConfig) -> None:
         minimum=0,
     )
     if config.num_negatives == 0 and config.cross_sample_negatives == 0:
-        raise ValueError("Wav2Vec2ObjectiveConfig requires at least one negative sample")
+        raise field_values_error(
+            "Wav2Vec2ObjectiveConfig requires at least one negative sample",
+            {
+                "num_negatives": config.num_negatives,
+                "cross_sample_negatives": config.cross_sample_negatives,
+            },
+        )
     _require_number(
         "Wav2Vec2ObjectiveConfig.logit_temp",
         config.logit_temp,
@@ -1570,12 +1671,15 @@ def _validate_hubert_teacher(config: HuBERTTeacherConfig) -> None:
     if config.type != "pretrained_hubert_kmeans":
         raise ValueError(f"Unsupported HuBERTTeacherConfig.type {config.type!r}; expected 'pretrained_hubert_kmeans'")
     _require_str("HuBERTTeacherConfig.encoder_id", config.encoder_id)
+    revision_field = next(field for field in fields(config) if field.name == "encoder_revision")
     if config.encoder_revision is None:
-        raise ValueError(
-            "HuBERTTeacherConfig.encoder_revision is required; pin a commit hash "
-            "for reproducible pseudo-labels"
-        )
-    _require_str("HuBERTTeacherConfig.encoder_revision", config.encoder_revision)
+        if revision_field.metadata.get(REQUIRED_NON_NULL):
+            raise ValueError(
+                "HuBERTTeacherConfig.encoder_revision is required; pin a commit hash "
+                "for reproducible pseudo-labels"
+            )
+    else:
+        _require_str("HuBERTTeacherConfig.encoder_revision", config.encoder_revision)
     _require_int("HuBERTTeacherConfig.feature_layer", config.feature_layer, minimum=1)
     _require_int("HuBERTTeacherConfig.num_codes", config.num_codes, minimum=1)
     _require_int("HuBERTTeacherConfig.target_sample_rate", config.target_sample_rate, minimum=1)
@@ -1584,7 +1688,13 @@ def _validate_hubert_teacher(config: HuBERTTeacherConfig) -> None:
     if config.km_sha256 is not None:
         _require_str("HuBERTTeacherConfig.km_sha256", config.km_sha256)
     if (config.km_url is None) != (config.km_sha256 is None):
-        raise ValueError("HuBERTTeacherConfig.km_url and km_sha256 must be set together")
+        raise field_values_error(
+            "HuBERTTeacherConfig.km_url and km_sha256 must be set together",
+            {
+                "km_url": config.km_url,
+                "km_sha256": config.km_sha256,
+            },
+        )
 
 
 def _validate_hubert_objective(config: HuBERTObjectiveConfig) -> None:
@@ -1609,7 +1719,13 @@ def _validate_hubert_objective(config: HuBERTObjectiveConfig) -> None:
     _require_number("HuBERTObjectiveConfig.masked_loss_weight", config.masked_loss_weight, minimum=0.0)
     _require_number("HuBERTObjectiveConfig.unmasked_loss_weight", config.unmasked_loss_weight, minimum=0.0)
     if config.masked_loss_weight == 0.0 and config.unmasked_loss_weight == 0.0:
-        raise ValueError("HuBERTObjectiveConfig requires at least one non-zero loss weight")
+        raise field_values_error(
+            "HuBERTObjectiveConfig requires at least one non-zero loss weight",
+            {
+                "masked_loss_weight": config.masked_loss_weight,
+                "unmasked_loss_weight": config.unmasked_loss_weight,
+            },
+        )
     _require_number("HuBERTObjectiveConfig.feature_grad_mult", config.feature_grad_mult, minimum=0.0)
     _require_str("HuBERTObjectiveConfig.initialization", config.initialization)
     if config.initialization not in INITIALIZATION_REGISTRY:
@@ -1777,9 +1893,13 @@ def _validate_loudness_augmentation(config: LoudnessAugmentationConfig) -> None:
     _require_number("LoudnessAugmentationConfig.min_gain_db", config.min_gain_db)
     _require_number("LoudnessAugmentationConfig.max_gain_db", config.max_gain_db)
     if float(config.min_gain_db) > float(config.max_gain_db):
-        raise ValueError(
+        raise field_values_error(
             "LoudnessAugmentationConfig.min_gain_db must be <= max_gain_db, "
-            f"got {config.min_gain_db!r} and {config.max_gain_db!r}"
+            f"got {config.min_gain_db!r} and {config.max_gain_db!r}",
+            {
+                "min_gain_db": config.min_gain_db,
+                "max_gain_db": config.max_gain_db,
+            },
         )
 
 
@@ -2001,8 +2121,12 @@ def _validate_batch(config: BatchConfig) -> None:
 
 def _validate_training_loop(config: TrainingLoopConfig) -> None:
     if config.max_epochs is None and config.max_steps is None:
-        raise ValueError(
-            "TrainingLoopConfig requires at least one of max_epochs or max_steps"
+        raise field_values_error(
+            "TrainingLoopConfig requires at least one of max_epochs or max_steps",
+            {
+                "max_epochs": config.max_epochs,
+                "max_steps": config.max_steps,
+            },
         )
     if config.max_epochs is not None:
         _require_int("TrainingLoopConfig.max_epochs", config.max_epochs, minimum=1)
@@ -2041,9 +2165,13 @@ def _validate_evaluation(config: EvaluationConfig) -> None:
             minimum=1,
         )
     if config.every_n_epochs is not None and config.every_n_steps is not None:
-        raise ValueError(
+        raise field_values_error(
             "EvaluationConfig.every_n_epochs and EvaluationConfig.every_n_steps "
-            "cannot both be set"
+            "cannot both be set",
+            {
+                "every_n_epochs": config.every_n_epochs,
+                "every_n_steps": config.every_n_steps,
+            },
         )
     _require_bool("EvaluationConfig.before_train", config.before_train)
     _require_bool("EvaluationConfig.at_train_end", config.at_train_end)
@@ -2053,9 +2181,15 @@ def _validate_evaluation(config: EvaluationConfig) -> None:
         and not config.before_train
         and not config.at_train_end
     ):
-        raise ValueError(
+        raise field_values_error(
             "EvaluationConfig must enable at least one validation trigger: "
-            "every_n_epochs, every_n_steps, before_train, or at_train_end"
+            "every_n_epochs, every_n_steps, before_train, or at_train_end",
+            {
+                "every_n_epochs": config.every_n_epochs,
+                "every_n_steps": config.every_n_steps,
+                "before_train": config.before_train,
+                "at_train_end": config.at_train_end,
+            },
         )
 
 
@@ -2074,8 +2208,12 @@ def _validate_checkpoint(config: CheckpointConfig) -> None:
             minimum=1,
         )
     if config.save_every_n_epochs is None and config.save_every_n_steps is None:
-        raise ValueError(
-            "CheckpointConfig must set save_every_n_epochs, save_every_n_steps, or both"
+        raise field_values_error(
+            "CheckpointConfig must set save_every_n_epochs, save_every_n_steps, or both",
+            {
+                "save_every_n_epochs": config.save_every_n_epochs,
+                "save_every_n_steps": config.save_every_n_steps,
+            },
         )
     _require_int("CheckpointConfig.keep_last_n", config.keep_last_n, minimum=1)
     _require_bool("CheckpointConfig.save_best", config.save_best)
@@ -2106,10 +2244,14 @@ def _validate_mixed_precision(config: MixedPrecisionConfig) -> None:
         )
     _require_bool("MixedPrecisionConfig.grad_scaler", config.grad_scaler)
     if config.grad_scaler and config.dtype != "float16":
-        raise ValueError(
+        raise field_values_error(
             "MixedPrecisionConfig.grad_scaler=True requires dtype='float16'; "
             "bfloat16 does not need GradScaler. "
-            f"Got dtype={config.dtype!r}, grad_scaler={config.grad_scaler!r}"
+            f"Got dtype={config.dtype!r}, grad_scaler={config.grad_scaler!r}",
+            {
+                "dtype": config.dtype,
+                "grad_scaler": config.grad_scaler,
+            },
         )
 
 
@@ -2125,9 +2267,13 @@ def _validate_loader(config: LoaderConfig) -> None:
             )
     _require_bool("LoaderConfig.persistent_workers", config.persistent_workers)
     if config.persistent_workers and config.num_workers == 0:
-        raise ValueError(
+        raise field_values_error(
             "LoaderConfig.persistent_workers requires num_workers > 0, "
-            f"got num_workers={config.num_workers!r}"
+            f"got num_workers={config.num_workers!r}",
+            {
+                "persistent_workers": config.persistent_workers,
+                "num_workers": config.num_workers,
+            },
         )
 
 
@@ -2160,9 +2306,14 @@ def _validate_run(config: RunConfig) -> None:
             and config.checkpoint.monitor.startswith("val/")
             and config.evaluation is None
         ):
-            raise ValueError(
+            raise field_values_error(
                 "RunConfig.evaluation is required when "
-                "CheckpointConfig.save_best=True with a val/* monitor"
+                "CheckpointConfig.save_best=True with a val/* monitor",
+                {
+                    "evaluation": config.evaluation,
+                    "checkpoint.save_best": config.checkpoint.save_best,
+                    "checkpoint.monitor": config.checkpoint.monitor,
+                },
             )
     if config.evaluation is not None:
         _require_type("RunConfig.evaluation", config.evaluation, EvaluationConfig)
@@ -2256,16 +2407,24 @@ def _validate_mae_training_cross_config(
         and isinstance(embedding_pe, LearnableTimeFrequencyPositionalEncodingConfig)
     ):
         if decoder_pe.max_t != embedding_pe.max_t:
-            raise ValueError(
+            raise field_values_error(
                 "MAEObjectiveConfig.decoder_positional_encoding.max_t must match "
                 "model.embedding.positional_encoding.max_t, "
-                f"got {decoder_pe.max_t} and {embedding_pe.max_t}"
+                f"got {decoder_pe.max_t} and {embedding_pe.max_t}",
+                {
+                    "objective.decoder_positional_encoding.max_t": decoder_pe.max_t,
+                    "model.embedding.positional_encoding.max_t": embedding_pe.max_t,
+                },
             )
         if decoder_pe.max_f != embedding_pe.max_f:
-            raise ValueError(
+            raise field_values_error(
                 "MAEObjectiveConfig.decoder_positional_encoding.max_f must match "
                 "model.embedding.positional_encoding.max_f, "
-                f"got {decoder_pe.max_f} and {embedding_pe.max_f}"
+                f"got {decoder_pe.max_f} and {embedding_pe.max_f}",
+                {
+                    "objective.decoder_positional_encoding.max_f": decoder_pe.max_f,
+                    "model.embedding.positional_encoding.max_f": embedding_pe.max_f,
+                },
             )
 
 
@@ -2275,13 +2434,9 @@ def _validate_training(config: AudioSSLTrainingConfig) -> None:
     validate_child("model", config.model, _validate_model)
     validate_child("objective", config.objective, _validate_objective)
     validate_child("trainer", config.trainer, _validate_trainer)
-    validate_child(
-        "objective", config.objective, partial(check_objective_compatibility, config.model)
-    )
+    check_objective_compatibility(config.model, config.objective)
     if isinstance(config.objective, MAEObjectiveConfig):
-        validate_child(
-            "objective", config.objective, _validate_mae_training_cross_config, model=config.model
-        )
+        _validate_mae_training_cross_config(config.objective, model=config.model)
 
 
 def validate_config(config):
