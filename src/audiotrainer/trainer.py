@@ -1079,9 +1079,14 @@ class Trainer:
             error_if_nonfinite=False,
         )
         if all_reduce_any(not bool(torch.isfinite(grad_norm))):
-            self._handle_nonfinite("grad_norm", float(grad_norm))
+            overflowed = False
             if self._scaler is not None:
+                # GradScaler finds a usable scale by overflowing and backing off, so this
+                # is routine: count the skipped step, whatever nonfinite_policy says.
+                scale_before = self._scaler.get_scale()
                 self._scaler.update()
+                overflowed = self._scaler.get_scale() < scale_before
+            self._handle_nonfinite("grad_norm", float(grad_norm), count_only=overflowed)
             self._clear_accumulation()
             return
 
