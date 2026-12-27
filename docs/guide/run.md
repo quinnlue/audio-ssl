@@ -13,6 +13,10 @@ its output and in `queue.json`. It leaves the run folder untouched, continues
 with the rest of the queue, and exits nonzero. An unavailable data fingerprint
 also reports stale.
 
+A run that has trained nothing yet (no checkpoint and no training result) is
+never stale: it starts from step 0 and records the new inputs. So after fixing a
+plugin that crashed at startup, `--retry-failed` is enough.
+
 Use `--accept-stale` to record the new inputs and keep a finished result or
 resume an unfinished run. Resuming from a checkpoint requires the same data
 fingerprint as the checkpoint. Use a new config `name` to train from scratch.

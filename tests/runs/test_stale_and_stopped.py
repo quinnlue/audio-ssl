@@ -623,3 +623,38 @@ def test_stop_rejects_folders_that_are_not_runs(tmp_path, capsys):
     assert (good / "stop_requested.json").is_file()
     assert (pending / "stop_requested.json").is_file()
     assert list(empty.iterdir()) == [] and not missing.exists()
+
+
+def test_run_that_trained_nothing_is_not_stale(tmp_path):
+    plugin = tmp_path / "issue14_startup_entry.py"
+    helper = tmp_path / "issue14_startup_helper.py"
+    plugin.write_text(
+        "from audiotrainer.plugins import register_data\n"
+        "from audiotrainer.synthetic_data import SyntheticDataSource\n"
+        "@register_data('issue14_startup')\n"
+        "class Source(SyntheticDataSource):\n"
+        "    def make_train_loader(self, *args, **kwargs):\n"
+        "        import issue14_startup_helper\n"
+        "        issue14_startup_helper.check()\n"
+        "        return super().make_train_loader(*args, **kwargs)\n"
+    )
+    helper.write_text("def check():\n    raise RuntimeError('crash at startup')\n")
+    cfg = write_config(tmp_path / "config.json", name="startup", max_steps=1)
+    _update(cfg, plugins=[plugin.name], data=_read(cfg)["data"] | {"type": "issue14_startup"})
+    out = tmp_path / "runs"
+    run_dir = out / "startup"
+    crashed = _cli("run", cfg, "--out", out, "--cpu")
+    assert crashed.returncode == 1 and "crash at startup" in _read(run_dir / "status.json")["error"]["message"]
+    recorded = _read(run_dir / "inputs.json")
+
+    helper.write_text("def check():\n    return None\n")
+    spec = load_run_spec(cfg)
+    assert plan_run(spec, run_dir) == Action.NEEDS_RETRY_FLAG
+    plan = inspect_run(spec, run_dir, retry_failed=True)
+    assert plan.action == Action.START and plan.changes == ()
+    retried = _cli("run", cfg, "--out", out, "--cpu", "--retry-failed")
+    assert retried.returncode == 0, retried.stdout + retried.stderr
+    assert _read(run_dir / "inputs.json")["code"] != recorded["code"]
+    # It has a result now, so the same kind of edit is stale.
+    helper.write_text("def check():\n    return 1\n")
+    assert plan_run(spec, run_dir) == Action.STALE

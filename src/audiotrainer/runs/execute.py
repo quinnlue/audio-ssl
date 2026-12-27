@@ -419,6 +419,17 @@ def _plan_action(
     raise AssertionError(f"Unhandled run state: {state!r}")
 
 
+def _trained_nothing(run_dir: Path, status: dict[str, Any] | None) -> bool:
+    """No checkpoint and no training result, so a launch starts from step 0."""
+    status = status or {}
+    return not (
+        status.get("state") in {"completed", "evals_failed"}
+        or status.get("training_finished")
+        or (run_dir / "checkpoints" / "last.pt").exists()
+        or _training_finalized_in_result(run_dir)
+    )
+
+
 def _run_ended(
     spec: RunSpec, run_dir: Path, status: dict[str, Any] | None, *, retry_failed: bool,
 ) -> bool:
@@ -472,12 +483,15 @@ def inspect_run(
     manifest = run_dir / INPUTS_FILENAME
     inputs = None
     changes: tuple[str, ...] = ()
+    trained_nothing = _trained_nothing(run_dir, status)
     if manifest.exists():
         try:
             inputs = capture_inputs(spec)
             changes = input_changes(manifest, inputs)
         except (OSError, ValueError) as exc:
             return RunPlan(Action.INVALID, error=f"{manifest}: {exc}")
+        if trained_nothing:
+            changes = ()  # Nothing old can be passed off; the launch records the new inputs.
         if changes:
             error = "Changed inputs: " + ", ".join(changes)
             if not accept_stale:
@@ -492,7 +506,7 @@ def inspect_run(
     # Only a run that starts or resumes needs the initial weights.
     if (
         inputs is not None and inputs["init_checkpoint_sha256"] == ""
-        and action in {Action.START, Action.RESUME}
+        and action in {Action.START, Action.RESUME} and not trained_nothing
     ):
         return RunPlan(Action.STALE, changes=changes, error=(
             f"{spec.init_from.source_label}: the init_from.checkpoint file is unreadable: "
