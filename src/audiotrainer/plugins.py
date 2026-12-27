@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib
 import importlib.util
@@ -11,7 +12,11 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import ClassVar, Iterator
 
+from audiossl.config import registry as config_registry
+from audiossl.modelling import registry as modelling_registry
 from audiossl.modelling.registry import ComponentRegistry
+
+from . import registry as trainer_registry
 
 from .data import DataSource
 
@@ -29,6 +34,8 @@ class PluginRecord:
 
     path: str
     sha256: str
+    eval_only: bool = False
+    module: str = ""
 
 
 class Eval:
@@ -98,28 +105,179 @@ def _check_option_fields(cls: type, reserved: set[str]) -> set[str]:
     return options
 
 
-def _record_for_path(path: Path) -> PluginRecord:
-    resolved = path.resolve()
-    return PluginRecord(path=str(resolved), sha256=hashlib.sha256(resolved.read_bytes()).hexdigest())
+_LIBRARY_ROOTS = (
+    Path(config_registry.__file__).resolve().parents[1],
+    Path(__file__).resolve().parent,
+)
+_COMPONENT_REGISTRIES = tuple(
+    registry
+    for module in (modelling_registry, trainer_registry)
+    for registry in vars(module).values()
+    if isinstance(registry, ComponentRegistry)
+)
+_TRAINING_MAPS = (
+    modelling_registry.ACTIVATION_REGISTRY,
+    modelling_registry.INITIALIZATION_REGISTRY,
+)
+
+
+def _local_sources(path: Path, module: str) -> tuple[Path, ...]:
+    """Resolve static imports under the entry's source directory without importing them."""
+    root = path.parent
+    prefix = module if path.name == "__init__.py" else module.rpartition(".")[0]
+    visited: set[Path] = set()
+
+    def find(name: str) -> None:
+        if name.split(".")[0] in {"audiossl", "audiotrainer"}:
+            return
+        if prefix and (name == prefix or name.startswith(prefix + ".")):
+            name = name[len(prefix):].lstrip(".")
+        parts = name.split(".") if name else []
+        base = root
+        if not parts:
+            visit(root / "__init__.py")
+        for part in parts:
+            base = base / part
+            package = base / "__init__.py"
+            if package.is_file():
+                visit(package)
+            elif base.with_suffix(".py").is_file():
+                visit(base.with_suffix(".py"))
+                break
+
+    def visit(source: Path) -> None:
+        source = source.resolve()
+        if (
+            source in visited
+            or not source.is_relative_to(root)
+            or any(source.is_relative_to(library) for library in _LIBRARY_ROOTS)
+            or not source.is_file()
+        ):
+            return
+        visited.add(source)
+        relative = source.relative_to(root)
+        parent = ".".join(filter(None, (prefix, *relative.parts[:-1])))
+        if source.suffix != ".py":
+            return
+        for node in ast.walk(ast.parse(source.read_bytes(), filename=str(source))):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    find(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                name = node.module or ""
+                if node.level:
+                    if not parent:
+                        continue
+                    try:
+                        name = importlib.util.resolve_name("." * node.level + name, parent)
+                    except ImportError:
+                        continue
+                if name:
+                    find(name)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            find(f"{name}.{alias.name}")
+
+    visit(path)
+    if prefix:
+        visit(root / "__init__.py")
+    return tuple(sorted(visited))
+
+
+def plugin_code_files(records: tuple[PluginRecord, ...], *, training_only: bool = False) -> tuple[Path, ...]:
+    """List unique absolute source paths for plugins and their static local imports.
+
+    With ``training_only``, omit entries that registered only evals at load time.
+    Sources are discovered on disk each time. Library code is excluded.
+    """
+    return tuple(sorted({
+        path
+        for record in records
+        if not training_only or not record.eval_only
+        for path in _local_sources(Path(record.path), record.module)
+    }))
+
+
+def plugin_code_hashes(records: tuple[PluginRecord, ...], *, training_only: bool = False) -> dict[Path, str]:
+    """Return on-disk SHA-256 digests keyed by the paths from :func:`plugin_code_files`."""
+    return {
+        path: hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in plugin_code_files(records, training_only=training_only)
+    }
+
+
+@dataclass
+class _Registrations:
+    evals: tuple[type, ...] = ()
+    data: tuple[type, ...] = ()
+    training: bool = False
 
 
 @contextmanager
-def _track_registrations() -> Iterator[set[type]]:
-    registries = (DATA_SOURCES, EVALS)
+def _track_registrations() -> Iterator[_Registrations]:
+    registries = (EVALS, DATA_SOURCES, *_COMPONENT_REGISTRIES)
     snapshots = [registry.snapshot() for registry in registries]
-    previous = {component for registry in registries for component in registry.values()}
-    registered: set[type] = set()
+    config = config_registry.snapshot()
+    maps = [dict(mapping) for mapping in _TRAINING_MAPS]
+    registered = _Registrations()
     try:
         yield registered
     except Exception:
         for registry, snapshot in zip(registries, snapshots, strict=True):
             registry.restore(snapshot)
+        for mapping, snapshot in zip(_TRAINING_MAPS, maps, strict=True):
+            mapping.clear()
+            mapping.update(snapshot)
+        config_registry.restore(config)
         raise
-    registered.update(
-        component
-        for registry in registries
-        for component in registry.values()
-        if component not in previous
+
+    def added(index: int) -> tuple[type, ...]:
+        before, _ = snapshots[index]
+        after, values = registries[index].snapshot()
+        return tuple(values[key] for key in values if after[key] is not before.get(key))
+
+    registered.evals = added(0)
+    registered.data = added(1)
+    registered.training = (
+        any(
+            registry.snapshot()[0] != old[0]
+            for registry, old in zip(registries[1:], snapshots[1:], strict=True)
+        )
+        or config_registry.snapshot() != config
+        or list(_TRAINING_MAPS) != maps
+    )
+
+
+def _record_for_path(
+    path: Path, module: str, registered: _Registrations, *, already_imported: bool = False,
+) -> PluginRecord:
+    resolved = path.resolve()
+    sources = set(_local_sources(resolved, module))
+    configs, validators = config_registry.snapshot()
+    # A preceding plugin can already have imported an entry or one of its helpers.
+    training_components = (
+        *DATA_SOURCES.snapshot()[1].values(),
+        *(value for registry in _COMPONENT_REGISTRIES for value in registry.snapshot()[1].values()),
+        *(value for category in configs.values() for value in category.values()),
+        *validators.values(),
+        *(value for mapping in _TRAINING_MAPS for value in mapping.values()),
+    )
+    has_local_training = any(
+        _module_path(getattr(component, "__module__", "")) in sources
+        for component in training_components
+    )
+    cached = next(
+        (record for record in _LOADED_RECORDS.values() if record.path == str(resolved)), None,
+    )
+    has_evals = bool(registered.evals)
+    if already_imported:
+        has_evals = cached.eval_only if cached is not None else any(
+            _module_path(cls.__module__) == resolved for cls in EVALS.values()
+        )
+    eval_only = has_evals and not registered.training and not has_local_training
+    return PluginRecord(
+        path=str(resolved), sha256=hashlib.sha256(resolved.read_bytes()).hexdigest(),
+        module=module, eval_only=eval_only,
     )
 
 
@@ -183,7 +341,7 @@ def _import_plugin_file(path: Path) -> PluginRecord:
     existing_path = _module_path(module_name)
     if existing_path is not None:
         if existing_path == resolved:
-            record = _record_for_path(resolved)
+            record = _record_for_path(resolved, module_name, _Registrations(), already_imported=True)
             _LOADED_RECORDS[key] = record
             return record
         raise ImportError(
@@ -210,8 +368,8 @@ def _import_plugin_file(path: Path) -> PluginRecord:
                 f"Plugin file {path} did not import as module {module_name!r} "
                 f"(loaded from {loaded_path})."
             )
-        record = _record_for_path(resolved)
-    _PLUGIN_REGISTRATIONS.update(dict.fromkeys(registered, record.path))
+    record = _record_for_path(resolved, module_name, registered)
+    _PLUGIN_REGISTRATIONS.update(dict.fromkeys((*registered.evals, *registered.data), record.path))
     _LOADED_RECORDS[key] = record
     return record
 
@@ -236,8 +394,8 @@ def _import_plugin_module(module_name: str) -> PluginRecord:
             raise ImportError(
                 f"Plugin module {module_name!r} has no filesystem source to fingerprint."
             )
-        record = _record_for_path(loaded_path)
-    _PLUGIN_REGISTRATIONS.update(dict.fromkeys(registered, record.path))
+    record = _record_for_path(loaded_path, module_name, registered, already_imported=had_module)
+    _PLUGIN_REGISTRATIONS.update(dict.fromkeys((*registered.evals, *registered.data), record.path))
     _LOADED_RECORDS[key] = record
     return record
 
@@ -272,6 +430,8 @@ __all__ = [
     "Eval",
     "PluginRecord",
     "load_plugins",
+    "plugin_code_files",
+    "plugin_code_hashes",
     "register_data",
     "register_eval",
     "required_plugin_source",
