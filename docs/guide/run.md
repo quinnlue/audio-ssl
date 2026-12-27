@@ -277,6 +277,7 @@ run folder .../runs/tiny-mae has identity '...', expected '...'
 | `run.run_dir is owned by the runner; remove it` | Delete `run_dir` and `checkpoint.save_dir` from `run` |
 | `smoke run ended at optimizer step 2 before reaching 3` | The run is shorter than the check: `realssl check --steps 2` |
 | `... 1 failed earlier (use --retry-failed)` | Read `error` in `status.json` and `stdout.log`, fix, add `--retry-failed` |
+| `Trainer.from_checkpoint: fingerprint mismatch` | The data or config changed since the checkpoint. Use a new `name` |
 | `worker died from signal 9` | The process was killed, often for memory. Lower the batch size, `--retry-failed` |
 | `GPU mode error: ...` | Do not mix `devices: 1` and `devices: N` in one queue |
 | `another queue holds .../.queue.lock` | A `realssl run` is already using this `--out` |
