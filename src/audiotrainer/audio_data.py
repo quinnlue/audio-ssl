@@ -15,7 +15,6 @@ import torch
 from torch.utils.data import DataLoader
 
 from audiossl.config import BatchConfig
-from audiossl.config.json_loader import _build_dataclass
 from audiossl.config.run import LoaderConfig
 from audiossl.data.dataset import (
     AudioDataset,
@@ -590,28 +589,3 @@ def _resolve_path(
         return None
     absolute = str((config_dir / written).absolute())
     return None if absolute == written else absolute
-
-
-def resolve_eval_data(
-    eval_obj: object,
-    config_dir: Path,
-    processor: object | None = None,
-    *,
-    must_exist: bool = True,
-) -> None:
-    """Treat an ``audio`` source in an eval's ``data`` field like the run's own data."""
-    if not getattr(eval_obj, "resolve_data", False):
-        return
-    payload = eval_obj.data
-    if not isinstance(payload, dict):
-        return
-    cls = {"audio": AudioDataSource, "mixture": MixtureDataSource}.get(payload.get("type"))
-    if cls is None:
-        return
-    fields = {key: value for key, value in payload.items() if key != "type"}
-    source = _build_dataclass(cls, fields, "data", strict_scalars=True)
-    source.prepare(config_dir, processor)
-    if must_exist:
-        source.validate()
-    resolved = {name: getattr(source, name) for name in sorted(cls.operational_fields)}
-    eval_obj.data = {**payload, **{key: path for key, path in resolved.items() if path}}

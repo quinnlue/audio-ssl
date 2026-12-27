@@ -588,3 +588,35 @@ def test_schema_of_checkpoint_init_lists_only_json_fields():
         "checkpoint": {"type": "str", "required": True},
         "resolved_checkpoint": {"type": "str", "required": False},
     }
+
+
+@pytest.mark.parametrize("eval_type", ["sft", "linear_probe"])
+@pytest.mark.parametrize(
+    ("data", "messages"),
+    [
+        ({"type": "audo"}, [".type='audo'", "available:", "'schema_data'"]),
+        ({}, [".type must be one of", "got <missing>", "'schema_data'"]),
+        ({"type": "schema_data"}, [".marker is required, got <missing>"]),
+        ({"type": "schema_data", "marker": "example"}, []),
+    ],
+)
+def test_check_validates_eval_data_types_and_fields(
+    payload, plugin, tmp_path, capsys, eval_type, data, messages
+):
+    payload["plugins"] = [str(plugin)]
+    entry = {"type": eval_type, "data": data}
+    if eval_type == "sft":
+        entry["trainer"] = payload["train"]["trainer"]
+    payload["evals"] = [entry]
+    path = tmp_path / "eval-data.json"
+    path.write_text(json.dumps(payload))
+
+    result = main(["check", str(path), "--cpu", "--smoke", "none", "--json"])
+    report = json.loads(capsys.readouterr().out)
+    if messages:
+        assert result == 2
+        error, = report["errors"]
+        assert error.startswith(f"{path}: evals[0].data")
+        assert all(message in error for message in messages), error
+    else:
+        assert result == 0

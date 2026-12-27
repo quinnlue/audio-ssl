@@ -21,7 +21,7 @@ from audiossl.config.validation_paths import validation_message
 from audiossl.data.dataset import validate_audio_teacher
 from audiossl.pretrained.registry import get_pretrained_spec, list_pretrained
 
-from audiotrainer.audio_data import LocalAudioSource, resolve_eval_data
+from audiotrainer.audio_data import LocalAudioSource
 from audiotrainer.data import DataSource
 from audiotrainer.fingerprint import experiment_payload
 from audiotrainer.plugins import DATA_SOURCES, EVALS, Eval, PluginRecord, load_plugins
@@ -382,11 +382,10 @@ def _parse_run_spec(
 
     processor = None if train is None else train.model.processor
     for index, request in checked_evals:
-        def check_eval() -> None:
-            _call_validate(request.eval)
-            resolve_eval_data(request.eval, config_dir, processor, must_exist=data_must_exist)
-
-        _validate_plugin(request.eval, file_label, f"evals[{index}]", errors, check_eval)
+        _check_eval(
+            request.eval, file_label, f"evals[{index}]", errors, plugin_records,
+            config_dir, processor, must_exist=data_must_exist,
+        )
 
     def check_data() -> None:
         local = isinstance(data, LocalAudioSource)
@@ -480,6 +479,40 @@ def _call_validate(instance: Any) -> None:
     validate = getattr(instance, "validate", None)
     if callable(validate):
         validate()
+
+
+def _check_eval(
+    instance: Eval,
+    file_label: str,
+    path: str,
+    errors: list[str],
+    plugin_records: tuple[PluginRecord, ...],
+    config_dir: Path,
+    processor: object | None = None,
+    *,
+    must_exist: bool = True,
+) -> None:
+    _validate_plugin(instance, file_label, path, errors, lambda: _call_validate(instance))
+    if not getattr(instance, "resolve_data", False) or instance.data is None:
+        return
+
+    data = _build_plugin(
+        DATA_SOURCES, instance.data, file_label, f"{path}.data", errors, plugin_records
+    )
+    if data is None:
+        return
+
+    def check_data() -> None:
+        local = isinstance(data, LocalAudioSource)
+        if local:
+            data.prepare(config_dir, processor)
+        if must_exist or not local:
+            _call_validate(data)
+        if local:
+            resolved = {name: getattr(data, name) for name in sorted(data.operational_fields)}
+            instance.data.update({key: value for key, value in resolved.items() if value})
+
+    _validate_plugin(instance, file_label, path, errors, check_data)
 
 
 def _validate_plugin(
@@ -663,13 +696,7 @@ def build_eval_requests(
         if request is None:
             continue
         requests.append(request)
-        validate = getattr(request.eval, "validate", None)
-        if callable(validate):
-            try:
-                validate()
-                resolve_eval_data(request.eval, Path(base_dir))
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"{file_label}: eval {request.name!r}: {exc}")
+        _check_eval(request.eval, file_label, "eval", errors, plugin_records, Path(base_dir))
     if errors:
         raise RunSpecValidationError(errors)
     return requests
