@@ -371,12 +371,12 @@ class MixtureDataSource(LocalAudioSource):
             "weights": integer_weights([source.weight for source in self.sources]),
             "sources": [
                 {
-                    "content": _manifest_identity(read_manifest(self._open_source(i))),
+                    "content": _manifest_identity(read_manifest(self._open_source(i)), labels=True),
                     "filters": sorted(file_sha256(path) for path in self._source_filters(i)),
                 }
                 for i in range(len(self.sources))
             ],
-            "val": None if val is None else _manifest_identity(read_manifest(val)),
+            "val": None if val is None else _manifest_identity(read_manifest(val), labels=True),
         })
 
     def _load(self) -> list[FilteredSplit]:
@@ -530,8 +530,9 @@ def _write_summary(run_dir: Path, summary: dict) -> None:
     write_json_atomic(run_dir / SUMMARY_FILE, summary)
 
 
-def _manifest_identity(manifest) -> tuple:
-    return manifest.decoder, manifest.channels, manifest.content_sha256
+def _manifest_identity(manifest, *, labels: bool = False) -> tuple:
+    content = (manifest.decoder, manifest.channels, manifest.content_sha256)
+    return (*content, manifest.label_names) if labels else content
 
 
 def _digest(fields: dict) -> str:
