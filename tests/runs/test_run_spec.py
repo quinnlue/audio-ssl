@@ -16,6 +16,7 @@ from audiotrainer.data import DataSource
 from audiotrainer.plugins import DATA_SOURCES, Eval, PluginRecord, register_data, register_eval
 from audiotrainer.runs.spec import (
     EvalRequest,
+    InitFromCheckpoint,
     RunSpecValidationError,
     load_run_spec,
     load_run_spec_from_mapping,
@@ -213,10 +214,91 @@ def test_plugin_module_name_round_trips(tmp_path: Path, minimal_run_json: Path) 
     assert reloaded.plugin_entries == ("audiotrainer.synthetic_data",)
 
 
+def test_edited_checkpoint_rejects_stale_resolved_path(
+    tmp_path: Path, minimal_run_json: Path
+) -> None:
+    payload = json.loads(minimal_run_json.read_text())
+    payload["init_from"] = {"checkpoint": "../weights/./start.pt"}
+    original = load_run_spec_from_mapping(payload, tmp_path)
+    edited = original.to_json()
+    edited["init_from"]["checkpoint"] = "../weights/other.pt"
+
+    with pytest.raises(RunSpecValidationError) as exc:
+        load_run_spec_from_mapping(edited, tmp_path, source_label="copied.json")
+    message = str(exc.value)
+    for expected in (
+        "copied.json", "init_from.checkpoint", "init_from.resolved_checkpoint",
+        "../weights/other.pt", "start.pt", "delete",
+    ):
+        assert expected in message
+
+
+@pytest.mark.parametrize(
+    ("checkpoint", "resolved"),
+    [
+        (r"..\..\weights\unused\..\start.pt", r"C:\old\weights\start.pt"),
+        (r"..\..\weights\unused\..\start.pt", "old/weights/start.pt"),
+        ("start.pt", "start.pt"),
+    ],
+)
+def test_saved_checkpoint_location_round_trips_as_text(
+    tmp_path: Path, minimal_run_json: Path, checkpoint: str, resolved: str
+) -> None:
+    payload = json.loads(minimal_run_json.read_text())
+    payload["init_from"] = {
+        "checkpoint": checkpoint,
+        "resolved_checkpoint": resolved,
+    }
+    spec = load_run_spec_from_mapping(payload, tmp_path, source_label="config.json")
+    assert spec.to_json()["init_from"] == payload["init_from"]
+    assert isinstance(spec.init_from, InitFromCheckpoint)
+    if not Path(resolved).is_absolute():
+        with pytest.raises(ValueError, match=r"config.json.*init_from\.resolved_checkpoint"):
+            _ = spec.init_from.path
+
+
+def test_unknown_checkpoint_user_is_expanded_only_when_needed(
+    tmp_path: Path, minimal_run_json: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkpoint = "~unknown_realssl_test_user/seed.pt"
+    payload = json.loads(minimal_run_json.read_text())
+    payload["init_from"] = {"checkpoint": checkpoint}
+
+    def unknown_home(path):
+        assert str(path) == checkpoint
+        raise RuntimeError("unknown user")
+
+    monkeypatch.setattr(Path, "expanduser", unknown_home)
+    spec = load_run_spec_from_mapping(payload, tmp_path, source_label="config.json")
+    assert spec.to_json()["init_from"] == payload["init_from"]
+    assert isinstance(spec.init_from, InitFromCheckpoint)
+    with pytest.raises(ValueError, match=rf"config.json.*init_from\.checkpoint.*{checkpoint}"):
+        _ = spec.init_from.path
+
+
+def test_tilde_checkpoint_checks_the_expanded_path_when_needed(
+    tmp_path: Path, minimal_run_json: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    payload = json.loads(minimal_run_json.read_text())
+    payload["init_from"] = {
+        "checkpoint": "~/weights/seed.pt",
+        "resolved_checkpoint": str(tmp_path / "other" / "weights" / "seed.pt"),
+    }
+    spec = load_run_spec_from_mapping(payload, tmp_path, source_label="config.json")
+    assert isinstance(spec.init_from, InitFromCheckpoint)
+    with pytest.raises(ValueError, match=r"config.json.*resolved_checkpoint.*delete"):
+        _ = spec.init_from.path
+
+
 @pytest.mark.parametrize(
     "mutation,match",
     [
         ({"init_from": {}}, "init_from must set exactly one"),
+        (
+            {"init_from": {"checkpoint": "seed.pt", "resolved_checkpoint": ""}},
+            "init_from.resolved_checkpoint must be a non-empty string",
+        ),
         ({"init_from": {"pretrained": "nope", "checkpoint": "/x"}}, "exactly one"),
         ({"evals": [{"type": "x", "name": []}]}, "evals\\[0\\].name must be str, got list"),
         ({"evals": [{"type": "x", "every_n_steps": 0}]}, "every_n_steps must be >= 1"),

@@ -6,6 +6,7 @@ import gc
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import weakref
@@ -15,12 +16,15 @@ from pathlib import Path
 import pytest
 import torch
 
+from audiossl.modelling.model import AudioModel
 from audiotrainer.callbacks.checkpoint import Checkpoint
 from audiotrainer.fingerprint import experiment_payload
 from audiotrainer.runs import execute as execute_mod
 from audiotrainer.runs.execute import execute_run
-from audiotrainer.runs.spec import load_run_spec
+from audiotrainer.runs.spec import load_run_spec, load_run_spec_from_run_folder
 from testkit import configs as c
+
+from .test_single_run import _run_with_rendezvous
 
 DEVICE = "cpu"
 TIMEOUT = 180.0
@@ -721,6 +725,55 @@ def test_sys_exit_in_eval_fails_the_eval_not_training(tmp_path: Path) -> None:
     payload = json.loads((run_dir / "evals" / "exit.json").read_text(encoding="utf-8"))
     assert payload["state"] == "failed"
     assert payload["error"]["type"] == "SystemExit"
+
+
+def test_legacy_checkpoint_snapshot_resumes_and_evaluates(tmp_path: Path) -> None:
+    plugin = tmp_path / "legacy_eval.py"
+    plugin.write_text(
+        "from audiotrainer.evals import Eval, register_eval\n"
+        "@register_eval('legacy_score')\n"
+        "class Score(Eval):\n"
+        "    def run(self, model, ctx):\n"
+        "        return {'score': 1.0}\n",
+        encoding="utf-8",
+    )
+    cfg = write_run_config(
+        tmp_path / "cfg.json", name="legacy-run", augmentor=None, max_steps=2,
+        plugins=[str(plugin)],
+    )
+    payload = json.loads(cfg.read_text())
+    payload["init_from"] = {"checkpoint": "seed.pt"}
+    cfg.write_text(json.dumps(payload), encoding="utf-8")
+    seed = tmp_path / "seed.pt"
+    torch.save({"model_state": AudioModel(load_run_spec(cfg).train.model).state_dict()}, seed)
+    run_dir = tmp_path / "run"
+
+    assert _run_with_rendezvous(
+        cfg, run_dir, pause_step=1, on_marker=lambda proc: proc.send_signal(signal.SIGTERM)
+    ) == 4
+    saved_path = run_dir / "config.json"
+    saved = json.loads(saved_path.read_text())
+    del saved["init_from"]["resolved_checkpoint"]
+    saved_path.write_text(json.dumps(saved), encoding="utf-8")
+    seed.unlink()
+
+    spec = load_run_spec_from_run_folder(run_dir)
+    result, code = execute_run(spec, run_dir, device=DEVICE)
+    assert code == 0
+    assert result is not None and result.optimizer_steps == 2
+
+    eval_file = tmp_path / "eval.json"
+    eval_payload = {"type": "legacy_score", "plugins": [str(plugin)]}
+    eval_file.write_text(json.dumps(eval_payload), encoding="utf-8")
+    assert _cli_eval(run_dir, eval_file) == 0
+
+    saved["init_from"]["resolved_checkpoint"] = r"C:\old\seed.pt"
+    saved_path.write_text(json.dumps(saved), encoding="utf-8")
+    eval_payload["name"] = "moved"
+    eval_file.write_text(json.dumps(eval_payload), encoding="utf-8")
+    assert _cli_eval(run_dir, eval_file) == 0
+    moved = json.loads((run_dir / "evals" / "moved.json").read_text())
+    assert moved["state"] == "completed"
 
 
 def test_resume_truncates_in_training_eval_step_logs(
