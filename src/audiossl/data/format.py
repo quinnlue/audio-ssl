@@ -28,7 +28,8 @@ _FORMAT = "realssl.audio"
 _VERSION = 1
 _KEY = re.compile(r"[^/\x00-\x1f]+/[^\x00-\x1f]+")
 _REQUIRED_COLUMNS = ("key", "audio", "duration", "sampling_rate")
-_WRITER_BATCH_ROWS = 16
+# The writer holds at most this much audio, plus one clip, before writing it out.
+_BUFFER_ROWS, _BUFFER_BYTES = 16, 32 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -268,9 +269,10 @@ def _write_split(
 
     digest = hashlib.sha256()
     duration = 0.0
+    buffered = 0
     arrow = stage / "rows.arrow"
     with closing(_key_index(stage / "keys.sqlite")) as seen, ArrowWriter(
-        features=features, path=str(arrow), writer_batch_size=_WRITER_BATCH_ROWS
+        features=features, path=str(arrow), writer_batch_size=_BUFFER_ROWS
     ) as writer:
         for index, row in enumerate(chain((first,), items)):
             if not isinstance(row, Mapping):
@@ -296,6 +298,10 @@ def _write_split(
                 "sampling_rate": rate,
                 **({"label": label} if has_label else {}),
             })
+            buffered += len(payload)
+            if buffered >= _BUFFER_BYTES:
+                stored(writer.write_examples_on_file)
+                buffered = 0
         count, _ = stored(writer.finalize)
 
     split = stage / "split"
