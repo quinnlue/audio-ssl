@@ -14,9 +14,10 @@ from torchaudio.functional import resample
 
 PCM_DTYPES = {"pcm_s16le": np.dtype("<i2"), "pcm_f32le": np.dtype("<f4")}
 DECODERS = ("soundfile", *PCM_DTYPES)
-# libsndfile subtypes where reading after a seek returns the same samples as
-# reading from the start. Vorbis and variable-bitrate MP3 do not (and the two
-# MP3 kinds cannot be told apart), and GSM and G.72x cannot seek at all.
+# libsndfile subtypes that can be seeked and read in pieces without changing a
+# sample. Every other codec is decoded from the start in a single read: Vorbis
+# and variable-bitrate MP3 seek to the wrong samples, MP3 output also depends on
+# the size of each read, and GSM and G.72x cannot seek at all.
 _EXACT_SEEK = frozenset({
     "PCM_S8", "PCM_U8", "PCM_16", "PCM_24", "PCM_32", "FLOAT", "DOUBLE", "ULAW", "ALAW",
     "IMA_ADPCM", "MS_ADPCM", "ALAC_16", "ALAC_20", "ALAC_24", "ALAC_32", "OPUS",
@@ -72,24 +73,27 @@ def open_audio(
         yield _PCM(payload, sampling_rate, channels, dtype)
 
 
+def _exact(clip: sf.SoundFile) -> bool:
+    return clip.subtype in _EXACT_SEEK and clip.seekable()
+
+
 def _read_span(clip: sf.SoundFile | _PCM, start: int, count: int) -> np.ndarray:
     """Read ``count`` frames at ``start`` from a freshly opened clip."""
     if isinstance(clip, _PCM):
         return clip.read_span(start, count)
-    if clip.subtype in _EXACT_SEEK and clip.seekable():
+    if _exact(clip):
         clip.seek(start)
-    else:
-        remaining = start
-        while remaining:
-            skipped = len(clip.read(min(remaining, _BLOCK), dtype="float32"))
-            if not skipped:
-                raise ValueError("audio ended before the requested crop")
-            remaining -= skipped
-    return clip.read(count, dtype="float32", always_2d=True)
+        return clip.read(count, dtype="float32", always_2d=True)
+    return clip.read(start + count, dtype="float32", always_2d=True)[start:]
 
 
 def decoded_frame_count(clip: sf.SoundFile | _PCM) -> int:
-    """Decode the whole clip in bounded blocks and return how many frames it holds."""
+    """Decode the whole clip and return how many frames it really holds."""
+    if isinstance(clip, sf.SoundFile) and not _exact(clip):
+        samples = clip.read(clip.frames, dtype="float32")
+        if not np.isfinite(samples).all():
+            raise ValueError("expected finite samples, got NaN or infinity")
+        return len(samples)
     total = 0
     while True:
         if isinstance(clip, _PCM):
