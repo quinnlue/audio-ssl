@@ -24,6 +24,7 @@ from audiossl.config import (
 )
 from audiossl.config.batch_dataclasses import AudioBatch, ObjectiveOutput
 from audiossl.config.run import RunConfig
+from audiossl.data.sampler import EpochSampler, ScheduleSampler
 from audiossl.distributed import (
     all_reduce_any,
     all_reduce_mean,
@@ -815,6 +816,7 @@ class Trainer:
             if isinstance(callback, Checkpoint):
                 # last.pt already holds this step; a no-op resume must not rewrite it.
                 callback._last_last_pt_optimizer_step = loaded_step
+                callback._last_is_current = True
 
         rng_by_rank = payload.get("rng_by_rank")
         if rng_by_rank is not None:
@@ -884,6 +886,9 @@ class Trainer:
         )
 
     def _resolve_sample_rate(self) -> float:
+        data_rate = getattr(getattr(self.train_loader, "dataset", None), "audio_sample_rate", None)
+        if data_rate is not None:
+            return float(data_rate)
         processor = self.train_config.model.processor
         for attr in ("sr", "sample_rate", "target_sample_rate"):
             value = getattr(processor, attr, None)
@@ -968,7 +973,16 @@ class Trainer:
         skip = self._resume_batch_index
         batch_start = 1
         sampler = getattr(self.train_loader, "sampler", None)
-        if isinstance(sampler, ResumableSampler) and self.train_loader.persistent_workers:
+        if isinstance(sampler, EpochSampler):
+            sampler.set_epoch(self.state.epoch)
+            sampler.seed_epoch(data_seed)
+        elif isinstance(sampler, ScheduleSampler):
+            # The index is the whole run and global_step is the place in it, so an
+            # epoch started after skipped steps goes on to later positions.
+            sampler.seek(self.state.global_step)
+            batch_start = self.state.global_step % sampler.num_batches + 1
+            skip = 0
+        elif isinstance(sampler, ResumableSampler) and self.train_loader.persistent_workers:
             # A reconstructed loader draws a new worker seed even when a reused loader does not.
             sampler.seed_epoch(data_seed)
         skip_fn = getattr(sampler, "skip_next_batches", None)
@@ -1079,9 +1093,14 @@ class Trainer:
             error_if_nonfinite=False,
         )
         if all_reduce_any(not bool(torch.isfinite(grad_norm))):
-            self._handle_nonfinite("grad_norm", float(grad_norm))
+            overflowed = False
             if self._scaler is not None:
+                # GradScaler finds a usable scale by overflowing and backing off, so this
+                # is routine: count the skipped step, whatever nonfinite_policy says.
+                scale_before = self._scaler.get_scale()
                 self._scaler.update()
+                overflowed = self._scaler.get_scale() < scale_before
+            self._handle_nonfinite("grad_norm", float(grad_norm), count_only=overflowed)
             self._clear_accumulation()
             return
 

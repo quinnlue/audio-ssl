@@ -1,0 +1,240 @@
+"""The fixed order of a weighted mixture: which source and row fill each position.
+
+Source ``i`` is walked in its own shuffled order, without replacement, and
+reshuffled after each pass. Its ``k``-th item starts at the virtual time
+``units / weight``, where ``units`` counts what the source gave before it
+(examples, or microseconds of audio). The schedule is the merge of all sources
+by that time, ties going to the source listed first: the source furthest behind
+its weight gets the next position.
+
+``units`` and ``weight`` are exact integers and each time is one division of
+the two, so nothing accumulates rounding error, and position ``n`` never depends
+on how many positions were asked for.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+from collections.abc import Iterator, Sequence
+from fractions import Fraction
+from pathlib import Path
+from typing import NamedTuple
+
+import numpy as np
+
+from audiossl.runtime import derive_seed
+
+INDEX_DTYPE = np.dtype([("source", "<i4"), ("row", "<i8")])
+"""One position of the index: 12 bytes."""
+WEIGHT_UNITS = ("examples", "seconds")
+_MICROS = 1_000_000
+# Passes over a small source are shuffled in blocks of about this many items.
+_BLOCK = 1 << 16
+# How many positions of each source are merged at a time. It changes speed only.
+_CHUNK = 1 << 18
+
+
+class SourceRows(NamedTuple):
+    rows: np.ndarray
+    """Row numbers of the examples that may be used."""
+    micros: np.ndarray
+    """Their length in microseconds, after cropping."""
+
+
+def cropped_micros(durations: np.ndarray, crop_seconds: float) -> np.ndarray:
+    """``min(duration, crop_seconds)`` as whole microseconds, at least one."""
+    seconds = np.minimum(np.asarray(durations, dtype=np.float64), crop_seconds)
+    return np.maximum(np.rint(seconds * _MICROS).astype(np.int64), 1)
+
+
+def integer_weights(weights: Sequence[float]) -> list[int]:
+    """The smallest integers in the ratio of ``weights``: 0.7 and 0.3 give 7 and 3.
+
+    Weights with no common denominator below ``2**53`` are rounded to 52-bit
+    ratios, so every weight stays exact as a float.
+    """
+    fractions = []
+    for weight in weights:
+        if type(weight) not in (int, float) or not 0 < weight < math.inf:
+            raise ValueError(f"weight={weight!r}, expected a positive finite number")
+        fraction = Fraction(weight).limit_denominator(10**9)
+        if not fraction:
+            raise ValueError(f"weight={weight!r}, expected at least 1e-9")
+        fractions.append(fraction)
+    scale = math.lcm(*(fraction.denominator for fraction in fractions))
+    integers = [int(fraction * scale) for fraction in fractions]
+    divisor = math.gcd(*integers)
+    integers = [value // divisor for value in integers]
+    if max(integers) >= 2**53:
+        largest = max(fractions)
+        integers = [max(1, round(fraction / largest * 2**52)) for fraction in fractions]
+    return integers
+
+
+class _Walk:
+    """One source's endless sequence of passes, each in its own shuffled order."""
+
+    def __init__(self, source: SourceRows, *, seed: int, number: int) -> None:
+        self.rows = np.asarray(source.rows, dtype=np.int64)
+        self.micros = np.asarray(source.micros, dtype=np.int64)
+        if not len(self.rows) or len(self.rows) != len(self.micros):
+            raise ValueError(f"source {number}: expected one length for each of at least one row")
+        self.seed = seed
+        self.number = number
+        self.passes_per_block = max(1, _BLOCK // len(self.rows))
+        self.block_length = self.passes_per_block * len(self.rows)
+        self._block = -1
+        self._order = np.empty(0, dtype=np.int64)
+
+    def block(self, number: int) -> np.ndarray:
+        """Indices into ``rows`` for passes ``number * passes_per_block`` onwards."""
+        if number != self._block:
+            seed = derive_seed(self.seed, f"mixture/{self.number}/block/{number}")
+            # Raw bit generator output is the part of NumPy whose values never change.
+            raw = np.random.PCG64(seed).random_raw(self.block_length)
+            raw = raw.reshape(self.passes_per_block, len(self.rows))
+            self._order = np.argsort(raw, axis=1, kind="stable").ravel()
+            self._block = number
+        return self._order
+
+    def take(self, start: int, count: int) -> np.ndarray:
+        """Up to ``count`` indices into ``rows``, from item ``start`` of the walk."""
+        block, offset = divmod(start, self.block_length)
+        return self.block(block)[offset : offset + count]
+
+    def micros_before(self, taken: int) -> int:
+        """Exact total length of the first ``taken`` items."""
+        block, offset = divmod(taken, self.block_length)
+        total = block * self.passes_per_block * int(self.micros.sum())
+        if offset:
+            total += int(self.micros[self.block(block)[:offset]].sum())
+        return total
+
+
+class Schedule:
+    """Positions 0, 1, 2, ... of a mixture of ``sources``."""
+
+    def __init__(
+        self,
+        sources: Sequence[SourceRows],
+        weights: Sequence[float],
+        *,
+        unit: str,
+        seed: int,
+    ) -> None:
+        if unit not in WEIGHT_UNITS:
+            raise ValueError(f"weight_unit={unit!r}, expected one of {', '.join(WEIGHT_UNITS)}")
+        if not sources or len(sources) != len(weights):
+            raise ValueError("Schedule expects one weight for each of at least one source")
+        self.unit = unit
+        self.weights = integer_weights(weights)
+        self._walks = [
+            _Walk(source, seed=seed, number=number) for number, source in enumerate(sources)
+        ]
+
+    def seconds(self, taken: Sequence[int]) -> list[float]:
+        """Seconds of audio, after cropping, in the first ``taken[i]`` items of each source."""
+        return [walk.micros_before(int(n)) / _MICROS for walk, n in zip(self._walks, taken)]
+
+    def positions(
+        self, taken: Sequence[int] | None = None, *, chunk: int = _CHUNK
+    ) -> Iterator[np.ndarray]:
+        """Yield the schedule forever, in pieces of :data:`INDEX_DTYPE`.
+
+        ``taken`` holds how many positions each source has already filled; the
+        pieces then start at position ``sum(taken)``. ``chunk`` changes only the
+        size of the pieces.
+        """
+        if chunk < 2:
+            raise ValueError(f"chunk={chunk}, expected at least 2")
+        count = len(self._walks)
+        given = [0] * count if taken is None else [int(n) for n in taken]
+        # Units before the next item of each walk that is not buffered yet.
+        units = [
+            walk.micros_before(n) if self.unit == "seconds" else n
+            for walk, n in zip(self._walks, given)
+        ]
+        times = [np.empty(0, dtype=np.float64) for _ in range(count)]
+        rows = [np.empty(0, dtype=np.int64) for _ in range(count)]
+        while True:
+            for i, walk in enumerate(self._walks):
+                missing = chunk - len(times[i])
+                if missing <= 0:
+                    continue
+                new_times, new_rows = [times[i]], [rows[i]]
+                while missing > 0:
+                    order = walk.take(given[i], missing)
+                    if self.unit == "seconds":
+                        sizes = walk.micros[order]
+                        before = units[i] + np.cumsum(sizes) - sizes
+                        units[i] += int(sizes.sum())
+                    else:
+                        before = np.arange(units[i], units[i] + len(order), dtype=np.int64)
+                        units[i] += len(order)
+                    new_times.append(before / self.weights[i])
+                    new_rows.append(walk.rows[order])
+                    given[i] += len(order)
+                    missing -= len(order)
+                times[i] = np.concatenate(new_times)
+                rows[i] = np.concatenate(new_rows)
+            # Everything earlier than this is known: no walk can still add to it.
+            horizon = min(buffer[-1] for buffer in times)
+            cuts = [int(np.searchsorted(buffer, horizon, side="left")) for buffer in times]
+            merged = np.concatenate([buffer[:cut] for buffer, cut in zip(times, cuts)])
+            # A stable sort of the sources laid end to end breaks ties by source.
+            order = np.argsort(merged, kind="stable")
+            piece = np.empty(len(order), dtype=INDEX_DTYPE)
+            piece["source"] = np.repeat(np.arange(count, dtype=np.int32), cuts)[order]
+            piece["row"] = np.concatenate([buffer[:cut] for buffer, cut in zip(rows, cuts)])[order]
+            times = [buffer[cut:] for buffer, cut in zip(times, cuts)]
+            rows = [buffer[cut:] for buffer, cut in zip(rows, cuts)]
+            yield piece
+
+    def first(self, length: int, *, chunk: int = _CHUNK) -> Iterator[np.ndarray]:
+        """Yield positions ``0 .. length - 1``."""
+        if length < 0:
+            raise ValueError(f"length={length}, expected >= 0")
+        if not length:
+            return
+        for piece in self.positions(chunk=chunk):
+            yield piece[:length]
+            length -= len(piece)
+            if length <= 0:
+                return
+
+    def count(self, length: int) -> list[int]:
+        """How many of the first ``length`` positions each source fills."""
+        taken = np.zeros(len(self._walks), dtype=np.int64)
+        for piece in self.first(length):
+            taken += np.bincount(piece["source"], minlength=len(self._walks))
+        return taken.tolist()
+
+    def write(self, path: str | Path, length: int, *, chunk: int = _CHUNK) -> list[int]:
+        """Save the first ``length`` positions as ``.npy`` and return the count per source.
+
+        The file is replaced in one step, so a reader that has an older one
+        memory-mapped keeps reading it.
+        """
+        if length < 1:
+            raise ValueError(f"length={length}, expected at least one position")
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        taken = np.zeros(len(self._walks), dtype=np.int64)
+        try:
+            with temporary.open("wb") as stream:
+                np.lib.format.write_array_header_2_0(stream, {
+                    "descr": np.lib.format.dtype_to_descr(INDEX_DTYPE),
+                    "fortran_order": False,
+                    "shape": (length,),
+                })
+                for piece in self.first(length, chunk=chunk):
+                    taken += np.bincount(piece["source"], minlength=len(self._walks))
+                    stream.write(piece.tobytes())
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return taken.tolist()

@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-import math
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import ClassVar, Protocol, runtime_checkable
 
 import torch
-from torch.utils.data import DataLoader, Dataset, Sampler
+from torch.utils.data import DataLoader, Dataset
 
-from audiossl.config import BatchConfig
+from audiossl.config import AudioSSLTrainingConfig, BatchConfig
 from audiossl.config.run import LoaderConfig
+from audiossl.data.sampler import EpochSampler, ResumableSampler
 
 
 @runtime_checkable
@@ -63,9 +64,26 @@ class DataSource(DataModule):
     """
 
     operational_fields: ClassVar[frozenset[str]] = frozenset()
+    identity_omit_empty: ClassVar[frozenset[str]] = frozenset()
+    """Fields left out of the run identity while unset or empty."""
+    requires_max_steps: ClassVar[bool] = False
+    """Whether a run must set ``loop.max_steps`` to use this source."""
 
     def validate(self) -> None:
         """Optional hook to reject invalid field combinations before training."""
+
+    def prepare_run(
+        self, run_dir: Path, *, num_positions: int | None, resume: bool = False
+    ) -> None:
+        """Optional hook, called once by the runner before training starts.
+
+        It runs in the parent worker, before any DDP rank starts, and may write
+        to ``run_dir``. ``num_positions`` is the number of examples the whole run
+        reads across all devices, or ``None`` without ``loop.max_steps``.
+        """
+
+    def use_run(self, run_dir: Path, *, num_positions: int | None) -> None:
+        """Optional hook for a DDP rank, to use what :meth:`prepare_run` wrote."""
 
     def fingerprint(self) -> str:
         raise NotImplementedError
@@ -91,106 +109,17 @@ class DataSource(DataModule):
         raise NotImplementedError
 
 
-class ResumableSampler(Sampler[int]):
-    """Per-rank index sampler with deterministic shuffle and batch skip."""
-
-    def __init__(
-        self,
-        length: int,
-        *,
-        batch_size: int,
-        shuffle: bool,
-        generator: torch.Generator,
-        drop_last: bool,
-        rank: int = 0,
-        world_size: int = 1,
-    ) -> None:
-        if length < 0:
-            raise ValueError(f"ResumableSampler length must be >= 0, got {length}")
-        if batch_size < 1:
-            raise ValueError(f"ResumableSampler batch_size must be >= 1, got {batch_size}")
-        if world_size < 1:
-            raise ValueError(f"ResumableSampler world_size must be >= 1, got {world_size}")
-        if not (0 <= rank < world_size):
-            raise ValueError(f"ResumableSampler rank must be in [0, {world_size}), got {rank}")
-
-        self.length = length
-        self.batch_size = batch_size
-        self.shuffle = shuffle
-        self.generator = generator
-        self.drop_last = drop_last
-        self.rank = rank
-        self.world_size = world_size
-        self._batches_to_skip = 0
-        self._epoch_seed: int | None = None
-
-    def seed_epoch(self, seed: int) -> None:
-        """Seed the next shuffle after any DataLoader worker-seed draw."""
-        self._epoch_seed = seed
-
-    def skip_next_batches(self, n: int) -> None:
-        """Skip the first ``n`` batches on the next iteration only."""
-
-        if n < 0:
-            raise ValueError(f"skip_next_batches expected n >= 0, got {n}")
-        self._batches_to_skip = n
-
-    def _permute_all_indices(self) -> list[int]:
-        if self.length == 0:
-            return []
-        if self.shuffle:
-            if self._epoch_seed is not None:
-                self.generator.manual_seed(self._epoch_seed)
-                self._epoch_seed = None
-            return torch.randperm(self.length, generator=self.generator).tolist()
-        return list(range(self.length))
-
-    def _pad_to_length(self, indices: list[int], target: int) -> list[int]:
-        if target <= 0:
-            return []
-        if not indices:
-            raise ValueError("Cannot pad empty indices to a positive target length")
-        if len(indices) >= target:
-            return indices[:target]
-        out = list(indices)
-        pos = 0
-        while len(out) < target:
-            out.append(indices[pos % len(indices)])
-            pos += 1
-        return out
-
-    def _shard_indices(self, indices: list[int]) -> list[int]:
-        if not indices:
-            return []
-        world_size = self.world_size
-        if self.drop_last:
-            total = (len(indices) // world_size) * world_size
-            indices = indices[:total]
-        else:
-            per_rank = math.ceil(len(indices) / world_size)
-            target = per_rank * world_size
-            indices = self._pad_to_length(indices, target)
-        per_rank = len(indices) // world_size
-        start = self.rank * per_rank
-        return indices[start : start + per_rank]
-
-    def __iter__(self) -> Iterator[int]:
-        shard = self._shard_indices(self._permute_all_indices())
-        if self._batches_to_skip:
-            offset = self._batches_to_skip * self.batch_size
-            self._batches_to_skip = 0
-            shard = shard[offset:]
-        yield from shard
-
-    def _per_rank_sample_count(self) -> int:
-        if self.length == 0:
-            return 0
-        if self.drop_last:
-            return self.length // self.world_size
-        return math.ceil(self.length / self.world_size)
-
-    def __len__(self) -> int:
-        return self._per_rank_sample_count()
+def run_positions(train: AudioSSLTrainingConfig, devices: int) -> int | None:
+    """Examples read by a whole run of ``loop.max_steps``, across all devices."""
+    if train.trainer.loop.max_steps is None:
+        return None
+    batch = train.trainer.batch
+    return (
+        train.trainer.loop.max_steps
+        * batch.gradient_accumulation_steps
+        * batch.per_device_batch_size
+        * devices
+    )
 
 
 def make_loader(
@@ -202,10 +131,12 @@ def make_loader(
     collate_fn: Callable | None,
     rank: int = 0,
     world_size: int = 1,
+    carry_epoch: bool = False,
 ) -> DataLoader:
     """Build a DataLoader using :class:`ResumableSampler` and run configs."""
 
-    sampler = ResumableSampler(
+    sampler_type = EpochSampler if carry_epoch else ResumableSampler
+    sampler = sampler_type(
         len(dataset),
         batch_size=batch.per_device_batch_size,
         shuffle=batch.shuffle,
@@ -235,4 +166,5 @@ __all__ = [
     "DataSource",
     "ResumableSampler",
     "make_loader",
+    "run_positions",
 ]

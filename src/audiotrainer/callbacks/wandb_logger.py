@@ -177,8 +177,14 @@ class WandBLogger(Callback):
         if not is_main():
             return
         produced = state.last_produced_val_metrics
-        if self._run is not None and produced:
-            self._log(dict(produced), state.optimizer_step)
+        if self._run is None or not produced:
+            return
+        step = state.optimizer_step
+        if self._provided_run is None and getattr(self._run, "step", None) == step + 1:
+            # A resumed W&B run starts after its last step and drops values for that step.
+            # An eval that the stop cut off would be lost, so show it one step later.
+            step += 1
+        self._log(dict(produced), step)
 
     def _log(self, payload: dict[str, float], step: int) -> None:
         if self._provided_run is None:

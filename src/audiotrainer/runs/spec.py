@@ -7,8 +7,8 @@ import json
 import os
 import re
 import traceback
-from collections.abc import Mapping, Sequence
-from dataclasses import MISSING, Field, asdict, dataclass, field, fields, is_dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import MISSING, Field, asdict, dataclass, field, fields, is_dataclass, replace
 from difflib import get_close_matches
 from itertools import dropwhile
 from pathlib import Path, PurePosixPath
@@ -16,10 +16,12 @@ from typing import Any, Literal, get_type_hints
 
 from audiossl.config import AudioSSLTrainingConfig, load_config, validate_config
 from audiossl.config.json_loader import _build_dataclass, _build_value, error_messages
-from audiossl.config.run import RunConfig
+from audiossl.config.run import CheckpointConfig, RunConfig
 from audiossl.config.validation_paths import validation_message
+from audiossl.data.dataset import validate_audio_teacher
 from audiossl.pretrained.registry import get_pretrained_spec, list_pretrained
 
+from audiotrainer.audio_data import LocalAudioSource, resolve_eval_data
 from audiotrainer.data import DataSource
 from audiotrainer.fingerprint import experiment_payload
 from audiotrainer.plugins import DATA_SOURCES, EVALS, Eval, PluginRecord, load_plugins
@@ -187,11 +189,16 @@ def load_run_spec_from_mapping(
     config_dir: str | Path,
     *,
     source_label: str | Path | None = None,
+    data_must_exist: bool = True,
 ) -> RunSpec:
-    """Load a run spec from parsed JSON (for ``config.json`` in a run folder)."""
+    """Load a run spec from parsed JSON (for ``config.json`` in a run folder).
+
+    With ``data_must_exist=False`` local audio splits are not opened here, only
+    when something loads them.
+    """
 
     label = Path(source_label) if source_label is not None else Path(config_dir)
-    spec, errors = _parse_run_spec(data, label, Path(config_dir))
+    spec, errors = _parse_run_spec(data, label, Path(config_dir), data_must_exist=data_must_exist)
     if errors:
         raise RunSpecValidationError(errors)
     if spec is None:
@@ -210,7 +217,10 @@ def load_run_spec_from_run_folder(run_dir: str | Path) -> RunSpec:
         raise RunSpecValidationError([read_error]) from None
     payload = dict(raw)
     payload.pop("identity", None)
-    return load_run_spec_from_mapping(payload, run_dir, source_label=config_path)
+    # Scoring a run does not need its training data, which may have moved.
+    return load_run_spec_from_mapping(
+        payload, run_dir, source_label=config_path, data_must_exist=False
+    )
 
 
 def load_run_specs(paths: Sequence[str | Path]) -> list[RunSpec]:
@@ -258,6 +268,8 @@ def _parse_run_spec(
     raw: Mapping[str, Any],
     source_label: Path,
     config_dir: Path,
+    *,
+    data_must_exist: bool = True,
 ) -> tuple[RunSpec | None, list[str]]:
     file_label = str(source_label)
     errors: list[str] = []
@@ -341,6 +353,7 @@ def _parse_run_spec(
         )
 
     evals: list[EvalRequest] = []
+    checked_evals: list[tuple[int, EvalRequest]] = []
     if isinstance(evals_raw, list):
         for index, item in enumerate(evals_raw):
             request = _build_eval_request(
@@ -348,7 +361,7 @@ def _parse_run_spec(
             )
             if request is not None:
                 evals.append(request)
-                _validate_plugin(request.eval, file_label, f"evals[{index}]", errors)
+                checked_evals.append((index, request))
 
     devices = (
         devices_raw
@@ -367,8 +380,34 @@ def _parse_run_spec(
             except (TypeError, ValueError) as exc:
                 errors.append(f"{file_label}: {validation_message(run, 'run', exc)}")
 
+    processor = None if train is None else train.model.processor
+    for index, request in checked_evals:
+        def check_eval() -> None:
+            _call_validate(request.eval)
+            resolve_eval_data(request.eval, config_dir, processor, must_exist=data_must_exist)
+
+        _validate_plugin(request.eval, file_label, f"evals[{index}]", errors, check_eval)
+
+    def check_data() -> None:
+        local = isinstance(data, LocalAudioSource)
+        if local:
+            data.prepare(config_dir, processor)
+            if train is not None:
+                validate_audio_teacher(train.objective, data.sample_rate)
+        if data_must_exist or not local:
+            _call_validate(data)
+            if local and train is not None:
+                data.check_objective(train.objective)
+
     if data is not None:
-        _validate_plugin(data, file_label, "data", errors)
+        _validate_plugin(data, file_label, "data", errors, check_data)
+
+    if train is not None and getattr(data, "requires_max_steps", False):
+        if train.trainer.loop.max_steps is None:
+            errors.append(
+                f"{file_label}: train.trainer.loop.max_steps=None, but data.type="
+                f"{data.type_name!r} needs it set to a positive integer: it fixes the index length"
+            )
 
     if errors:
         return None, errors
@@ -437,13 +476,22 @@ def _build_run_config(run_raw: Mapping[str, Any], run_dir: str) -> RunConfig:
     return _build_dataclass(RunConfig, raw_run, "run", strict_scalars=True)
 
 
-def _validate_plugin(instance: Any, file_label: str, path: str, errors: list[str]) -> None:
+def _call_validate(instance: Any) -> None:
     validate = getattr(instance, "validate", None)
     if callable(validate):
-        try:
-            validate()
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"{file_label}: {validation_message(instance, path, exc)}")
+        validate()
+
+
+def _validate_plugin(
+    instance: Any, file_label: str, path: str, errors: list[str], check: Callable[[], None]
+) -> None:
+    try:
+        check()
+    except Exception as exc:  # noqa: BLE001
+        # The audio sources already name the field and its value.
+        named = str(exc).startswith(f"{path}.")
+        message = str(exc) if named else validation_message(instance, path, exc)
+        errors.append(f"{file_label}: {message}")
 
 
 def _unknown_keys(
@@ -597,6 +645,47 @@ def _validate_devices(value: Any, file_label: str) -> list[str]:
     if value < 1:
         return [f"{file_label}: devices must be >= 1, got {value}"]
     return []
+
+
+def build_eval_requests(
+    entries: Sequence[Mapping[str, Any]],
+    file_label: str,
+    plugin_records: tuple[PluginRecord, ...],
+    *,
+    base_dir: str | Path = "/",
+) -> list[EvalRequest]:
+    """Build and validate eval entries outside a run config, or raise every error at once."""
+
+    errors = _validate_evals_json(list(entries), file_label)
+    requests = []
+    for entry in entries:
+        request = _build_eval_request(entry, file_label, "eval", errors, plugin_records)
+        if request is None:
+            continue
+        requests.append(request)
+        validate = getattr(request.eval, "validate", None)
+        if callable(validate):
+            try:
+                validate()
+                resolve_eval_data(request.eval, Path(base_dir))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{file_label}: eval {request.name!r}: {exc}")
+    if errors:
+        raise RunSpecValidationError(errors)
+    return requests
+
+
+def eval_entry(request: EvalRequest) -> dict[str, Any]:
+    """The JSON entry that builds ``request`` again."""
+
+    return _eval_request_to_mapping(request, resolved=False)
+
+
+def with_device(train: AudioSSLTrainingConfig, device: Any) -> AudioSSLTrainingConfig:
+    """Return ``train`` with its model placed on ``device``."""
+
+    runtime = replace(train.model.runtime, device=str(device))
+    return replace(train, model=replace(train.model, runtime=runtime))
 
 
 def _validate_evals_json(evals: list[Any], file_label: str) -> list[str]:
@@ -828,6 +917,8 @@ def _data_identity_slice(data: DataSource) -> dict[str, Any]:
     for field in fields(cls):
         if field.name in operational:
             continue
+        if field.name in getattr(cls, "identity_omit_empty", ()) and not getattr(data, field.name):
+            continue
         slice_data[field.name] = _json_safe_tree(getattr(data, field.name))
     return slice_data
 
@@ -923,11 +1014,15 @@ __all__ = [
     "InitFromPretrained",
     "RunSpec",
     "RunSpecValidationError",
+    "build_eval_requests",
+    "eval_entry",
     "load_run_spec",
     "load_run_spec_from_mapping",
     "load_run_spec_from_run_folder",
     "load_run_specs",
     "run_identity",
+    "with_device",
 ]
 
 import audiotrainer.evals.linear_probe  # noqa: E402,F401 — register built-in evals
+import audiotrainer.evals.sft  # noqa: E402,F401

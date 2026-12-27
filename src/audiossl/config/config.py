@@ -1039,9 +1039,10 @@ class TrainingLoopConfig:
     At least one of ``max_epochs`` / ``max_steps`` must be set; ``max_steps``
     is required when the train loader has no length. ``nonfinite_policy``
     decides what a non-finite loss or gradient norm does: ``"raise"`` aborts,
-    ``"skip"`` drops that optimizer step and counts it. More than
-    ``max_consecutive_skipped_steps`` skipped steps in a row (from either cause
-    or from GradScaler overflow) always aborts.
+    ``"skip"`` drops that optimizer step and counts it. A GradScaler overflow
+    is routine, so it is skipped and counted under both policies. More than
+    ``max_consecutive_skipped_steps`` skipped steps in a row (from any of these
+    causes) always aborts.
     """
 
     max_epochs: int | None = None

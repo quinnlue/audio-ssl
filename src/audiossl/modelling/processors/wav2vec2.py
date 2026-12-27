@@ -183,7 +183,7 @@ class Wav2Vec2FeatureExtractorProcessor(BaseProcessor):
         waveform = waveform.masked_fill(~mask, 0.0).unsqueeze(1)
         x = self.conv_layers(waveform).transpose(1, 2)
 
-        return AudioBatch(x=x, mask=output_mask)
+        return AudioBatch(x=x, mask=output_mask, keys=batch.keys)
 
 
 __all__ = ["Wav2Vec2FeatureExtractorProcessor"]

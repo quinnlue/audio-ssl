@@ -78,7 +78,9 @@ class AugmentationPipeline:
         effective_generator = generator if generator is not None else self.generator
         for augmentation in self.augmentations:
             waveforms = augmentation(waveforms, generator=effective_generator)
-        return _collate_on_device(waveforms, device=batch.x.device, dtype=batch.x.dtype)
+        return _collate_on_device(
+            waveforms, device=batch.x.device, dtype=batch.x.dtype, keys=batch.keys
+        )
 
 
 def _collate_on_device(
@@ -86,6 +88,7 @@ def _collate_on_device(
     *,
     device: torch.device,
     dtype: torch.dtype,
+    keys: tuple[str, ...] | None = None,
 ) -> AudioBatch:
     if not waveforms:
         raise ValueError("AugmentationPipeline produced an empty waveform list")
@@ -101,7 +104,7 @@ def _collate_on_device(
         length = int(lengths[index].item())
         x[index, :length] = item.to(device=device, dtype=dtype)
         mask[index, :length] = True
-    return AudioBatch(x=x, mask=mask)
+    return AudioBatch(x=x, mask=mask, keys=keys)
 
 
 AudioAugmentor = AugmentationPipeline
