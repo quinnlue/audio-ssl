@@ -463,3 +463,30 @@ def test_best_checkpoint_follows_an_eval_across_a_crash(tmp_path: Path) -> None:
     assert _logged(run_dir, "one") == [2, 4, 6]
     weight = next(iter(best["model_state"].values())).double().sum().item()
     assert _rows(run_dir / "evals" / "one.steps.jsonl")[1]["metrics"]["weight"] == weight
+
+
+def test_a_fingerprint_that_exits_only_kills_its_eval(tmp_path: Path) -> None:
+    plugin = PROBE + """
+@register_eval("bad_fingerprint")
+class BadFingerprint(Eval):
+    def fingerprint(self):
+        print("fingerprint exit", flush=True)
+        os._exit(23)
+
+    def run(self, model, ctx):
+        raise AssertionError("unreachable")
+"""
+    config = _config(
+        tmp_path / "fingerprint", plugin=plugin, max_steps=2,
+        evals=[{"type": "bad_fingerprint", "name": "crash", "every_n_steps": 1}, _probe("ok", 1)],
+    )
+    run_dir = tmp_path / "run"
+    assert _finish(_worker(config, run_dir)) == 3, _log(run_dir)
+    assert _last(run_dir)["optimizer_step"] == 2
+    assert _steps(run_dir, "ok") == [(1, "completed"), (2, "completed")]
+    record = _read(run_dir / "evals" / "crash.json")
+    assert record["state"] == "failed"
+    assert record["fingerprint"] is None
+    assert "exited with code 23" in record["error"]["message"]
+    assert "fingerprint exit" in record["error"]["traceback_tail"]
+    assert "fingerprint exit" not in (run_dir / "stdout.log").read_text()

@@ -21,6 +21,7 @@ from audiotrainer.evals.metrics import normalize_eval_metrics
 from audiotrainer.evals.records import (
     compute_fingerprint,
     error_payload,
+    eval_fingerprint,
     new_record,
     step_folder,
 )
@@ -52,15 +53,15 @@ def _score(request: EvalRequest, job: dict[str, Any], spec: RunSpec, train_confi
     device = torch.device(job["device"])
     run_dir = Path(job["run_dir"])
     seed = derive_seed(train_config.model.runtime.seed, request.name)
-    record = new_record(request, checkpoint, spec)
+    record = new_record(request, checkpoint)
     started = time.monotonic()
     try:
-        if record["fingerprint"] is None:
-            try:
-                record["fingerprint"] = compute_fingerprint(request.eval, spec)  # Shows the error.
-            except NotImplementedError:
-                # A plugin data source used only by an eval never needed one before.
-                print("the eval's data has no fingerprint(), so this result is never reused")
+        try:
+            with isolate_random_state():
+                record["fingerprint"] = compute_fingerprint(request.eval, spec)
+        except NotImplementedError:
+            # A plugin data source used only by an eval never needed one before.
+            print("the eval's data has no fingerprint(), so this result is never reused")
         out_dir = step_folder(run_dir, request.name, checkpoint["optimizer_step"])
         _clear_outputs(out_dir)
         apply_global_runtime(train_config.model.runtime)
@@ -103,6 +104,9 @@ def main(job_path: str) -> None:
         job["spec"], job["run_dir"], source_label="run config", data_must_exist=False
     )
     request, = build_eval_requests([job["eval"]], "eval", records)
+    if job.get("fingerprint_only"):
+        write_json_atomic(Path(job["result"]), {"fingerprint": eval_fingerprint(request.eval, spec)})
+        return
     step = job["checkpoint"]["optimizer_step"]
     print(f"=== {request.name}: step {step}, {datetime.now(UTC):%Y-%m-%d %H:%M:%S} UTC")
     train_config = with_device(spec.train, torch.device(job["device"]))

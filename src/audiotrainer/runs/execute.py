@@ -207,8 +207,7 @@ def _completed_eval_result_exists(run_dir: Path, name: str) -> bool:
 def _eval_results_missing(spec: RunSpec, run_dir: Path) -> bool:
     if not spec.evals:
         return False
-    from audiotrainer.evals.records import stored_record
-    from audiotrainer.evals.runner import checkpoint_meta, resolve_checkpoint
+    from audiotrainer.evals.runner import checkpoint_meta, resolve_checkpoint, stored_record
 
     ckpt = resolve_checkpoint(run_dir, "last")
     try:

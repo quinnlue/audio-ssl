@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import traceback
+from collections.abc import Callable
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -53,14 +54,14 @@ def eval_fingerprint(eval_obj: Any, spec: RunSpec) -> str | None:
         return None
 
 
-def describe(request: EvalRequest, spec: RunSpec) -> dict[str, Any]:
+def describe(request: EvalRequest, fingerprint: str | None = None) -> dict[str, Any]:
     """Everything apart from the checkpoint that decides an eval's result."""
     return {
         "type": getattr(type(request.eval), "type_name", type(request.eval).__name__),
         "params": eval_params(request.eval),
         "weights": request.weights,
         "source": eval_source_record(request.eval),
-        "fingerprint": eval_fingerprint(request.eval, spec),
+        "fingerprint": fingerprint,
     }
 
 
@@ -70,13 +71,13 @@ def result_key(description: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
-def new_record(request: EvalRequest, checkpoint: dict[str, Any], spec: RunSpec) -> dict[str, Any]:
+def new_record(request: EvalRequest, checkpoint: dict[str, Any]) -> dict[str, Any]:
     """The content of ``evals/<name>.json`` for an eval that has no result yet."""
     git = git_state()
     return {
         "schema_version": SCHEMA_VERSION,
         "name": request.name,
-        **describe(request, spec),
+        **describe(request),
         "state": "failed",
         "metrics": {},
         "checkpoint": checkpoint,
@@ -107,7 +108,7 @@ def stored_record(
     run_dir: Path,
     request: EvalRequest,
     checkpoint: dict[str, Any],
-    spec: RunSpec,
+    fingerprint: Callable[[], str | None],
     *,
     reuse_failed: bool = False,
 ) -> dict[str, Any] | None:
@@ -128,7 +129,7 @@ def stored_record(
         return None
     if record.get("params") != eval_params(request.eval):
         return None
-    current = describe(request, spec)
+    current = describe(request)
     source = record.get("source") or {}
     if (
         record.get("type") != current["type"]
@@ -136,9 +137,10 @@ def stored_record(
         or source.get("code", current["source"]["code"]) != current["source"]["code"]
     ):
         return None
-    if "fingerprint" in record and record["fingerprint"] != current["fingerprint"]:
+    value = fingerprint()
+    if "fingerprint" in record and record["fingerprint"] != value:
         return None
-    if current["fingerprint"] is None and record["state"] == "completed":
+    if value is None and record["state"] == "completed":
         return None
     return record
 

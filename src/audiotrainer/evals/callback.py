@@ -16,11 +16,10 @@ from audiotrainer.evals.records import (
     read_step_row,
     result_key,
     step_row,
-    stored_record,
     write_result,
     write_step_row,
 )
-from audiotrainer.evals.runner import checkpoint_meta, score_requests
+from audiotrainer.evals.runner import checkpoint_meta, probe_fingerprint, score_requests, stored_record
 from audiotrainer.main_only import run_on_main
 from audiotrainer.runs.spec import EvalRequest, RunSpec
 from audiotrainer.state import TrainerState
@@ -229,15 +228,18 @@ class InTrainingEvals(Callback):
             )
             if record is None:
                 return None
-            row = {**step_row(record), "result_key": result_key(describe(request, self._spec))}
+            row = {**step_row(record), "result_key": self._result_key(request)}
             write_step_row(self._run_dir, request.name, row)
             return row
         row = read_step_row(self._run_dir, request.name, checkpoint["optimizer_step"])
         if row is None or row.get("state") not in {"completed", "failed"}:
             return None
-        if "result_key" in row and row["result_key"] != result_key(describe(request, self._spec)):
+        if "result_key" in row and row["result_key"] != self._result_key(request):
             return None
         return row
+
+    def _result_key(self, request: EvalRequest) -> str:
+        return result_key(describe(request, probe_fingerprint(request, self._spec)))
 
     def _logged_names(self, step: int) -> set[str]:
         """Evals whose metrics for ``step`` are already in ``metrics.jsonl``."""
