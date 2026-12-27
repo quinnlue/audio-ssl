@@ -20,6 +20,7 @@ from audiotrainer.evals.weights import export_objective, load_checkpoint_payload
 from audiotrainer.hub.download import download_step
 from audiotrainer.hub.format import HubError, build_bundle, json_object, sha256
 from audiotrainer.hub.publish import publish
+from audiotrainer.plugins import PluginRecord, plugin_bundle_layout
 from audiotrainer.runs.spec import load_run_spec, run_identity
 from audiossl.config.run import HubConfig
 from testkit import configs
@@ -126,6 +127,21 @@ def test_objective_safetensors_roundtrip(tmp_path):
     assert payload["objective_state"]._metadata == state._metadata
     assert set(payload["model_state"]) == {"a", "tied"}
     assert payload["optimizer_step"] == 40
+
+
+def test_module_bundle_keeps_package_sources_but_not_installed_dependencies(tmp_path):
+    pkg = tmp_path / "plugin_package"
+    pkg.mkdir()
+    entry = pkg / "evaluation.py"
+    entry.write_text("import dependency_package\nfrom . import helper\n")
+    helper = pkg / "helper.py"
+    helper.write_text("VALUE = 1\n")
+    dependency = tmp_path / "dependency_package"
+    dependency.mkdir()
+    (dependency / "__init__.py").write_text("")
+    record = PluginRecord(path=str(entry), module="plugin_package.evaluation", sha256=sha256(entry))
+    root, main, sources = plugin_bundle_layout(record, module_entry=True)
+    assert (root, main, set(sources)) == (tmp_path, entry, {entry, helper})
 
 
 def test_hub_config_is_operational(tmp_path):

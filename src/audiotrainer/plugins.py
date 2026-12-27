@@ -143,13 +143,17 @@ def _local_sources(
     prefix = "" if package_root is not None else (
         module if path.name == "__init__.py" else module.rpartition(".")[0]
     )
+    package_scope = path.relative_to(root).parts[0] if path.parent != root else None
     # Link target -> the name under ``root`` that reached it. A symlink may point
     # elsewhere, so names are checked unresolved and only contents are resolved.
     visited: dict[Path, Path] = {}
     aliases: set[Path] = set()
 
     def find(name: str) -> None:
-        if name.split(".")[0] in {"audiossl", "audiotrainer"}:
+        first = name.partition(".")[0]
+        if first in {"audiossl", "audiotrainer"} or (
+            package_scope is not None and first != package_scope
+        ):
             return
         if prefix and (name == prefix or name.startswith(prefix + ".")):
             name = name[len(prefix):].lstrip(".")
