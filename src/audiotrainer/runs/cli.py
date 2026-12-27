@@ -69,8 +69,13 @@ def cmd_run(args: argparse.Namespace) -> int:
 def cmd_stop(args: argparse.Namespace) -> int:
     failed = False
     for path in args.run_dirs:
+        folder = path.expanduser()
+        if not ((folder / "status.json").is_file() or (folder / "config.json").is_file()):
+            print(f"{path}: not a run folder (no status.json or config.json)", file=sys.stderr)
+            failed = True
+            continue
         try:
-            request_stop(path.expanduser(), args.reason)
+            request_stop(folder, args.reason)
         except OSError as exc:
             print(f"{path}: cannot write stop_requested.json: {exc}", file=sys.stderr)
             failed = True

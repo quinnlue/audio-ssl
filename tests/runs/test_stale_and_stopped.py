@@ -604,3 +604,22 @@ def test_stopped_after_a_kill_before_the_first_checkpoint_restarts(tmp_path, mon
     assert seen == [0]
     assert _read(run_dir / "attempts" / "0002.json")["resumed_from_optimizer_step"] is None
     assert len((run_dir / "metrics.jsonl").read_text().splitlines()) > 0
+
+
+def test_stop_rejects_folders_that_are_not_runs(tmp_path, capsys):
+    good = tmp_path / "good"
+    pending = tmp_path / "config-only"
+    empty = tmp_path / "empty"
+    missing = tmp_path / "missing"
+    for folder, name in ((good, "status.json"), (pending, "config.json")):
+        folder.mkdir()
+        (folder / name).write_text("{}")
+    empty.mkdir()
+    assert main(["stop", str(empty), str(good), str(missing), str(pending)]) == 1
+    output = capsys.readouterr()
+    assert str(empty) in output.err and str(missing) in output.err
+    assert "not a run folder" in output.err
+    assert str(empty) not in output.out and str(missing) not in output.out
+    assert (good / "stop_requested.json").is_file()
+    assert (pending / "stop_requested.json").is_file()
+    assert list(empty.iterdir()) == [] and not missing.exists()

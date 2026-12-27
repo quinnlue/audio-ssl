@@ -6,7 +6,11 @@ An external monitor can request a stop for one or more existing run folders.
 realssl stop runs/mae-seed0 runs/mae-seed1 --reason "Monitor threshold reached"
 ```
 
-The command atomically writes `stop_requested.json` to each folder. The
+A run folder has a `status.json` or a `config.json`. Any other path is reported
+as an error and left untouched, the other folders are still handled, and the
+command exits nonzero.
+
+The command atomically writes `stop_requested.json` to each run folder. The
 optional reason is copied to `status.json` and shown by `realssl status` after
 the runner reaches `stopped`. The command returns when the request is written.
 Read `status.json` to see when the worker has handled it.
