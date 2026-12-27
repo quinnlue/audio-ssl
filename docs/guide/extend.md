@@ -402,7 +402,7 @@ realssl check forgot.json --smoke none --cpu
 
 <!-- output -->
 ```text
-type='wav_folder' is not registered; available: synthetic
+type='wav_folder' is not registered; available: ...synthetic
 ```
 
 | Message | Fix |

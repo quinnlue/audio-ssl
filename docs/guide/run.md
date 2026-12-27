@@ -132,7 +132,7 @@ ends ([model.md](model.md) shows how to load it).
 | `pending` | Queued, not started | Starts it |
 | `running` | Training | Leaves it alone if a process holds `run.lock`, else resumes |
 | `evaluating` | Training done, evals in progress | Same, but does not train again |
-| `completed` | Training and evals done | Skips it; runs only evals that have no result yet |
+| `completed` | Training and evals done | Skips it; runs only evals without an up-to-date result |
 | `interrupted` | Stopped by Ctrl-C or SIGTERM after saving | Resumes |
 | `failed` | Training raised an error, or its process was killed | Skips it unless `--retry-failed` |
 | `evals_failed` | Training done, an eval failed | Skips it unless `--retry-failed`, which only reruns evals |
@@ -178,9 +178,13 @@ long-mae: interrupted
 long-mae: completed
 ```
 
-A killed process (`kill -9`, out of memory, power cut) saves nothing on the way out. The run
-resumes from the last `last.pt`, which is written after every epoch by default. Set
-`run.checkpoint.save_every_n_steps` when an epoch is long.
+A killed process saves nothing on the way out, so a resume starts from the last `last.pt`,
+which is written after every epoch by default. Set `run.checkpoint.save_every_n_steps` when
+an epoch is long.
+
+- If the machine or the whole queue dies, the next `realssl run` resumes the run.
+- If only the training process is killed (`kill -9`, out of memory), the queue marks the run
+  `failed`. `--retry-failed` resumes it.
 
 If only the `realssl run` process is killed, its training processes keep going. A second
 `realssl run` reports them as `already running` and leaves them alone.
@@ -283,6 +287,6 @@ run folder .../runs/tiny-mae has identity '...', expected '...'
 | `another queue holds .../.queue.lock` | A `realssl run` is already using this `--out` |
 | `check` or `run` hangs at step 0 | The training set has fewer clips than `per_device_batch_size` (times `devices`) while `drop_last` is true. Lower the batch size or set `"drop_last": false` |
 
-Relative paths inside `data`, `evals` and `init_from` are read from the folder you run
-`realssl` in. `plugins` paths are read from the config file's folder. Use absolute paths, or
-run from the config's folder.
+Relative paths inside `data` and `evals` are read from the folder you run `realssl` in, and
+`plugins` paths from the config file's folder. Use absolute paths (also for
+`init_from.checkpoint`), or run from the config's folder.

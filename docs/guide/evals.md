@@ -47,7 +47,8 @@ validation split.
 
 ## Check it
 
-`realssl check` tries each eval on at most 2 batches, so a broken eval fails before training.
+`realssl check` also runs each eval, with `ctx.embed` limited to 2 batches and `ctx.smoke`
+set, so a broken eval fails before the real training.
 
 <!-- run -->
 ```bash

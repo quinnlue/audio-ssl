@@ -104,8 +104,9 @@ Each part picks an implementation with `type`. "Required" lists the fields with 
 | | `branchformer` | `mha`, `cgmlp.linear_units`, `cgmlp.conv_kernel_size`, `merge.method` (`concat`, `learned_ave`, `fixed_ave`) | |
 | | `ebranchformer` | `mha`, `cgmlp.linear_units`, `cgmlp.conv_kernel_size`, `merge` (may be `{}`) | |
 
-`num_layers` defaults to **1**. `final_norm` is false unless you set it (`alt_transformer`
-has its own defaults). `d_model` must divide by `num_heads`.
+`num_layers` defaults to **1** and `final_norm` to false. `d_model` must divide by
+`num_heads`. `alt_transformer` defaults to `"pooling": "cls"`, which needs the `eat`
+embedding; with another embedding set `"pooling": "masked_mean"`.
 
 Positional encodings:
 
@@ -116,8 +117,9 @@ Positional encodings:
 | `learnable`, `sinusoidal`, `none` | |
 | `conv1d` | `kernel_size` |
 
-Clips longer than `max_t` patches fail while running. The transformer-style encoders also
-take `"positional_encoding": {"type": "rope"}` inside `encoder`.
+Clips longer than `max_t` patches fail while running. `transformer`, `conformer`,
+`branchformer` and `ebranchformer` also take `"positional_encoding": {"type": "rope"}` inside
+`encoder`.
 
 `runtime` has `seed` (default 0), `dtype` (`float32`, `bfloat16`, `float16`),
 `deterministic` and `allow_tf32`. `runtime.device` is ignored by `realssl`: the command line
@@ -231,13 +233,14 @@ realssl run continued.json --cpu --out runs
 continued: completed
 ```
 
-A relative checkpoint path is read from the folder you run `realssl` in.
+Use an absolute checkpoint path, or run `realssl` from the config file's folder.
 
 ### Presets and pretrained weights
 
-Four architectures are built in, each with published weights under the same name:
-`dasheng-base`, `eat-base`, `hubert-base-ls960`, `wav2vec2-base`. Do not type their model
-section by hand. This script writes a fine-tuning config around the preset:
+Four architectures are built in: `dasheng-base`, `eat-base`, `hubert-base-ls960`,
+`wav2vec2-base`. The first three have pretrained weights under the same name. The
+`wav2vec2-base` download fails today (`Entry Not Found ... model.safetensors`), so only its
+architecture is usable. Do not type a preset's model section by hand. This script writes a fine-tuning config around the preset:
 
 <!-- file: finetune.py -->
 ```python
@@ -318,6 +321,7 @@ incompatible with model capabilities
 | Message | Fix |
 |---|---|
 | `... is incompatible with model capabilities ...` / `requires model capabilities ...` | Use an encoder, embedding or processor the objective allows (table above) |
+| `Entry Not Found for url: ...wav2vec2-base/...` | Known problem, see above |
 | `checkpoint missing model_state: ...safetensors` | `init_from.checkpoint` needs a `.pt` checkpoint |
 | Missing or unexpected keys, or size mismatch, when loading | `train.model` differs from the source of the weights |
 | `AudioModel.pipeline expected AudioBatch while gradients are enabled` | Call a plain tensor model under `torch.no_grad()` |
