@@ -59,8 +59,11 @@ class HubConfig:
 
     repo_id: str
     private: bool = True
-    #: Limit for one upload during training. ``realssl push`` has none.
+    #: Limit for one upload attempt. An offline ``realssl push`` has none.
     timeout_seconds: float = 300.0
+    max_waiting: int = 2
+    when_behind: Literal["skip", "wait"] = "skip"
+    final_timeout_seconds: float = 1800.0
 
     def validate(self) -> None:
         part = r"[A-Za-z0-9_](?:[A-Za-z0-9._-]{0,94}[A-Za-z0-9_])?"
@@ -74,9 +77,14 @@ class HubConfig:
             raise ValueError(f"hub.repo_id={value!r}; expected 'owner/name' on Hugging Face")
         if type(self.private) is not bool:
             raise TypeError(f"hub.private={self.private!r}; expected true or false")
-        limit = self.timeout_seconds
-        if isinstance(limit, bool) or not isinstance(limit, int | float) or not 0 < limit < math.inf:
-            raise ValueError(f"hub.timeout_seconds={limit!r}; expected a number of seconds above 0")
+        for field_name in ("timeout_seconds", "final_timeout_seconds"):
+            limit = getattr(self, field_name)
+            if type(limit) not in (int, float) or not 0 < limit < math.inf:
+                raise ValueError(f"hub.{field_name}={limit!r}; expected a number of seconds above 0")
+        if type(self.max_waiting) is not int or self.max_waiting < 1:
+            raise ValueError(f"hub.max_waiting={self.max_waiting!r}; expected an integer above 0")
+        if self.when_behind not in ("skip", "wait"):
+            raise ValueError(f'hub.when_behind={self.when_behind!r}; expected "skip" or "wait"')
 
 
 @dataclass(kw_only=True, frozen=True)

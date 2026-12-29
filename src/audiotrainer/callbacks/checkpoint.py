@@ -95,16 +95,16 @@ class Checkpoint(Callback):
         self._last_is_current = False
         self._callback_states_provider: Any = None
         self._scaler_state_provider: Any = None
-        self._upload: Callable[[TrainerState, Path], None] | None = None
+        self._upload: Callable[[TrainerState, Path, bool], None] | None = None
         self._retain_pending: Callable[[list[Path]], set[Path]] | None = None
         self._written: Callable[[int, Path], None] | None = None
 
     def bind_snapshot_upload(
         self,
-        upload: Callable[[TrainerState, Path], None],
+        upload: Callable[[TrainerState, Path, bool], None],
         retain_pending: Callable[[list[Path]], set[Path]],
     ) -> None:
-        """Publish periodic and final snapshots before rotating local files."""
+        """Hand periodic and final snapshots to the publisher on rank 0."""
         self._upload = upload
         self._retain_pending = retain_pending
 
@@ -140,8 +140,7 @@ class Checkpoint(Callback):
     def on_train_end(self, state: TrainerState) -> None:
         if state.optimizer_step != self._last_last_pt_optimizer_step:
             self._write_last(state)
-        if self._upload is not None:
-            self._upload(state, self.save_dir / "last.pt")
+        self.offer_last(state, final=True)
 
     def on_validation_end(self, state: TrainerState) -> None:
         self._last_is_current = False
@@ -190,6 +189,10 @@ class Checkpoint(Callback):
         if not self._last_is_current:
             self._write_last(state)
 
+    def offer_last(self, state: TrainerState, *, final: bool = False) -> None:
+        if is_main() and self._upload is not None:
+            self._upload(state, self.save_dir / "last.pt", final)
+
     def _write_checkpoint(self, state: TrainerState, snapshot_name: str) -> None:
         payload = self._payload(state)
         self._last_last_pt_optimizer_step = state.optimizer_step
@@ -203,9 +206,8 @@ class Checkpoint(Callback):
             _atomic_save(payload, snapshot_path)
             self._record(state, snapshot_path)
             self.emit("checkpoint_written", path=snapshot_path)
-        if self._upload is not None:
-            self._upload(state, snapshot_path)
-        if is_main():
+            if self._upload is not None:
+                self._upload(state, snapshot_path, False)
             self._prune_rotated(snapshot_path.name.split("_", maxsplit=1)[0])
 
     def _maybe_write_best(self, state: TrainerState) -> None:

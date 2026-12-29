@@ -393,6 +393,7 @@ def _matching_copy(
 
 def _run_plugins(
     run: Path, entries: list, scanner: Scanner, snapshot: str | None, step: int,
+    trained_attempt: str | None,
 ) -> tuple[list[str], Sources]:
     """The plugin sources of the attempt that trained the checkpoint.
 
@@ -403,7 +404,11 @@ def _run_plugins(
     attempts = sorted((run / "attempts").glob("[0-9][0-9][0-9][0-9].json"))
     if not attempts:
         raise HubError("plugin records are missing from the run's attempts")
-    if (attempt := _recorded_attempt(run, snapshot, step)) is not None:
+    attempt = (
+        run / "attempts" / f"{trained_attempt}.json" if trained_attempt is not None
+        else _recorded_attempt(run, snapshot, step)
+    )
+    if attempt is not None:
         copy = _attempt_copy(attempt.with_suffix(".plugins"), len(entries))
     else:
         attempt, copy = attempts[-1], _matching_copy(run, attempts, len(entries))
@@ -441,13 +446,14 @@ def _metrics(payload: dict, scanner: Scanner) -> dict:
 
 def build_bundle(
     run: Path, payload: dict, target: Path, snapshot: str | None = None,
+    *, trained_attempt: str | None = None,
 ) -> dict[str, Path]:
     """``snapshot`` is the file name of the checkpoint ``payload`` came from."""
     raw = json_object(run / CONFIG)
     inputs = _inputs(run)
     scanner = Scanner()
     plugins, sources = _run_plugins(
-        run, raw.get("plugins", []), scanner, snapshot, checkpoint_step(payload),
+        run, raw.get("plugins", []), scanner, snapshot, checkpoint_step(payload), trained_attempt,
     )
     _check_sources(sources, scanner)
     config = _portable_config(raw, plugins, scanner, CONFIG)
