@@ -244,7 +244,8 @@ def test_failed_upload_retains_snapshot_push_repairs_partial_step(tmp_path, fake
     assert json_object(run / "status.json")["state"] == "completed"
     ledger = json_object(run / "hub.json")["steps"]
     assert ledger["step_00000001"]["state"] == "failed"
-    assert ledger["step_00000001"]["attempts"] == 1
+    # A slow run can reach the 30s retry; the snapshot must still be kept.
+    assert ledger["step_00000001"]["attempts"] >= 1
     assert (run / "checkpoints" / "step_00000001.pt").is_file()
     assert ledger["step_00000002"]["state"] == "completed"
     fail.unlink()
@@ -397,17 +398,32 @@ def test_sigterm_cancels_upload_and_keeps_checkpoint(tmp_path, fake):
     config = _run_config(tmp_path / "config.json")
     (fake.root / "block-step_00000001").touch()
     run = tmp_path / "run"
-    cmd = [sys.executable, "-m", "audiotrainer.runs.worker", str(config), str(run), "--device", "cpu"]
-    with subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+    reached, release = tmp_path / "reached", tmp_path / "release"
+    env = {
+        **os.environ,
+        "RENDEZVOUS_MARKER": str(reached),
+        "RENDEZVOUS_RELEASE": str(release),
+        "RENDEZVOUS_STEP": "1",
+        "RENDEZVOUS_TIMEOUT": "120",
+    }
+    cmd = [
+        sys.executable, "-m", "tests.runs.signal_worker",
+        str(config), str(run), "--device", "cpu",
+    ]
+    with subprocess.Popen(
+        cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+    ) as process:
         try:
-            deadline = time.monotonic() + 40
-            while not (fake.root / "uploading").exists():
+            deadline = time.monotonic() + 120
+            while not reached.exists() or not (fake.root / "uploading").exists():
                 assert process.poll() is None
                 assert time.monotonic() < deadline
                 time.sleep(0.05)
             process.send_signal(signal.SIGTERM)
-            assert process.wait(timeout=8) == 4
+            release.touch()
+            assert process.wait(timeout=20) == 4
         finally:
+            release.touch()
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=5)
