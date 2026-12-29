@@ -40,12 +40,21 @@ def rank_device(requested: str | torch.device) -> torch.device:
     return torch.device("cuda", local_rank)
 
 
-def init_rank_process_group(device: torch.device) -> None:
-    """Initialize the rank process group with a 60-minute collective timeout."""
+def collective_timeout(minutes: float | None = None) -> timedelta:
+    """Process-group timeout. ``minutes`` defaults to the historical 60."""
+    if minutes is None:
+        return PROCESS_GROUP_TIMEOUT
+    return timedelta(minutes=float(minutes))
+
+
+def init_rank_process_group(
+    device: torch.device, *, timeout: timedelta | None = None,
+) -> None:
+    """Initialize the rank process group with the configured collective timeout."""
     if dist.is_initialized():
         return
     backend = "nccl" if device.type == "cuda" else "gloo"
-    dist.init_process_group(backend=backend, timeout=PROCESS_GROUP_TIMEOUT)
+    dist.init_process_group(backend=backend, timeout=timeout or PROCESS_GROUP_TIMEOUT)
 
 
 def destroy_rank_process_group() -> None:

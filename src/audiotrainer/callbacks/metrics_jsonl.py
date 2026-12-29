@@ -38,6 +38,7 @@ class MetricsJsonlLogger(Callback):
             "epoch": state.epoch,
             "global_step": state.global_step,
             "optimizer_step": state.optimizer_step,
+            "train/skipped_steps": int(state.skipped_optimizer_steps),
             **state.last_metrics,
             **{f"val/{k.removeprefix('val/')}" : v for k, v in state.last_val_metrics.items()},
         }

@@ -36,6 +36,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     run_dir = args.run_dir.expanduser().resolve()
+    from audiotrainer.runs.activity import bind_run_dir, register_stack_dump
+
+    bind_run_dir(run_dir)
+    register_stack_dump(run_dir)
     try:
         spec = load_run_spec(args.config)
     except RunSpecValidationError as exc:
