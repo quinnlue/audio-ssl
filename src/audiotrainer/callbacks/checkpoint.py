@@ -169,15 +169,18 @@ class Checkpoint(Callback):
         )
 
     def _write_last(self, state: TrainerState) -> None:
-        payload = self._payload(state)
-        self._last_last_pt_optimizer_step = state.optimizer_step
-        self._last_is_current = True
-        if not is_main():
-            return
-        last_path = self.save_dir / "last.pt"
-        _atomic_save(payload, last_path)
-        self._record(state, last_path)
-        self.emit("checkpoint_written", path=last_path)
+        from audiotrainer.runs.activity import holding
+
+        with holding("save"):
+            payload = self._payload(state)
+            self._last_last_pt_optimizer_step = state.optimizer_step
+            self._last_is_current = True
+            if not is_main():
+                return
+            last_path = self.save_dir / "last.pt"
+            _atomic_save(payload, last_path)
+            self._record(state, last_path)
+            self.emit("checkpoint_written", path=last_path)
 
     def _record(self, state: TrainerState, path: Path) -> None:
         if self._written is not None:
@@ -198,18 +201,21 @@ class Checkpoint(Callback):
             self._upload(state, self.save_dir / "last.pt", final)
 
     def _write_checkpoint(self, state: TrainerState, snapshot_name: str) -> None:
-        payload = self._payload(state)
-        self._last_last_pt_optimizer_step = state.optimizer_step
-        self._last_is_current = True
-        snapshot_path = self.save_dir / snapshot_name
-        if is_main():
-            last_path = self.save_dir / "last.pt"
-            _atomic_save(payload, last_path)
-            self._record(state, last_path)
-            self.emit("checkpoint_written", path=last_path)
-            _atomic_save(payload, snapshot_path)
-            self._record(state, snapshot_path)
-            self.emit("checkpoint_written", path=snapshot_path)
+        from audiotrainer.runs.activity import holding
+
+        with holding("save"):
+            payload = self._payload(state)
+            self._last_last_pt_optimizer_step = state.optimizer_step
+            self._last_is_current = True
+            snapshot_path = self.save_dir / snapshot_name
+            if is_main():
+                last_path = self.save_dir / "last.pt"
+                _atomic_save(payload, last_path)
+                self._record(state, last_path)
+                self.emit("checkpoint_written", path=last_path)
+                _atomic_save(payload, snapshot_path)
+                self._record(state, snapshot_path)
+                self.emit("checkpoint_written", path=snapshot_path)
         if self._upload is not None and (is_main() or self._upload_barrier):
             self._upload(state, snapshot_path, False)
         if is_main():
@@ -220,14 +226,17 @@ class Checkpoint(Callback):
         if metric is None:
             return
         if self._is_better(metric, state.best_metric):
+            from audiotrainer.runs.activity import holding
+
             state.best_metric = metric
             state.best_optimizer_step = state.optimizer_step
-            payload = self._payload(state)
-            if not is_main():
-                return
-            best_path = self.save_dir / "best.pt"
-            _atomic_save(payload, best_path)
-            self.emit("checkpoint_written", path=best_path)
+            with holding("save"):
+                payload = self._payload(state)
+                if not is_main():
+                    return
+                best_path = self.save_dir / "best.pt"
+                _atomic_save(payload, best_path)
+                self.emit("checkpoint_written", path=best_path)
 
     def _prune_rotated(self, prefix: str) -> None:
         snapshots = sorted(self.save_dir.glob(f"{prefix}_*.pt"))

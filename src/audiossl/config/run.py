@@ -24,6 +24,9 @@ class LoaderConfig:
     pin_memory: bool = False
     prefetch_factor: int | None = None
     persistent_workers: bool = False
+    #: Seconds a data worker may take to answer. 0 waits forever, as before.
+    #: Used only when ``num_workers`` is above 0.
+    timeout_seconds: float = 0.0
 
 
 @dataclass(kw_only=True, frozen=True)
@@ -108,6 +111,8 @@ class RunConfig:
     require_clean_git: bool = False
     provenance_mismatch: Literal["warn", "raise"] = "warn"
     hub: HubConfig | None = None
+    #: How long a rank waits in a collective for the others. Default matches today.
+    collective_timeout_minutes: float = 60.0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "loggers", tuple(self.loggers))

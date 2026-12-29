@@ -98,6 +98,7 @@ class ObjectiveLossEvaluator:
             iterator = self.loader
             if self.max_batches is not None:
                 iterator = islice(self.loader, self.max_batches)
+            total = _loader_total(self.loader, self.max_batches)
             with torch.random.fork_rng(
                 devices=list(range(torch.cuda.device_count()))
                 if torch.cuda.is_available()
@@ -106,12 +107,17 @@ class ObjectiveLossEvaluator:
                 torch.manual_seed(seed)
                 with override_objective_generators(self.objective, seed=seed):
                     with torch.no_grad():
-                        for batch in iterator:
-                            batch = self._move_batch(batch, model)
-                            with self._autocast_ctx(model):
-                                output = self.objective(batch)
-                            total_loss += float(output.loss.detach().item())
-                            num_batches += 1
+                        try:
+                            for batch in iterator:
+                                batch = self._move_batch(batch, model)
+                                with self._autocast_ctx(model):
+                                    output = self.objective(batch)
+                                total_loss += float(output.loss.detach().item())
+                                num_batches += 1
+                                _report_validate(num_batches, total)
+                        except RuntimeError as exc:
+                            _raise_loader_timeout(exc, state)
+                            raise
         finally:
             self.objective.train(was_training)
 
@@ -140,6 +146,31 @@ class ObjectiveLossEvaluator:
                 f"got {type(batch).__name__}"
             )
         return batch.to(model.applied_runtime.device, non_blocking=True)
+
+
+def _loader_total(loader: DataLoader, max_batches: int | None) -> int | None:
+    try:
+        total = len(loader)
+    except TypeError:
+        return max_batches
+    if max_batches is not None:
+        return min(total, max_batches)
+    return total
+
+
+def _report_validate(done: int, total: int | None) -> None:
+    from audiotrainer.runs.activity import report
+
+    report("validate", done=done, total=total)
+
+
+def _raise_loader_timeout(exc: RuntimeError, state: TrainerState) -> None:
+    from audiotrainer.runs.activity import loader_timeout_error
+
+    loader = state.run_config.loader
+    mapped = loader_timeout_error(exc, loader.timeout_seconds, loader.num_workers)
+    if mapped is not None:
+        raise mapped from exc
 
 
 __all__ = ["ObjectiveLossEvaluator"]

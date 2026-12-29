@@ -35,6 +35,41 @@ logger = logging.getLogger(__name__)
 def _worker_init_fn(worker_id: int) -> None:
     worker_seed = torch.initial_seed() % 2**31
     torch.manual_seed(worker_seed + worker_id)
+    _register_data_worker(worker_id)
+
+
+def _register_data_worker(worker_id: int) -> None:
+    try:
+        from audiotrainer.runs.processes import register_data_worker
+
+        register_data_worker(worker_id)
+    except Exception:
+        return
+
+
+def _prepare_loader(loader: DataLoader, config) -> DataLoader:
+    """Apply worker timeout, process identity, and stack dumps without changing samples."""
+
+    workers = int(getattr(loader, "num_workers", 0) or 0)
+    if workers <= 0:
+        return loader
+    timeout = float(getattr(config, "timeout_seconds", 0) or 0)
+    if timeout:
+        loader.timeout = timeout
+    previous = loader.worker_init_fn
+
+    def _init(worker_id: int, previous=previous) -> None:
+        from audiotrainer.runs.activity import prepare_data_worker
+
+        prepare_data_worker()
+        if previous is None:
+            _worker_init_fn(worker_id)
+            return
+        previous(worker_id)
+        _register_data_worker(worker_id)
+
+    loader.worker_init_fn = _init
+    return loader
 
 
 def _rank_component_seed(seed: int, component: str) -> int:
@@ -131,8 +166,7 @@ def build_trainer_components(
         run_config.loader,
         generator=train_gen,
     )
-    if getattr(train_loader, "num_workers", 0) and train_loader.worker_init_fn is None:
-        train_loader.worker_init_fn = _worker_init_fn
+    train_loader = _prepare_loader(train_loader, run_config.loader)
 
     user_callbacks = list(callbacks)
     if run_config.evaluation is not None:
@@ -146,6 +180,7 @@ def build_trainer_components(
             raise ValueError(
                 "RunConfig.evaluation is set but DataModule.make_val_loader returned None"
             )
+        val_loader = _prepare_loader(val_loader, run_config.loader)
         mp = train_config.trainer.mixed_precision
         eval_kwargs = {
             "use_autocast": mp is not None,

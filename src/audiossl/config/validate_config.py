@@ -2308,6 +2308,12 @@ def _validate_loader(config: LoaderConfig) -> None:
                 "num_workers": config.num_workers,
             },
         )
+    _require_number("LoaderConfig.timeout_seconds", config.timeout_seconds, minimum=0)
+    if config.timeout_seconds and config.num_workers == 0:
+        warnings.warn(
+            "LoaderConfig.timeout_seconds is only used when num_workers > 0",
+            stacklevel=2,
+        )
 
 
 def _validate_logger(config: LoggerConfig) -> None:
@@ -2378,6 +2384,12 @@ def _validate_run(config: RunConfig) -> None:
             "RunConfig.provenance_mismatch must be one of {'warn', 'raise'}, "
             f"got {config.provenance_mismatch!r}"
         )
+    _require_number(
+        "RunConfig.collective_timeout_minutes",
+        config.collective_timeout_minutes,
+        minimum=0,
+        exclusive_minimum=True,
+    )
 
 
 def _validate_trainer(config: TrainerConfig) -> None:

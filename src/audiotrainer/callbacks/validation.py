@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import Any, ClassVar
 
-from audiossl.distributed import broadcast_object, is_main
+from audiossl.distributed import broadcast_object, is_main, world_size
+
+from audiotrainer.main_only import run_on_main
 
 from ..evaluation import Evaluator
 from ..evals.rng import isolate_random_state
@@ -59,9 +61,14 @@ class ValidationCallback(Callback):
         self._run_validation(state)
 
     def _run_validation(self, state: TrainerState) -> None:
+        from audiotrainer.runs.activity import report
+
         self.emit("validation_start")
-        payload: dict[str, Any]
-        if is_main():
+        total = _validation_batches(self.evaluator)
+        report("validate", done=0, total=total)
+
+        def evaluate_main(_stop=None) -> dict[str, Any]:
+            del _stop
             try:
                 with isolate_random_state():
                     metrics = self.evaluator.evaluate(state.model, state)
@@ -69,17 +76,27 @@ class ValidationCallback(Callback):
                     key if key.startswith("val/") else f"val/{key}": float(value)
                     for key, value in metrics.items()
                 }
-                payload = {"ok": True, "metrics": produced}
+                return {"ok": True, "metrics": produced}
             except Exception as exc:  # noqa: BLE001 — broadcast so other ranks fail too
-                payload = {
+                return {
                     "ok": False,
                     "error_type": type(exc).__name__,
                     "error_message": str(exc),
                 }
+
+        directory = state.run_config.run_dir
+        if world_size() > 1 and directory:
+            # Long validation must not sit inside a collective: other ranks poll.
+            try:
+                payload = run_on_main(evaluate_main, directory=directory)
+            except RuntimeError as exc:
+                report("train")
+                raise RuntimeError(f"Validation failed on rank 0: {exc}") from exc
         else:
-            payload = {"ok": True, "metrics": {}}
-        payload = broadcast_object(payload)
+            payload = evaluate_main() if is_main() else {"ok": True, "metrics": {}}
+            payload = broadcast_object(payload)
         if not payload.get("ok", False):
+            report("train")
             raise RuntimeError(
                 "Validation failed on rank 0: "
                 f"{payload.get('error_type')}: {payload.get('error_message')}"
@@ -91,6 +108,21 @@ class ValidationCallback(Callback):
         state.last_val_metrics = merged
         self._last_val_step = state.optimizer_step
         self.emit("validation_end")
+        report("train")
+
+
+def _validation_batches(evaluator: Evaluator) -> int | None:
+    loader = getattr(evaluator, "loader", None)
+    if loader is None:
+        return None
+    try:
+        total = len(loader)
+    except TypeError:
+        return None
+    limit = getattr(evaluator, "max_batches", None)
+    if isinstance(limit, int) and limit > 0:
+        return min(total, limit)
+    return total
 
     def state_dict(self) -> dict[str, Any]:
         return {"last_val_step": self._last_val_step}

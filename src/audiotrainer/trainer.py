@@ -1001,7 +1001,24 @@ class Trainer:
             batch_start = skip + 1
             skip = 0
         self._skip_window_remaining = 0
-        for batch_index, batch in enumerate(self.train_loader, start=batch_start):
+        from audiotrainer.runs.activity import loader_timeout_error, report
+
+        report("train")
+        try:
+            self._train_epoch_batches(
+                enumerate(self.train_loader, start=batch_start), skip, n_batches,
+            )
+        except RuntimeError as exc:
+            mapped = loader_timeout_error(
+                exc, self.run_config.loader.timeout_seconds, self.run_config.loader.num_workers,
+            )
+            raise mapped if mapped is not None else exc
+
+        self._resume_batch_index = 0
+        self._skip_window_remaining = 0
+
+    def _train_epoch_batches(self, batches, skip: int, n_batches: int | None) -> None:
+        for batch_index, batch in batches:
             if skip > 0:
                 skip -= 1
                 continue
@@ -1042,9 +1059,6 @@ class Trainer:
             self._call_callbacks("on_train_batch_end", batch=batch, output=output)
             if self._stop:
                 break
-
-        self._resume_batch_index = 0
-        self._skip_window_remaining = 0
 
     def _drop_accumulation_window(self, batch_index: int, n_batches: int | None) -> None:
         """Discard the current accumulation window after a skipped microbatch.
