@@ -13,7 +13,22 @@ weights for a step that is already published.
 |---|---|---|
 | `repo_id` | required | `owner/name` of a model repository |
 | `private` | `true` | `false` allows a public repository |
-| `timeout_seconds` | `300` | Limit for the upload of one checkpoint during training |
+| `timeout_seconds` | `300` | Limit for one upload attempt |
+| `max_waiting` | `2` | Number of snapshots allowed to wait behind an active upload |
+| `when_behind` | `"skip"` | Drop the oldest waiting snapshot. Set `"wait"` to pause training until there is room |
+| `final_timeout_seconds` | `1800` | How long the run waits for uploads after writing the training result |
+
+Rank 0 hands checkpoints to a CPU publisher. It uploads the final checkpoint
+first when one is waiting, then takes the newest waiting snapshot. By default
+training continues while the publisher runs. A retryable failure waits 30
+seconds, then 2 minutes, then 10 minutes between attempts. In the default mode
+a newer checkpoint can replace a failed one. Permission and visibility refusals
+need a settings change or an explicit `push`.
+
+The uploader hard-links checkpoints into `uploads/` so it can read the saved
+file after rotation. On a filesystem without hard links it pins the snapshot
+in the checkpoint directory during the upload. Disk use includes snapshots held
+for upload and the files being prepared for the current commit.
 
 ## What may be uploaded
 
@@ -146,17 +161,22 @@ The Hub step contains `weights.safetensors` with the objective tensors,
 file hashes, code hashes, the data fingerprint, the training Git commit, and
 available checkpoint metrics. The files appear together in one commit.
 
-The local run records upload attempts in `hub.json`. The eval writes its usual
+The local run records upload attempts and any dropped steps in `hub.json`. Resuming a stopped run publishes checkpoints that are still on disk. If
+the final wait expires, training can still end as `completed`. The log lists
+unpublished steps and gives the `realssl push` command. If the machine is
+lost, only checkpoints already published or copied elsewhere survive.
+
+The eval writes its usual
 `evals/probe.json` under
 `scratch/owner/checkpoint-example/<commit>/step_00000004/`.
 
 ## Common errors
 
-- **An upload fails.** The runner tries twice within `timeout_seconds`, prints the `push` command and continues training. Local
-  rotation keeps the newest two unpublished snapshots outside `keep_last_n` for
-  each of the step and epoch schedules. `last.pt` also stays on disk. `push` has
-  no time limit, prints the step it is uploading and can be interrupted. It uses
-  the plugin sources copied when the attempt that trained the step started.
+- **An upload fails or falls behind.** Read `steps` and `skipped` in `hub.json`.
+  Use `realssl push` to publish checkpoints that still exist on disk, including
+  `last.pt`. During training the command passes the request to the uploader.
+  After training an explicit push has no time limit and can be interrupted.
+  It uses the plugin sources copied when the attempt that trained the step started.
 - **The repository is public or its visibility is unknown.** Check the repository
   and your permission to access it. Uploads to public repositories require an
   explicit opt-in in `config.json`.

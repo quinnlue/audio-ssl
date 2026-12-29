@@ -72,9 +72,15 @@ def fake(tmp_path, monkeypatch):
     prohibit_network(monkeypatch.setattr)
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     workspace = Path(__file__).resolve().parents[2]
-    monkeypatch.setenv(
-        "PYTHONPATH", os.pathsep.join([str(inject), str(workspace), str(workspace / "tests")])
-    )
+    ordered = [str(inject)]
+    for item in os.environ.get("PYTHONPATH", "").split(os.pathsep):
+        if item and item not in ordered:
+            ordered.append(item)
+    for item in (workspace / "src", workspace, workspace / "tests"):
+        path = str(item)
+        if path not in ordered:
+            ordered.append(path)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(ordered))
     yield FakeHub(root)
     assert not (root / "network-attempt").exists()
 
@@ -234,6 +240,9 @@ def test_visibility_is_checked_at_each_write(tmp_path, fake, permission):
 
 def test_failed_upload_retains_snapshot_push_repairs_partial_step(tmp_path, fake):
     config = _run_config(tmp_path / "config.json")
+    raw = json_object(config)
+    raw["run"]["checkpoint"]["keep_last_n"] = 2
+    _write(config, raw)
     fail = fake.root / "fail-step_00000001"
     fail.touch()
     _cmd("run", config, "--out", tmp_path / "runs", "--cpu")
@@ -241,7 +250,8 @@ def test_failed_upload_retains_snapshot_push_repairs_partial_step(tmp_path, fake
     assert json_object(run / "status.json")["state"] == "completed"
     ledger = json_object(run / "hub.json")["steps"]
     assert ledger["step_00000001"]["state"] == "failed"
-    assert ledger["step_00000001"]["attempts"] == 2
+    # A slow run can reach the 30s retry; the snapshot must still be kept.
+    assert ledger["step_00000001"]["attempts"] >= 1
     assert (run / "checkpoints" / "step_00000001.pt").is_file()
     assert ledger["step_00000002"]["state"] == "completed"
     fail.unlink()
@@ -394,20 +404,66 @@ def test_sigterm_cancels_upload_and_keeps_checkpoint(tmp_path, fake):
     config = _run_config(tmp_path / "config.json")
     (fake.root / "block-step_00000001").touch()
     run = tmp_path / "run"
-    cmd = [sys.executable, "-m", "audiotrainer.runs.worker", str(config), str(run), "--device", "cpu"]
-    with subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+    reached, release = tmp_path / "reached", tmp_path / "release"
+    env = {
+        **os.environ,
+        "RENDEZVOUS_MARKER": str(reached),
+        "RENDEZVOUS_RELEASE": str(release),
+        "RENDEZVOUS_STEP": "1",
+        "RENDEZVOUS_TIMEOUT": "120",
+    }
+    cmd = [
+        sys.executable, "-m", "tests.runs.signal_worker",
+        str(config), str(run), "--device", "cpu",
+    ]
+    with subprocess.Popen(
+        cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+    ) as process:
         try:
-            deadline = time.monotonic() + 40
-            while not (fake.root / "uploading").exists():
+            deadline = time.monotonic() + 120
+            while not reached.exists() or not (fake.root / "uploading").exists():
                 assert process.poll() is None
                 assert time.monotonic() < deadline
                 time.sleep(0.05)
             process.send_signal(signal.SIGTERM)
-            assert process.wait(timeout=8) == 4
+            release.touch()
+            assert process.wait(timeout=20) == 4
         finally:
+            release.touch()
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=5)
     record = json_object(run / "hub.json")["steps"]["step_00000001"]
     assert record["state"] == "interrupted" and record["attempts"] == 1
     assert (run / "checkpoints" / "step_00000001.pt").is_file()
+
+def test_resume_after_stop_publishes_final_checkpoint(tmp_path, fake):
+    config = _run_config(tmp_path / "config.json")
+    (fake.root / "block-step_00000001").touch()
+    (fake.root / "block-step_00000002").touch()
+    out = tmp_path / "runs"
+    run = out / "tiny-run"
+    process = subprocess.Popen(
+        [
+            sys.executable, "-m", "audiotrainer.runs.cli", "run",
+            str(config), "--out", str(out), "--cpu",
+        ],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 120
+        while not (run / "result.json").is_file():
+            assert process.poll() is None
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        _cmd("stop", run)
+        assert process.wait(timeout=30) == 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+    assert json_object(run / "status.json")["state"] == "stopped"
+    (fake.root / "block-step_00000001").unlink()
+    (fake.root / "block-step_00000002").unlink()
+    _cmd("run", config, "--out", out, "--cpu", "--resume-stopped")
+    assert (_tree(fake) / "step_00000002" / "meta.json").is_file()

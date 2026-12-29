@@ -21,10 +21,11 @@ import torch
 from audiossl.config.run import HubConfig
 from audiotrainer.evals.weights import export_objective
 from audiotrainer.hub.download import download_step
-from audiotrainer.hub import uploads
+from audiotrainer.hub import publisher as publisher_module
 from audiotrainer.hub.format import HubError, build_bundle, json_object, sha256, snapshot_plugins
 from audiotrainer.hub.publish import publish
-from audiotrainer.hub.uploads import HubUploads
+from audiotrainer.hub.publisher import Publisher
+from audiotrainer.hub.queue import UploadQueue
 from audiotrainer.plugins import PluginRecord
 from tests.runs.test_hub import (
     REPO,
@@ -150,14 +151,13 @@ def test_exported_weights_have_the_same_bytes_every_time(tmp_path):
     assert len(digests) == 1
 
 
-def test_ledger_of_an_earlier_process_does_not_hide_changed_weights(tmp_path, fake, monkeypatch):
+def test_ledger_of_an_earlier_process_does_not_hide_changed_weights(tmp_path, fake):
     run = _plain_run(tmp_path / "run", run={"hub": {"repo_id": REPO}})
-    cfg = HubConfig(repo_id=REPO)
     path = _checkpoint(run / "checkpoints" / "step_00000002.pt", 1.0)
-    assert HubUploads(run, cfg).upload(path, 2, lambda: False) == (True, False)
+    _cmd("push", run)
     _checkpoint(path, 2.0)
-    assert HubUploads(run, cfg).upload(path, 2, lambda: False) == (False, False)
-    assert json_object(run / "hub.json")["steps"][STEP]["state"] == "failed"
+    _cmd("push", run, code=1)
+    assert json_object(run / "hub.json")["steps"][STEP]["state"] == "refused"
 
 
 # 3. Ordinary code is accepted; home paths, names and credentials are not.
@@ -367,20 +367,16 @@ def test_push_uses_the_plugin_sources_of_the_attempt(tmp_path, fake):
     "not json", "[]", '{"repo_id": "%s"}' % REPO,
     '{"repo_id": "%s", "steps": [], "snapshots": {}}' % REPO,
     '{"repo_id": "%s", "steps": {"step_00000002": {}}, "snapshots": {"a.pt": []}}' % REPO,
-    b"\xff\xfe", None,
+    b"\xff\xfe",
 ])
 def test_damaged_ledger_counts_as_empty(tmp_path, fake, ledger):
-    run = _plain_run(tmp_path / "run")
-    if ledger is None:
-        (run / "hub.json").mkdir()
-    elif isinstance(ledger, bytes):
+    run = _plain_run(tmp_path / "run", run={"hub": {"repo_id": REPO}})
+    if isinstance(ledger, bytes):
         (run / "hub.json").write_bytes(ledger)
     else:
         (run / "hub.json").write_text(ledger)
-    manager = HubUploads(run, HubConfig(repo_id=REPO))
-    path = _checkpoint(run / "checkpoints" / "step_00000002.pt")
-    assert manager.retain_pending([path]) == {path}
-    assert manager.upload(path, 2, lambda: False) == (True, False)
+    _checkpoint(run / "checkpoints" / "step_00000002.pt")
+    _cmd("push", run)
     assert (_tree(fake) / STEP / "meta.json").is_file()
 
 
@@ -394,6 +390,17 @@ def test_incomplete_ledger_does_not_end_training(tmp_path, fake):
     assert {row["state"] for row in steps.values()} == {"completed"}
 
 
+def test_unwritable_ledger_does_not_end_training(tmp_path, fake):
+    config = _run_config(tmp_path / "config.json")
+    run = tmp_path / "runs" / "tiny-run"
+    (run / "hub.json").mkdir(parents=True)
+    _cmd("run", config, "--out", tmp_path / "runs", "--cpu")
+    assert json_object(run / "result.json")["state"] == "completed"
+    assert (run / "checkpoints" / "last.pt").is_file()
+    assert f"realssl push {run}" in (run / "stdout.log").read_text()
+    assert not _calls(fake)
+
+
 @pytest.mark.parametrize("error", [KeyError, OSError])
 def test_unknown_user_name_is_left_out(tmp_path, monkeypatch, error):
     def getuser():
@@ -403,7 +410,7 @@ def test_unknown_user_name_is_left_out(tmp_path, monkeypatch, error):
     _bundle(tmp_path, _plugin_run(tmp_path, "VALUE = 1\n"))
 
 
-# 5. Uploads during training have a time limit and one attempt after it; push has none.
+# 5. Upload attempts and the final wait have time limits. Offline push has none.
 
 
 @pytest.mark.parametrize("value", [0, -1, "60", True])
@@ -415,47 +422,87 @@ def test_hub_timeout_must_be_a_positive_number(tmp_path, value):
     assert "hub.timeout_seconds" in _cmd("show", config, code=2).stderr
 
 
-def test_timed_out_upload_is_not_retried_and_push_has_no_limit(tmp_path, fake):
-    config = _run_config(tmp_path / "config.json")
+def test_final_upload_stops_within_its_budget_and_offline_push_has_no_limit(tmp_path, fake):
+    config = _run_config(tmp_path / "config.json", max_steps=1)
     raw = json_object(config)
     assert json.loads(_cmd("show", config).stdout)["run"]["hub"]["timeout_seconds"] == 300
-    raw["run"]["hub"]["timeout_seconds"] = 8
+    raw["run"]["hub"].update(timeout_seconds=5, final_timeout_seconds=10)
     _write(config, raw)
-    blocks = [fake.root / f"block-step_0000000{step}" for step in (1, 2)]
-    for block in blocks:
-        block.touch()
+    block = fake.root / "block-step_00000001"
+    block.touch()
     _cmd("run", config, "--out", tmp_path / "runs", "--cpu")
     run = tmp_path / "runs" / "tiny-run"
     steps = json_object(run / "hub.json")["steps"]
-    assert [(row["state"], row["attempts"]) for _, row in sorted(steps.items())] == [
-        ("failed", 1), ("failed", 1),
-    ]
+    assert [(row["state"], row["attempts"]) for row in steps.values()] == [("failed", 1)]
     log = (run / "stdout.log").read_text()
     lines = [line for line in log.splitlines() if f"realssl push {run}" in line]
-    assert len(lines) == 2 and "8 seconds" in lines[0], log
+    assert any("5 seconds" in line for line in lines), log
+    assert any("unpublished steps: step_00000001" in line for line in lines), log
 
     # The fake upload now takes longer than the limit that training has.
     raw = json_object(run / "config.json")
     raw["run"]["hub"]["timeout_seconds"] = 0.05
     _write(run / "config.json", raw)
-    timer = threading.Timer(6, lambda: [block.unlink() for block in blocks])
+    timer = threading.Timer(6, block.unlink)
     timer.start()
     try:
         output = _cmd("push", run).stdout
     finally:
         timer.join()
-    assert "uploading step_00000001" in output and "uploading step_00000002" in output
+    assert "uploading step_00000001" in output
 
 
-def test_a_failed_step_is_not_tried_again_through_another_file(tmp_path, fake):
+def test_a_save_at_the_same_step_preserves_the_retry_schedule(tmp_path, monkeypatch):
     run = _plain_run(tmp_path / "run")
-    manager = HubUploads(run, HubConfig(repo_id=REPO))
-    (fake.root / f"fail-{STEP}").touch()
+    queue = UploadQueue(run, HubConfig(repo_id=REPO))
     first = _checkpoint(run / "checkpoints" / "step_00000002.pt")
     last = _checkpoint(run / "checkpoints" / "last.pt")
-    assert manager.upload(first, 2, lambda: False) == (False, False)
-    assert manager.upload(last, 2, lambda: False) == (False, False)
-    assert json_object(run / "hub.json")["steps"][STEP]["attempts"] == 2
+    clock = [1000.0]
+    monkeypatch.setattr("audiotrainer.hub.queue.time.time", lambda: clock[0])
+    token, _ = queue.put(first, 2, 1)
+    for attempts, delay in enumerate((30, 120, 600, 600), 1):
+        job = queue.take(background=True)
+        assert job["id"] == token
+        queue.outcome(job, "failed", "simulated network error")
+        assert queue.put(last, 2, 1, final=True)[0] == token
+        assert queue.read()["steps"][STEP]["attempts"] == attempts
+        clock[0] += delay - 1
+        assert queue.take(background=True) is None
+        clock[0] += 1
+    queue.outcome(queue.take(background=True), "completed", None)
+    assert queue.read()["last_ok"]["step"] == STEP
+
+
+def test_filesystem_without_hard_links_pins_active_snapshot(tmp_path, monkeypatch):
+    run = _plain_run(tmp_path / "run")
+    queue = UploadQueue(run, HubConfig(repo_id=REPO))
+    path = _checkpoint(run / "checkpoints" / "step_00000002.pt")
+
+    def no_links(*args):
+        raise OSError("hard links are unavailable")
+
+    monkeypatch.setattr("audiotrainer.hub.queue.os.link", no_links)
+    queue.put(path, 2, 1)
+    job = queue.take(background=True)
+    assert job["spool"] is None
+    assert queue.pin_paths([path]) == {path}
+    queue.outcome(job, "completed", None)
+    assert queue.pin_paths([path]) == set()
+
+
+def test_public_repository_refusal_requires_explicit_retry(tmp_path, fake):
+    fake.create(REPO, private=False)
+    cfg = _run_config(tmp_path / "config.json")
+    _cmd("run", cfg, "--out", tmp_path / "runs", "--cpu")
+    run = tmp_path / "runs" / "tiny-run"
+    assert json_object(run / "result.json")["state"] == "completed"
+    steps = json_object(run / "hub.json")["steps"]
+    assert steps[STEP]["state"] == "refused"
+    assert sum(step["attempts"] for step in steps.values()) == 1
+    assert not any(row[0] == "publish" for row in _calls(fake))
+    (fake._repo(REPO) / "private").write_text("true")
+    _cmd("push", run)
+    assert (_tree(fake) / STEP / "meta.json").is_file()
 
 
 # 6. The run folder follows the run's current Hub settings.
@@ -526,19 +573,28 @@ def test_a_step_is_published_with_the_code_of_the_attempt_that_trained_it(tmp_pa
     )
     plugin.write_text(source)
     config = _run_config(tmp_path / "config.json", max_steps=3)
-    _write(config, {**json_object(config), "plugins": [str(plugin)]})
+    raw = json_object(config)
+    raw["plugins"] = [str(plugin)]
+    raw["run"]["checkpoint"]["keep_last_n"] = 3
+    _write(config, raw)
     (fake.root / "fail-step_00000001").touch()
     (fake.root / "block-step_00000002").touch()
     run = tmp_path / "runs" / "tiny-run"
-    command = [sys.executable, "-m", "audiotrainer.runs.worker", str(config), str(run), "--device", "cpu"]
-    with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+    command = [sys.executable, "-m", "tests.runs.signal_worker", str(config), str(run),
+               "--device", "cpu"]
+    reached, release = tmp_path / "reached", tmp_path / "release"
+    env = {**os.environ, "RENDEZVOUS_MARKER": str(reached), "RENDEZVOUS_RELEASE": str(release),
+           "RENDEZVOUS_STEP": "2"}
+    with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          env=env) as process:
         try:
             deadline = time.monotonic() + 60
-            while not (fake.root / "uploading").exists():
+            while not reached.exists() or not (fake.root / "uploading").exists():
                 assert process.poll() is None
                 assert time.monotonic() < deadline
                 time.sleep(0.05)
             process.send_signal(signal.SIGTERM)
+            release.touch()
             assert process.wait(timeout=20) == 4
         finally:
             if process.poll() is None:
@@ -608,32 +664,38 @@ class _Child:
             raise subprocess.TimeoutExpired("upload", timeout)
 
 
-@pytest.mark.parametrize(("lasts", "hangs", "started", "seconds"), [
-    ((290, 1e9), False, 2, 301), ((1e9, 1e9), True, 1, 306), ((300, 1e9), False, 1, 301),
-])
-def test_both_attempts_share_one_time_limit(
-    tmp_path, monkeypatch, lasts, hangs, started, seconds,
-):
+@pytest.mark.parametrize("hangs", [False, True])
+def test_each_background_attempt_is_killed_at_its_deadline(tmp_path, monkeypatch, hangs):
     clock = [1000.0]
     children = []
 
     def popen(*args, **kwargs):
-        children.append(_Child(clock, lasts[len(children)], hangs))
+        children.append(_Child(clock, 1e9, hangs))
         return children[-1]
 
     def sleep(_):
         clock[0] += 0.5
 
-    monkeypatch.setattr(uploads, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
-    monkeypatch.setattr(uploads, "subprocess", SimpleNamespace(
+    monkeypatch.setattr(
+        publisher_module, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep),
+    )
+    monkeypatch.setattr(publisher_module, "subprocess", SimpleNamespace(
         Popen=popen, DEVNULL=subprocess.DEVNULL, SubprocessError=subprocess.SubprocessError,
         TimeoutExpired=subprocess.TimeoutExpired,
     ))
     run = _plain_run(tmp_path / "run")
-    manager = HubUploads(run, HubConfig(repo_id=REPO))
-    assert manager.upload(run / "a.pt", 2, lambda: False) == (False, False)
-    assert len(children) == started
-    assert clock[0] - 1000 <= seconds
+    queue = UploadQueue(run, HubConfig(repo_id=REPO))
+    _, job = queue.put(_checkpoint(run / "a.pt"), 2, 1)
+    publisher = Publisher(queue, 1, lambda: False)
+    if hangs:
+        with pytest.raises(subprocess.TimeoutExpired):
+            publisher._attempt(job, lambda: False, background=True)
+    else:
+        assert publisher._attempt(job, lambda: False, background=True) == (
+            "failed", "checkpoint upload exceeded 300 seconds",
+        )
+    assert len(children) == 1
+    assert 300 <= clock[0] - 1000 <= 301
 
 
 def test_long_rows_of_backslashes_are_scanned_quickly():

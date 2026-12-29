@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Callable
 from pathlib import Path
 
 import torch
@@ -21,13 +23,24 @@ from audiotrainer.hub.format import (
     step_name,
 )
 from audiotrainer.hub.transport import Hub, Revision
+from audiotrainer.hub.queue import stat_key
+
+
+class HubRefused(HubError):
+    """The uploader needs different input or permission before retrying."""
+
+class HubRepositoryRefused(HubRefused):
+    """The uploader needs a repository setting or permission to change."""
+
 
 
 def _visible(revision: Revision | None, config: HubConfig) -> Revision:
     if revision is None or type(revision.private) is not bool or not revision.commit:
         raise HubError("could not verify the Hub repository visibility and revision")
     if config.private and not revision.private:
-        raise HubError('the Hub repository is public; set run.hub.private to false to allow it')
+        raise HubRepositoryRefused(
+            'the Hub repository is public; set run.hub.private to false to allow it'
+        )
     return revision
 
 
@@ -42,7 +55,25 @@ def checked_files(hub: Hub, repo: str, commit: str, step: str) -> set[str]:
     return names
 
 
-def publish(hub: Hub, cfg: HubConfig, run: Path, checkpoint: Path, target: Path, step: str) -> None:
+def _load_checkpoint(path: Path, expected: list[int] | None) -> dict:
+    with path.open("rb") as stream:
+        if expected is not None and stat_key(os.fstat(stream.fileno())) != expected:
+            raise HubRefused("the saved file changed before it could be read")
+        pinned = Path("/proc/self/fd") / str(stream.fileno())
+        if pinned.exists():
+            try:
+                return torch.load(pinned, map_location="cpu", weights_only=False, mmap=True)
+            except RuntimeError:
+                pass  # Legacy checkpoints cannot be mapped.
+        return torch.load(stream, map_location="cpu", weights_only=False)
+
+
+def publish(
+    hub: Hub, cfg: HubConfig, run: Path, checkpoint: Path, target: Path, step: str,
+    *, snapshot: str | None = None, trained_attempt: str | None = None,
+    expected_file: list[int] | None = None,
+    on_prepared: Callable[[int], None] | None = None,
+) -> None:
     cfg.validate()
     revision = hub.revision(cfg.repo_id)
     if revision is None:
@@ -61,13 +92,10 @@ def publish(hub: Hub, cfg: HubConfig, run: Path, checkpoint: Path, target: Path,
     complete = False
     if manifest is not None:
         if manifest["identity"] != json_object(run / CONFIG).get("identity"):
-            raise HubError(f"{step} already belongs to another run in this repository")
+            raise HubRefused(f"{step} already belongs to another run in this repository")
         complete = set(manifest["files"]) <= files
 
-    try:
-        payload = torch.load(checkpoint, map_location="cpu", weights_only=False, mmap=True)
-    except RuntimeError:
-        payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    payload = _load_checkpoint(checkpoint, expected_file)
     if step_name(checkpoint_step(payload)) != step:
         raise HubError("the local checkpoint step changed before it could be uploaded")
     if complete:
@@ -75,12 +103,16 @@ def publish(hub: Hub, cfg: HubConfig, run: Path, checkpoint: Path, target: Path,
         weights = target / WEIGHTS
         export_objective(weights, payload)
         if sha256(weights) != manifest["files"][WEIGHTS]:
-            raise HubError(
+            raise HubRefused(
                 f"{step} is already published with different weights and is not replaced; "
                 "set run.hub.repo_id to use another repository"
             )
         return
-    bundle = build_bundle(run, payload, target, snapshot=checkpoint.name)
+    bundle = build_bundle(
+        run, payload, target, snapshot=snapshot or checkpoint.name, trained_attempt=trained_attempt,
+    )
+    if on_prepared is not None:
+        on_prepared(sum(path.stat().st_size for path in bundle.values()))
     # Check again at the write boundary. Parent matching protects against a concurrent
     # writer creating/replacing the same step while this process was preparing files.
     current = _visible(hub.revision(cfg.repo_id), cfg)

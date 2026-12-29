@@ -236,8 +236,11 @@ class WandBLoggerCheckpointUploadTests(unittest.TestCase):
             checkpoint_dir = tmp / "ckpt"
             capture = self._fit_with_checkpoints(checkpoint_dir, upload=True)
 
-            # Checkpoint writes last.pt and epoch_NNNN.pt per epoch.
-            self.assertEqual(len(capture.artifact_calls), 2)
+            # One artifact per save: the epoch snapshot, not last.pt as well.
+            self.assertEqual(len(capture.artifact_calls), 1)
+            artifact, _args, kwargs = capture.artifact_calls[0]
+            aliases = kwargs.get("aliases") or (_args[0] if _args else None)
+            self.assertEqual(aliases, ["epoch_0001", "step-2"])
             for name in ("last.pt", "epoch_0001.pt"):
                 self.assertTrue((checkpoint_dir / name).exists(), msg=name)
 
@@ -246,6 +249,259 @@ class WandBLoggerCheckpointUploadTests(unittest.TestCase):
             capture = self._fit_with_checkpoints(tmp / "ckpt", upload=False)
 
             self.assertEqual(capture.artifact_calls, [])
+
+    def test_step_schedule_logs_snapshots_not_last(self) -> None:
+        with _OfflineWandBFixture() as tmp:
+            capture = _RunCapture()
+            checkpoint_dir = tmp / "ckpt"
+            run = CONTRASTIVE.run(
+                num_batches=2,
+                checkpoint=CheckpointConfig(
+                    save_dir=str(checkpoint_dir),
+                    save_every_n_epochs=None,
+                    save_every_n_steps=1,
+                    keep_last_n=2,
+                ),
+            )
+            run.run_config = replace(
+                run.run_config,
+                loggers=(
+                    WandBConfig(
+                        project="audiossl-test",
+                        mode="offline",
+                        upload_checkpoints=True,
+                    ),
+                ),
+            )
+            run.trainer(capture).fit()
+            aliases = [
+                (call[2].get("aliases") or (call[1][0] if call[1] else None))
+                for call in capture.artifact_calls
+            ]
+            self.assertEqual(aliases, [["step_00000001", "step-1"], ["step_00000002", "step-2"]])
+
+    def test_last_checkpoint_logged_when_no_snapshot_this_save(self) -> None:
+        with _OfflineWandBFixture() as tmp:
+            capture = _RunCapture()
+            checkpoint_dir = tmp / "ckpt"
+            run = CONTRASTIVE.run(
+                num_batches=2,
+                checkpoint=CheckpointConfig(
+                    save_dir=str(checkpoint_dir),
+                    save_every_n_epochs=None,
+                    save_every_n_steps=100,
+                ),
+            )
+            run.run_config = replace(
+                run.run_config,
+                loggers=(
+                    WandBConfig(
+                        project="audiossl-test",
+                        mode="offline",
+                        upload_checkpoints=True,
+                    ),
+                ),
+            )
+            run.trainer(capture).fit()
+            self.assertEqual(len(capture.artifact_calls), 1)
+            _artifact, args, kwargs = capture.artifact_calls[0]
+            aliases = kwargs.get("aliases") or (args[0] if args else None)
+            self.assertEqual(aliases, ["last", "step-2"])
+            self.assertTrue((checkpoint_dir / "last.pt").exists())
+
+
+class _SaveHandle:
+    def __init__(self, *, ready: bool = False) -> None:
+        self._response = object() if ready else None
+        self._abandoned = False
+
+
+class _MappedHandle:
+    """Stand-in for wandb's ``_MailboxMappedHandle``: no public check()."""
+
+    def __init__(self, inner: _SaveHandle) -> None:
+        self._handle = inner
+
+
+class _DraftArtifact:
+    def __init__(self, *, ready: bool = False) -> None:
+        self._inner = _SaveHandle(ready=ready)
+        self._save_handle = _MappedHandle(self._inner)
+        self.wait_calls = 0
+
+    def is_draft(self) -> bool:
+        # Online artifacts stay drafts until wait() even after the upload finishes.
+        return True
+
+    def wait(self) -> _DraftArtifact:
+        self.wait_calls += 1
+        return self
+
+    def mark_ready(self) -> None:
+        self._inner._response = object()
+
+
+class WandBLoggerSkipAndFinishTests(unittest.TestCase):
+    def test_skips_when_previous_artifact_still_sending(self) -> None:
+        handle = type("Run", (), {})()
+        handle.id = "existing-run"
+        logged: list = []
+        inflight = _DraftArtifact()
+
+        def log_artifact(artifact, *args, **kwargs):
+            logged.append((artifact, args, kwargs))
+            return inflight
+
+        handle.log = lambda *args, **kwargs: None
+        handle.log_artifact = log_artifact
+        handle.define_metric = lambda *args, **kwargs: None
+        handle.finish = lambda *args, **kwargs: None
+
+        logger = WandBLogger(
+            config=WandBConfig(project="x", mode="disabled", upload_checkpoints=True),
+            train_config=CONTRASTIVE.training_config(),
+            run=handle,
+        )
+        state = type(
+            "S",
+            (),
+            {
+                "config_fingerprint": "abcdef123456",
+                "optimizer_step": 1,
+                "last_metrics": {},
+                "last_produced_val_metrics": {},
+            },
+        )()
+        logger.on_train_start(state)
+        first = Path("/tmp/step_00000001.pt")
+        second = Path("/tmp/step_00000002.pt")
+        # Paths need not exist: Artifact is constructed by wandb, so stub it.
+        with patch("wandb.Artifact") as artifact_cls:
+            artifact_cls.return_value.add_file = lambda *args, **kwargs: None
+            logger.on_checkpoint_written(state, first)
+            state.optimizer_step = 2
+            logger.on_checkpoint_written(state, second)
+            logger.on_train_end(state)
+
+        self.assertEqual(len(logged), 1)
+        self.assertEqual(logger.skipped_checkpoints, ["step_00000002.pt"])
+        self.assertEqual(inflight.wait_calls, 0)
+
+    def test_ready_handle_is_consumed_even_if_still_draft(self) -> None:
+        handle = type("Run", (), {})()
+        handle.id = "existing-run"
+        logged: list = []
+        inflight = _DraftArtifact()
+
+        def log_artifact(artifact, *args, **kwargs):
+            logged.append((artifact, args, kwargs))
+            return inflight if len(logged) == 1 else _DraftArtifact()
+
+        handle.log = lambda *args, **kwargs: None
+        handle.log_artifact = log_artifact
+        handle.define_metric = lambda *args, **kwargs: None
+        handle.finish = lambda *args, **kwargs: None
+
+        logger = WandBLogger(
+            config=WandBConfig(project="x", mode="disabled", upload_checkpoints=True),
+            train_config=CONTRASTIVE.training_config(),
+            run=handle,
+        )
+        state = type(
+            "S",
+            (),
+            {
+                "config_fingerprint": "abcdef123456",
+                "optimizer_step": 1,
+                "last_metrics": {},
+                "last_produced_val_metrics": {},
+            },
+        )()
+        logger.on_train_start(state)
+        with patch("wandb.Artifact") as artifact_cls:
+            artifact_cls.return_value.add_file = lambda *args, **kwargs: None
+            logger.on_checkpoint_written(state, Path("/tmp/step_00000001.pt"))
+            inflight.mark_ready()
+            state.optimizer_step = 2
+            logger.on_checkpoint_written(state, Path("/tmp/step_00000002.pt"))
+            logger.on_train_end(state)
+
+        self.assertEqual(len(logged), 2)
+        self.assertEqual(logger.skipped_checkpoints, [])
+        self.assertGreaterEqual(inflight.wait_calls, 1)
+
+    def test_skip_report_omits_sdk_exception_text(self) -> None:
+        handle = type("Run", (), {})()
+        handle.id = "existing-run"
+        secret = "https://api.wandb.ai/upload?token=secret-token"
+
+        def log_artifact(*args, **kwargs):
+            raise RuntimeError(secret)
+
+        handle.log = lambda *args, **kwargs: None
+        handle.log_artifact = log_artifact
+        handle.define_metric = lambda *args, **kwargs: None
+        handle.finish = lambda *args, **kwargs: None
+        logger = WandBLogger(
+            config=WandBConfig(project="x", mode="disabled", upload_checkpoints=True),
+            train_config=CONTRASTIVE.training_config(),
+            run=handle,
+        )
+        state = type(
+            "S",
+            (),
+            {
+                "config_fingerprint": "abcdef123456",
+                "optimizer_step": 1,
+                "last_metrics": {},
+                "last_produced_val_metrics": {},
+            },
+        )()
+        logger.on_train_start(state)
+        with patch("wandb.Artifact") as artifact_cls, patch("sys.stderr") as err:
+            artifact_cls.return_value.add_file = lambda *args, **kwargs: None
+            logger.on_checkpoint_written(state, Path("/tmp/step_00000001.pt"))
+        printed = "".join(str(call.args[0]) for call in err.write.call_args_list)
+        self.assertIn("RuntimeError", printed)
+        self.assertNotIn(secret, printed)
+        self.assertNotIn("token=", printed)
+
+    def test_managed_run_sets_finish_timeout(self) -> None:
+        logger = WandBLogger(
+            config=WandBConfig(project="x", mode="disabled"),
+            train_config=CONTRASTIVE.training_config(),
+        )
+        state = type(
+            "S",
+            (),
+            {"config_fingerprint": "abcdef123456", "data_fingerprint": "data"},
+        )()
+        with patch("wandb.init") as init:
+            init.return_value.define_metric = lambda *args, **kwargs: None
+            logger.on_train_start(state)
+        settings = init.call_args.kwargs["settings"]
+        self.assertEqual(settings.finish_timeout, 1800.0)
+
+    def test_provided_run_is_not_finished(self) -> None:
+        handle = type("Run", (), {})()
+        handle.id = "existing-run"
+        handle.log = lambda *args, **kwargs: None
+        handle.define_metric = lambda *args, **kwargs: None
+        finished = {"n": 0}
+
+        def finish(*args, **kwargs):
+            finished["n"] += 1
+
+        handle.finish = finish
+        logger = WandBLogger(
+            config=WandBConfig(project="x", mode="disabled"),
+            train_config=CONTRASTIVE.training_config(),
+            run=handle,
+        )
+        state = type("S", (), {"config_fingerprint": "fp", "data_fingerprint": "data"})()
+        logger.on_train_start(state)
+        logger.on_train_end(state)
+        self.assertEqual(finished["n"], 0)
 
 
 if __name__ == "__main__":

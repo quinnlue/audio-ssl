@@ -1,203 +1,207 @@
-"""Manage upload attempts and retain a bounded number of unpublished snapshots."""
+"""Start the background publisher in training and route explicit push requests."""
 
 from __future__ import annotations
 
-import math
 import os
-import re
 import shlex
 import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
+from uuid import uuid4
 
 from audiossl.config.json_loader import _build_dataclass
 from audiossl.config.run import HubConfig
-from audiotrainer.evals.weights import read_checkpoint_step
 from audiotrainer.hub.format import CONFIG, HubError, json_object, step_name
-from audiotrainer.main_only import run_on_main
+from audiotrainer.hub.queue import UploadQueue, utc_now
 from audiotrainer.runs.files import write_json_atomic
 
-ATTEMPTS = 2
 POLL_SECONDS = 0.1
-KEEP_PENDING = 2
-_SNAPSHOT = re.compile(r"(?:step|epoch)_[0-9]+\.pt")
+MAX_RESTARTS = 3
 
 
-def _attempt(
-    cfg: HubConfig, run: Path, path: Path, step: str, should_stop: Callable[[], bool],
-    deadline: float,
-) -> tuple[str, str | None]:
-    with tempfile.TemporaryDirectory(prefix=".hub-", dir=run) as name:
-        work = Path(name)
-        command = [
-            sys.executable, "-m", "audiotrainer.hub.upload_child",
-            str(run), str(path), name, step, str(os.getpid()), cfg.repo_id,
-        ]
-        if not cfg.private:
-            command.append("--allow-public")
-        process = subprocess.Popen(
-            command,
-            env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        try:
-            while process.poll() is None:
-                if should_stop():
-                    return "interrupted", "stop requested during checkpoint upload"
-                if time.monotonic() >= deadline:
-                    limit = cfg.timeout_seconds
-                    return "timed out", f"checkpoint upload exceeded {limit:g} seconds"
-                time.sleep(POLL_SECONDS)
-            if process.returncode != 0 or not (work / "outcome.json").is_file():
-                return "failed", "checkpoint upload process exited without a result"
-            error = json_object(work / "outcome.json").get("error")
-            return ("failed", error) if error else ("completed", None)
-        finally:
-            if process.poll() is None:
-                process.kill()
-            process.wait(timeout=5)
-
-
-def _complete_ledger(ledger: object, repo_id: str) -> bool:
-    return (
-        isinstance(ledger, dict) and ledger.get("repo_id") == repo_id
-        and isinstance(steps := ledger.get("steps"), dict)
-        and all(
-            isinstance(entry, dict) and type(entry.get("attempts")) is int
-            and isinstance(entry.get("state"), str)
-            for entry in steps.values()
-        )
-        and isinstance(snapshots := ledger.get("snapshots"), dict)
-        and all(isinstance(label, str) for label in snapshots.values())
-    )
-
-
-class HubUploads:
-    def __init__(self, run: Path, cfg: HubConfig) -> None:
-        self.run = run
-        self.cfg = cfg
-        # What this process published and gave up on. An earlier process's entries are
-        # checked against the Hub again: a resumed run can reach a step with other weights.
-        self._done: set[str] = set()
-        self._failed: set[str] = set()
-
-    def _read(self) -> dict:
-        """``hub.json``. One that is unreadable or incomplete counts as empty."""
-        try:
-            ledger = json_object(self.run / "hub.json")
-        except Exception:  # noqa: BLE001 — the Hub holds the truth; this is rebuilt
-            ledger = None
-        if _complete_ledger(ledger, self.cfg.repo_id):
-            return ledger
-        return {"schema_version": 1, "repo_id": self.cfg.repo_id, "steps": {}, "snapshots": {}}
-
-    def _write(self, ledger: dict) -> None:
-        try:
-            write_json_atomic(self.run / "hub.json", ledger)
-        except OSError as exc:
-            print(f"Hub upload could not write hub.json ({type(exc).__name__})", file=sys.stderr)
-
-    def upload(
-        self, path: Path, step: int, should_stop: Callable[[], bool], *, push: bool = False,
-    ) -> tuple[bool, bool]:
-        """Publish ``path``; return whether it is published and whether to stop.
-
-        No upload problem is raised: it must not end training. With ``push`` there is no
-        time limit, and a step is tried even if it was published or failed before.
-        """
-        def work(stop: Callable[[], bool]) -> tuple[bool, bool]:
-            try:
-                return self._upload(path, step, stop, push=push)
-            except Exception as exc:  # noqa: BLE001
-                self._report(step_name(step), type(exc).__name__, push)
-                return False, stop()
-
-        try:
-            return run_on_main(work, directory=self.run, stop_requested=should_stop)
-        except Exception as exc:  # noqa: BLE001
-            self._report(step_name(step), type(exc).__name__, push)
-            return False, False  # Every rank has to agree; the next step asks again.
-
-    def _report(self, label: str, error: str | None, push: bool) -> None:
-        then = "" if push else (
-            f" Training continues; publish it later with: realssl push {shlex.quote(str(self.run))}"
-        )
-        print(f"Hub upload of {label} failed: {error}.{then}", file=sys.stderr, flush=True)
-
-    def _upload(
-        self, path: Path, step: int, should_stop: Callable[[], bool], *, push: bool,
-    ) -> tuple[bool, bool]:
-        label = step_name(step)
-        ledger = self._read()
-        ledger["snapshots"][path.name] = label
-        entry = ledger["steps"].setdefault(label, {"state": "pending", "attempts": 0})
-        if not push and (label in self._done or label in self._failed):
-            entry["state"] = "completed" if label in self._done else "failed"
-            self._write(ledger)
-            return label in self._done, should_stop()
-        if push:
-            print(f"{self.run}: uploading {label}", flush=True)
-        # One limit for all attempts: training waits no longer for one snapshot.
-        deadline = math.inf if push else time.monotonic() + self.cfg.timeout_seconds
-        for _ in range(ATTEMPTS):
-            if should_stop():
-                state, error = "interrupted", "stop requested before checkpoint upload"
-            else:
-                entry.update(state="uploading", error=None, attempts=entry["attempts"] + 1)
-                self._write(ledger)
-                try:
-                    state, error = _attempt(self.cfg, self.run, path, label, should_stop, deadline)
-                except subprocess.TimeoutExpired:  # Killing it took too long: no more.
-                    state, error = "timed out", "the upload process did not exit when killed"
-                except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                    state, error = "failed", f"checkpoint upload process failed ({type(exc).__name__})"
-            timed_out = state == "timed out"
-            state = "failed" if timed_out else state
-            entry.update(state=state, error=error)
-            self._write(ledger)
-            if state != "failed" or timed_out or time.monotonic() >= deadline:
-                break
-        if state == "completed":
-            self._done.add(label)
-        elif state == "failed":
-            self._failed.add(label)
-            self._report(label, error, push)
-        return state == "completed", state == "interrupted" or should_stop()
-
-    def retain_pending(self, excess: list[Path]) -> set[Path]:
-        ledger = self._read()
-        pending = [
-            path for path in excess
-            if ledger["steps"].get(ledger["snapshots"].get(path.name), {}).get("state") != "completed"
-        ]
-        return set(pending[-KEEP_PENDING:])
-
-
-def push_run(run: Path, should_stop: Callable[[], bool]) -> bool:
+def load_hub_config(run: Path) -> HubConfig:
     raw = json_object(run / CONFIG).get("run", {}).get("hub")
     if raw is None:
         raise HubError("config.json run.hub is missing; set it to an object with repo_id")
     cfg = _build_dataclass(HubConfig, raw, "run.hub", strict_scalars=True)
     cfg.validate()
-    manager = HubUploads(run, cfg)
-    folder = run / "checkpoints"
-    snapshots = sorted(path for path in folder.glob("*.pt") if _SNAPSHOT.fullmatch(path.name))
-    if (last := folder / "last.pt").is_file():
-        snapshots.append(last)
-    if not snapshots:
-        raise HubError("checkpoints/ has no saved step, epoch or last checkpoint")
-    ok = True
-    seen = set()
-    for checkpoint in snapshots:
-        step = read_checkpoint_step(checkpoint)
-        if step in seen:
-            continue
-        seen.add(step)
-        uploaded, stopped = manager.upload(checkpoint, step, should_stop, push=True)
-        ok = ok and uploaded
-        if stopped:
-            return False
-    return ok
+    return cfg
+
+
+def recovery_command(run: Path) -> str:
+    return f"realssl push {shlex.quote(str(run))}"
+
+
+class BackgroundUploads:
+    """Handle only short file operations in the training process."""
+
+    def __init__(self, run: Path, cfg: HubConfig, attempt: int) -> None:
+        self.queue = UploadQueue(run, cfg)
+        self.attempt = attempt
+        self.process: subprocess.Popen | None = None
+        self.starts = 0
+        self.disabled = False
+        self.final_job: str | None = None
+        self.final_step: str | None = None
+        self.cfg = cfg
+        self.run = run
+        try:
+            self.queue.begin_training(attempt)
+        except OSError as exc:
+            self._disable(f"could not prepare uploads ({type(exc).__name__})")
+        self.check()
+
+    def _disable(self, reason: str) -> None:
+        self.disabled = True
+        try:
+            with self.queue.edit() as ledger:
+                ledger["uploader"] = {
+                    "state": "stopped", "error": reason, "updated_at": utc_now(),
+                }
+        except OSError:
+            pass
+        self._report(reason)
+
+    def _report(self, reason: str) -> None:
+        print(f"Hub: {reason}. Publish later with: {recovery_command(self.run)}",
+              file=sys.stderr, flush=True)
+
+    def check(self) -> None:
+        if self.disabled or (self.process is not None and self.process.poll() is None):
+            return
+        if self.starts > MAX_RESTARTS:
+            self._disable("uploader exited after three restarts")
+            return
+        self.starts += 1
+        try:
+            self.process = subprocess.Popen(
+                [
+                    sys.executable, "-m", "audiotrainer.hub.publisher",
+                    str(self.run), str(os.getpid()),
+                ],
+                stdin=subprocess.DEVNULL,
+                env={
+                    **os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1",
+                    "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "RAYON_NUM_THREADS": "1",
+                    "HF_XET_NUM_CONCURRENT_RANGE_GETS": "2", "HF_XET_HIGH_PERFORMANCE": "0",
+                },
+            )
+        except OSError:
+            if self.starts > MAX_RESTARTS:
+                self._disable("could not start the uploader after three restarts")
+
+    def enqueue(
+        self, path: Path, step: int, stop: Callable[[], bool], *, final: bool = False,
+        on_wait: Callable[[], None] | None = None, on_resume: Callable[[], None] | None = None,
+    ) -> None:
+        waited = None
+        if final:
+            self.final_step = step_name(step)
+        try:
+            while True:
+                self.check()
+                waiting = self.cfg.when_behind == "wait" and not self.disabled and not stop()
+                token, _ = self.queue.put(path, step, self.attempt, final=final, wait=waiting)
+                if token is not None:
+                    if final:
+                        self.final_job = token
+                    break
+                if waited is None:
+                    waited = time.monotonic()
+                    if on_wait is not None:
+                        on_wait()
+                time.sleep(POLL_SECONDS)
+            if waited is not None:
+                with self.queue.edit() as ledger:
+                    ledger["training_waited_seconds"] += time.monotonic() - waited
+        except OSError as exc:
+            self._report(f"could not hand over {step_name(step)} ({type(exc).__name__})")
+        finally:
+            if waited is not None and on_resume is not None:
+                on_resume()
+
+    def retain(self, paths: list[Path]) -> set[Path]:
+        return self.queue.pin_paths(paths)
+
+    def finish(self, stop: Callable[[], bool]) -> None:
+        """Allow the final checkpoint time to publish once the training result exists."""
+        deadline = time.monotonic() + self.cfg.final_timeout_seconds
+        try:
+            write_json_atomic(self.queue.folder / "finish.json", {
+                "deadline": time.time() + self.cfg.final_timeout_seconds,
+            })
+        except OSError:
+            pass
+        while self.final_job is not None and not self.disabled and not stop():
+            self.check()
+            ledger = self.queue.read()
+            jobs = list(ledger.get("_jobs", {}).values())
+            final_pending = any(job["id"] == self.final_job for job in jobs)
+            pending = any(
+                not job["manual"] and (
+                    self.cfg.when_behind == "wait" or job["retry_at"] <= time.time()
+                )
+                for job in jobs
+            )
+            final_row = ledger["steps"].get(self.final_step, {})
+            if (not final_pending and not pending) or final_row.get("state") == "refused":
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(remaining, POLL_SECONDS))
+        self.close()
+        ledger = self.queue.read()
+        missing = [label for label, row in ledger["steps"].items() if row["state"] != "completed"]
+        if self.final_step is not None and self.final_step not in ledger["steps"]:
+            missing.append(self.final_step)
+        if missing:
+            self._report("unpublished steps: " + ", ".join(sorted(missing)))
+
+    def close(self) -> None:
+        process, self.process = self.process, None
+        if process is None or process.poll() is not None:
+            return
+        process.terminate()
+        try:
+            process.wait(timeout=0.6)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            try:
+                process.wait(timeout=0.4)
+            except subprocess.TimeoutExpired:
+                self._report("uploader did not exit when killed")
+
+
+def push_run(run: Path, should_stop: Callable[[], bool]) -> bool:
+    """Request publication from the live uploader or perform it under the same lock."""
+    from audiotrainer.hub.publisher import Publisher
+
+    queue = UploadQueue(run, load_hub_config(run))
+    queue.folder.mkdir(exist_ok=True)
+    request = queue.folder / f"push-{uuid4().hex}.json"
+    write_json_atomic(request, {"state": "pending"})
+    try:
+        while not should_stop():
+            outcome = json_object(request)
+            if outcome["state"] == "done":
+                for label in outcome["steps"]:
+                    print(f"{run}: uploading {label}", flush=True)
+                if outcome.get("error"):
+                    print(f"{run}: {outcome['error']}", file=sys.stderr)
+                return outcome["ok"]
+            try:
+                with queue.lock("publish.lock", blocking=False) as lock:
+                    publisher = Publisher(queue, lock, should_stop)
+                    publisher.recover()
+                    try:
+                        publisher.push(request, background=False)
+                    finally:
+                        publisher.stopped()
+            except BlockingIOError:
+                time.sleep(POLL_SECONDS)
+        return False
+    finally:
+        request.unlink(missing_ok=True)

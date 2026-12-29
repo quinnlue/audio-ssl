@@ -769,6 +769,7 @@ class _InterruptCallback(Callback):
         self._run_dir = run_dir
         self._request: StopRequest | None = None
         self._checkpoint: Checkpoint | None = None
+        self.uploads = None
         self._batches_per_epoch = 0
 
     def bind_checkpoint(self, checkpoint: Checkpoint, batches_per_epoch: int) -> None:
@@ -785,6 +786,8 @@ class _InterruptCallback(Callback):
         self.check_startup()
 
     def on_optimizer_step(self, state: TrainerState, ctx: StepContext) -> None:  # noqa: ARG002
+        if self.uploads is not None:
+            self.uploads.check()
         epoch_boundary = self._batches_per_epoch and state.global_step % self._batches_per_epoch == 0
         self._stop_if_requested(state, defer=bool(epoch_boundary))
 
@@ -810,6 +813,7 @@ class _InterruptCallback(Callback):
             raise RuntimeError("RunInterrupt callback is missing its Checkpoint binding")
         if save:
             self._checkpoint.ensure_last(state)
+            self._checkpoint.offer_last(state)
         if deliberate:
             raise RunStopped(self._request)
         raise RunInterrupted("stopped by signal")
@@ -1011,18 +1015,49 @@ def _bind_callbacks(
 
     # Also without run.hub: it may be added later, and then push needs to know.
     checkpoint_cb.bind_snapshot_record(snapshot_recorder(run_dir, status_cb.attempt))
-    if run_config.hub is not None:
-        from audiotrainer.hub.uploads import HubUploads
+    if run_config.hub is not None and (is_main() or run_config.hub.when_behind == "wait"):
+        from audiotrainer.hub.uploads import BackgroundUploads
+        from audiotrainer.main_only import run_on_main
 
-        hub = HubUploads(run_dir, run_config.hub)
+        hub = (
+            BackgroundUploads(run_dir, run_config.hub, status_cb.attempt) if is_main() else None
+        )
+        interrupt_cb.uploads = hub
+        wait = run_config.hub.when_behind == "wait"
 
-        def upload(state: TrainerState, path: Path) -> None:
-            with status_cb.holding("upload"):
-                _, stopped = hub.upload(path, state.optimizer_step, interrupt_cb.requested)
-            if stopped:
-                interrupt_cb.stop(state, save=False)
+        def upload(state: TrainerState, path: Path, final: bool) -> None:
+            previous = status_cb._activity.name or "train"
 
-        checkpoint_cb.bind_snapshot_upload(upload, hub.retain_pending)
+            def handover(stop_requested: Callable[[], bool]) -> None:
+                assert hub is not None
+                hub.enqueue(
+                    path, state.optimizer_step, stop_requested, final=final,
+                    on_wait=lambda: status_cb.activity("upload"),
+                    on_resume=lambda: status_cb.activity(previous),
+                )
+
+            if wait and path.name != "last.pt":
+                # In wait mode, other ranks must wait outside any collective.
+                try:
+                    if is_main():
+                        run_on_main(
+                            handover, directory=run_dir, stop_requested=interrupt_cb.requested,
+                        )
+                    else:
+                        # This rank is paused until rank 0 has room or hands the snapshot over.
+                        with status_cb.holding("upload"):
+                            run_on_main(
+                                handover, directory=run_dir,
+                                stop_requested=interrupt_cb.requested,
+                            )
+                except (OSError, RuntimeError) as exc:
+                    print(f"Could not hand over Hub checkpoint: {exc}", file=sys.stderr)
+            else:
+                handover(interrupt_cb.requested)
+
+        checkpoint_cb.bind_snapshot_upload(
+            upload, hub.retain if hub is not None else lambda _: set(), upload_barrier=wait,
+        )
     for callback in trainer.callbacks:
         if isinstance(callback, InTrainingEvals):
             callback.bind(
@@ -1031,6 +1066,13 @@ def _bind_callbacks(
                 on_status=status_cb.show_eval,
             )
     return checkpoint_cb
+
+
+def _finish_uploads(interrupt_cb: _InterruptCallback, status_cb: _StatusCallback) -> None:
+    if interrupt_cb.uploads is None:
+        return
+    with status_cb.holding("upload"):
+        interrupt_cb.uploads.finish(interrupt_cb.requested)
 
 
 def _reconcile_final_eval_metrics(
@@ -1495,6 +1537,9 @@ def execute_run(
                 status["state"] = "evaluating"
                 status["optimizer_step"] = trainer.state.optimizer_step
                 write_json_atomic(run_dir / "status.json", status)
+                _finish_uploads(interrupt_cb, status_cb)
+                if stop.requested:
+                    raise RunInterrupted("stopped during final upload")
                 _release_trainer_for_evals(
                     trainer, interrupt_cb=interrupt_cb, checkpoint_cb=checkpoint_cb
                 )
@@ -1508,6 +1553,12 @@ def execute_run(
                     torch.cuda.empty_cache()
         elif evals_only and (run_dir / "result.json").exists():
             result = RunResult.load(run_dir)
+            # Training already finished; a stop during the final upload leaves
+            # checkpoints unpublished. Resume must catch those up.
+            if run_config.hub is not None and is_main():
+                from audiotrainer.hub.uploads import push_run
+
+                push_run(run_dir, lambda: stop.requested)
 
         if result is None:
             return None, 1
@@ -1619,6 +1670,8 @@ def execute_run(
         failed = _persist_failure(run_dir, status, result, err)
         return failed, 1
     finally:
+        if interrupt_cb is not None and interrupt_cb.uploads is not None:
+            interrupt_cb.uploads.close()
         if log_cm is not None:
             log_cm.__exit__(None, None, None)
         stop.restore()
@@ -1723,6 +1776,9 @@ def _execute_ddp_rank(
             status["optimizer_step"] = trainer.state.optimizer_step
             status["updated_at"] = _utc_now()
             write_json_atomic(run_dir / "status.json", status)
+            _finish_uploads(interrupt_cb, status_cb)
+            if stop.requested:
+                raise RunInterrupted("stopped during final upload")
             return result, 0
         return None, 0
     except BaseException as exc:
@@ -1757,6 +1813,8 @@ def _execute_ddp_rank(
             _persist_failure(run_dir, status or {"name": spec.name}, result, err)
         return None, 1
     finally:
+        if interrupt_cb.uploads is not None:
+            interrupt_cb.uploads.close()
         stop.restore()
         destroy_rank_process_group()
 

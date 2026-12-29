@@ -149,7 +149,6 @@ def _eval_worker_command(
 def cmd_push(args: argparse.Namespace) -> int:
     from audiotrainer.hub.uploads import push_run
     from audiotrainer.runs.execute import _StopController
-    from audiotrainer.runs.files import RunLock
 
     run = args.run_dir.expanduser().resolve()
     if not (run / "config.json").is_file():
@@ -158,8 +157,7 @@ def cmd_push(args: argparse.Namespace) -> int:
     stop = _StopController()
     stop.install()
     try:
-        with RunLock(run):
-            ok = push_run(run, lambda: stop.requested)
+        ok = push_run(run, lambda: stop.requested)
     except (RuntimeError, OSError, ValueError, TypeError) as exc:
         _print_input_errors([f"{run}: {exc}"], json_output=False)
         return 2
