@@ -83,6 +83,9 @@ class DINOHead(nn.Module):
         prototypes = nn.Linear(config.bottleneck_dim, config.num_prototypes, bias=False)
         initialize_linear(prototypes, config.initialization)
         self.prototypes = nn.utils.weight_norm(prototypes)
+        # Official DINO fills the frozen scale with 1 so logits are cosine
+        # similarities. weight_norm would otherwise freeze the initializer norm.
+        self.prototypes.weight_g.data.fill_(1)
         self.prototypes.weight_g.requires_grad_(False)
 
     def forward_features(self, z: torch.Tensor) -> torch.Tensor:

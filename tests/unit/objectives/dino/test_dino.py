@@ -39,3 +39,49 @@ def test_on_after_forward_rejects_foreign_output():
     objective = objective_case("dino_ema").build()
     with pytest.raises(TypeError):
         objective.on_after_forward(ObjectiveOutput(loss=torch.tensor(0.0)), _ctx())
+
+
+def test_teacher_head_prototype_rows_have_unit_norm_after_load():
+    objective = objective_case("dino_ema").build()
+    teacher_head = objective.teacher_head
+    assert teacher_head is not None
+    num_prototypes = objective.config.head.num_prototypes
+    teacher_effective = (
+        torch.nn.functional.normalize(teacher_head.prototypes.weight_v, dim=-1)
+        * teacher_head.prototypes.weight_g
+    )
+    torch.testing.assert_close(teacher_effective.norm(dim=-1), torch.ones(num_prototypes))
+    torch.testing.assert_close(
+        teacher_head.prototypes.weight_g, objective.head.prototypes.weight_g
+    )
+
+
+def test_ema_update_keeps_teacher_prototype_norm_at_one():
+    objective = objective_case("dino_ema").build().train()
+    optimizer = torch.optim.AdamW(
+        (parameter for parameter in objective.parameters() if parameter.requires_grad),
+        lr=0.05,
+        weight_decay=0.1,
+    )
+    case = objective_case("dino_ema")
+    out = objective(case.batch())
+    objective.on_after_forward(out, _ctx())
+    out.loss.backward()
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    objective.update_teacher()
+
+    teacher_head = objective.teacher_head
+    assert teacher_head is not None
+    num_prototypes = objective.config.head.num_prototypes
+    torch.testing.assert_close(
+        objective.head.prototypes.weight_g, torch.ones_like(objective.head.prototypes.weight_g)
+    )
+    torch.testing.assert_close(
+        teacher_head.prototypes.weight_g, torch.ones_like(teacher_head.prototypes.weight_g)
+    )
+    teacher_effective = (
+        torch.nn.functional.normalize(teacher_head.prototypes.weight_v, dim=-1)
+        * teacher_head.prototypes.weight_g
+    )
+    torch.testing.assert_close(teacher_effective.norm(dim=-1), torch.ones(num_prototypes))
