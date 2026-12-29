@@ -36,7 +36,11 @@ def build_data_source(payload: Mapping[str, Any], field: str, processor: Any = N
 def eval_data_source(payload: Mapping[str, Any] | None, field: str, ctx: EvalContext) -> DataSource:
     """The data source of an eval's ``data`` field, or the run's own when it is left out."""
     if payload is None:
-        return ctx.run_spec.data
+        source = ctx.run_spec.data
+        # A saved run spec can be loaded without its data.
+        if isinstance(source, LocalAudioSource):
+            source.validate()
+        return source
     return build_data_source(payload, field, ctx.run_spec.train.model.processor)
 
 

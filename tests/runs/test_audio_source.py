@@ -177,6 +177,15 @@ def test_scoring_a_run_after_its_data_moved(root: Path) -> None:
     assert code == 0, record
     assert 0.0 <= record["metrics"]["accuracy"] <= 1.0
 
+    # Audio fingerprints omit label names. An old run must check them before reuse.
+    manifest = moved / "va" / "audiodata.json"
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    payload["label_names"].reverse()
+    manifest.write_text(json.dumps(payload), encoding="utf-8")
+    code, record = score("probe")
+    assert code == 3, record
+    assert "label_names differ at index 0" in record["error"]["message"]
+
 
 def test_run_folder_loads_without_its_splits_but_a_config_does_not(root: Path) -> None:
     own = {"type": "linear_probe", "data": {"type": "audio", "train": "../data/val",
