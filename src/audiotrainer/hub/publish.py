@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 import torch
@@ -71,6 +72,7 @@ def publish(
     hub: Hub, cfg: HubConfig, run: Path, checkpoint: Path, target: Path, step: str,
     *, snapshot: str | None = None, trained_attempt: str | None = None,
     expected_file: list[int] | None = None,
+    on_prepared: Callable[[int], None] | None = None,
 ) -> None:
     cfg.validate()
     revision = hub.revision(cfg.repo_id)
@@ -109,6 +111,8 @@ def publish(
     bundle = build_bundle(
         run, payload, target, snapshot=snapshot or checkpoint.name, trained_attempt=trained_attempt,
     )
+    if on_prepared is not None:
+        on_prepared(sum(path.stat().st_size for path in bundle.values()))
     # Check again at the write boundary. Parent matching protects against a concurrent
     # writer creating/replacing the same step while this process was preparing files.
     current = _visible(hub.revision(cfg.repo_id), cfg)

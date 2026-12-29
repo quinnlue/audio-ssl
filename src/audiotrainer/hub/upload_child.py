@@ -31,6 +31,13 @@ def main() -> None:
     args = parser.parse_args()
     _bind_to_parent(args.parent)
     state = "failed"
+
+    def record_size(bytes_total: int) -> None:
+        try:
+            write_json_atomic(args.work / "progress.json", {"bytes_total": bytes_total})
+        except OSError:
+            pass
+
     try:
         if args.file_key is not None and file_key(args.checkpoint) != args.file_key:
             raise HubRefused("the saved file changed before it could be read")
@@ -38,6 +45,7 @@ def main() -> None:
         publish(
             open_hub(), cfg, args.run, args.checkpoint, args.work, args.step,
             snapshot=args.snapshot, trained_attempt=args.trained_attempt, expected_file=args.file_key,
+            on_prepared=record_size,
         )
     except HubRepositoryRefused as exc:
         state, error = "repo_refused", str(exc)

@@ -69,6 +69,8 @@ class Publisher:
                 env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1"},
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
+            progress = Path(directory) / "progress.json"
+            announced = False
             try:
                 while process.poll() is None:
                     if stopped():
@@ -77,6 +79,9 @@ class Publisher:
                         return "failed", f"checkpoint upload exceeded {limit:g} seconds"
                     if background and not job["final"] and self._final_needs_time(job):
                         return "failed", "yielded to the final checkpoint"
+                    if not announced and progress.is_file():
+                        self.queue.prepared(json_object(progress)["bytes_total"])
+                        announced = True
                     time.sleep(min(POLL_SECONDS, max(deadline - time.monotonic(), 0)))
                 outcome = Path(directory) / "outcome.json"
                 if process.returncode or not outcome.is_file():
@@ -203,7 +208,7 @@ class Publisher:
 
 def _lower_priority() -> None:
     try:
-        os.nice(10)
+        os.nice(3)
     except OSError:
         pass
     if sys.platform == "linux":

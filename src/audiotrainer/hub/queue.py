@@ -225,9 +225,13 @@ class UploadQueue:
                     row.update(state="uploading", error=None, attempts=row["attempts"] + 1)
             ledger["uploader"] = {
                 "state": "uploading", "pid": os.getpid(), "step": job["step"],
-                "started_at": utc_now(), "updated_at": utc_now(), "bytes_total": job["file_key"][2],
+                "started_at": utc_now(), "updated_at": utc_now(),
             }
             return job
+
+    def prepared(self, bytes_total: int) -> None:
+        with self.edit() as ledger:
+            ledger["uploader"].update(bytes_total=bytes_total, updated_at=utc_now())
 
     def outcome(
         self, job: dict, state: str, error: str | None, *, repository_refused: bool = False,
