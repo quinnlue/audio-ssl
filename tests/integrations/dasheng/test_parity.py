@@ -49,7 +49,7 @@ from audiossl.modelling.tokenizers.patchify import PatchifyTokenizer
 
 # --- Test 1 -----------------------------------------------------------------
 
-def test_mel_front_end_parity(dasheng_modules):
+def test_mel_front_end_parity():
     """Mel + AmplitudeToDB + BatchNorm produce identical features."""
     torch.manual_seed(0)
     audio_transforms = pytest.importorskip("torchaudio.transforms")
@@ -99,9 +99,11 @@ def test_mel_front_end_parity(dasheng_modules):
         proc.melspec.mel_scale.fb.copy_(front_end[0].mel_scale.fb)
 
     waveform = torch.randn(2, 16000)
+    waveform[0] *= 1e-5
     mask = torch.ones_like(waveform, dtype=torch.bool)
 
-    ref = init_bn(front_end(waveform).unsqueeze(1))  # [B, 1, F, T]
+    # The Dasheng front end uses a shared dB floor for batched mono inputs.
+    ref = init_bn(torch.stack([front_end(clip) for clip in waveform]).unsqueeze(1))
     ours = proc(AudioBatch(x=waveform, mask=mask)).x  # [B, T, F]
 
     # Reshape ref to match ours: [B, T, F].

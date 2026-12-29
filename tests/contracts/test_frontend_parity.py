@@ -111,7 +111,10 @@ def test_convolutional_frontend_training_matches_reference(
 def test_masked_log_mel_batch_norm_matches_torchaudio_and_pytorch(
     parity_dtype, parity_precision,
 ):
-    config = configs.melspec(log_mel=True, batch_norm=True, batch_norm_eps=parity_precision.eps)
+    config = configs.melspec(
+        log_mel=True, log_mel_top_db=12.0, batch_norm=True,
+        batch_norm_eps=parity_precision.eps,
+    )
     actual = AudioModel(configs.model(processor=config)).processor.processor.to(parity_dtype)
     reference = deepcopy(actual)
     mask = torch.arange(241)[None, :] < torch.tensor([[241], [163]])
@@ -125,7 +128,7 @@ def test_masked_log_mel_batch_norm_matches_torchaudio_and_pytorch(
 
     def reference_forward(_step, x):
         power = reference.melspec(x.float().masked_fill(~mask, 0)).to(x.dtype)
-        log_mel = reference.amplitude_to_db(power).transpose(1, 2)
+        log_mel = torch.stack([reference.amplitude_to_db(clip) for clip in power]).transpose(1, 2)
         output = torch.zeros_like(log_mel)
         output[frames] = reference.batch_norm.batch_norm(log_mel[frames])
         return output
@@ -143,7 +146,7 @@ def test_masked_log_mel_batch_norm_matches_torchaudio_and_pytorch(
         reference_forward=reference_forward,
         inputs=lambda step: torch.randn(
             mask.shape, dtype=parity_dtype, generator=torch.Generator().manual_seed(step)
-        ),
+        ) * torch.tensor([[0.1], [1.0]], dtype=parity_dtype),
         precision=parity_precision,
         after_step=compare_statistics,
     )

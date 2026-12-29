@@ -223,7 +223,7 @@ class MelSpectrogramProcessor(BaseProcessor):
         )
 
     def compute_amplitude_to_db(self, batch: AudioBatch) -> AudioBatch:
-        """Apply optional amplitude-to-decibel conversion to mel features.
+        """Apply optional amplitude-to-decibel conversion with a per-clip floor.
 
         Parameters
         ----------
@@ -240,7 +240,8 @@ class MelSpectrogramProcessor(BaseProcessor):
         self._validate_feature_batch(batch, method="compute_amplitude_to_db")
         if self.amplitude_to_db is not None:
             x = batch.x.transpose(1, 2)
-            x = self.amplitude_to_db(x)
+            # Torchaudio treats rank 3 as (channels, mel, time).
+            x = self.amplitude_to_db(x.unsqueeze(1)).squeeze(1)
             x = x.transpose(1, 2)
             return AudioBatch(x=x, mask=batch.mask, keys=batch.keys)
         return batch
