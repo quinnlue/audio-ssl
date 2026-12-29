@@ -85,7 +85,7 @@ realssl status runs
 starting tiny-mae on cpu:0
 tiny-mae: completed
 1 completed, 0 failed, 0 other
-tiny-mae: completed  step 8/8  updated ... ago
+tiny-mae: completed  step 8/8  updated ... ago  finish ...
 ```
 
 The exit code is 0 only when every run is `completed`. The same command again trains nothing:
@@ -110,6 +110,9 @@ runs/
   tiny-mae/
     config.json       the resolved run config and its identity hash
     status.json       current state
+    ranks/            one JSON file per device: what that rank is doing
+    workers/          one JSON file per live DataLoader worker
+    stacks/           thread stacks after kill -USR1
     result.json       written when training ends; the file to read
     metrics.jsonl     one line per optimizer step and per validation
     stdout.log        everything the training process printed
@@ -147,7 +150,39 @@ ends ([model.md](model.md) shows how to load it).
 ([monitoring.md](monitoring.md#requesting-a-stop)).
 
 `realssl status` shows `interrupted` for a `running` run whose process is gone (for example
-after a reboot), even though `status.json` still says `running`.
+after a reboot), even though `status.json` still says `running`. While a run is alive it also
+shows the activity (`train`, `validate`, `save`, …) and how long that activity has lasted.
+
+## Time limits
+
+Both limits are off or at today's default unless you set them. They are `run` fields, so they
+are not part of the run identity.
+
+| Field | Default | Does |
+|---|---|---|
+| `run.loader.timeout_seconds` | 0 | A DataLoader worker that does not answer in time ends the run as `failed`. The error names this field. Used only when `num_workers` is above 0 |
+| `run.collective_timeout_minutes` | 60 | How long a rank waits in a collective for the others |
+
+A long validation, eval or upload used to sit inside a collective. Evals and uploads already
+wait outside one (`main_only`). Validation now does the same on several devices, so lowering
+`collective_timeout_minutes` is safe for those waits. Keep it above the slowest remaining
+collective: a training step, or gathering checkpoint RNG. On a busy machine, 10 to 15 minutes
+is a reasonable starting point; leave 60 if you are unsure.
+
+For a DataLoader that sometimes stalls, set `timeout_seconds` above the slowest normal batch,
+for example 120. Leave 0 to wait forever, as before.
+
+## Where a hang is stuck
+
+When `status.json` has `"stack_signal": "SIGUSR1"`, dump stacks without stopping the run:
+
+<!-- not-run: needs a live training PID -->
+```bash
+kill -USR1 PID
+```
+
+The stacks go to `stacks/<rank>-<pid>.txt`. Read `ranks/<rank>.json` to see which device is
+behind. Do not send `SIGUSR1` if `stack_signal` is missing: the process would die.
 
 ## Stop and resume
 

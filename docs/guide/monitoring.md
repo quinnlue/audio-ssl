@@ -53,6 +53,7 @@ from pathlib import Path
 run = Path("runs/tiny-mae")
 status = json.loads((run / "status.json").read_text())
 print("state", status["state"], status["optimizer_step"], "of", status["total_optimizer_steps"])
+print("activity", status.get("activity"), "since", status.get("activity_since"))
 
 result = json.loads((run / "result.json").read_text())
 print("steps", result["optimizer_steps"], "best", result["best"]["metric"])
@@ -80,11 +81,12 @@ realssl status runs --json
 ```text
 tiny-mae: completed
 state completed 8 of 8
+activity finish since ...
 steps 8 best val/loss
 model at runs/tiny-mae/checkpoints/model.safetensors
 first and last loss ... ...
 validations at steps [4, 8]
-{"error": null, "name": "tiny-mae", "optimizer_step": 8, "seconds_since_update": ..., "state": "completed", "total_optimizer_steps": 8}
+{"activity": "finish", "activity_done": null, "activity_seconds": ..., "activity_total": null, "error": null, "name": "tiny-mae", "optimizer_step": 8, "seconds_since_update": ..., "state": "completed", "total_optimizer_steps": 8}
 ```
 
 ## Requesting a stop
@@ -123,7 +125,7 @@ realssl run long.json --cpu --out runs --resume-stopped
 runs/long-mae: stop requested
 long-mae: stopped
 0 completed, 0 failed, 1 stopped, 0 other
-long-mae: stopped  step .../1000  updated ... ago  reason: loss is flat
+long-mae: stopped  step .../1000  updated ... ago ... reason: loss is flat
 1 runs: 0 to start, 0 to resume, 0 done, 1 stopped
 long-mae: completed
 ```
@@ -153,13 +155,32 @@ The current state of a run.
 | `current_eval` | Name of the eval running after training, else null |
 | `error` | null, or `type`, `message`, `traceback_tail`, `log` (file name in the run folder) |
 | `stop_reason` | Only when `stopped`: the `--reason` text, or null |
+| `activity` | `startup`, `train`, `validate`, `eval`, `save`, `upload` or `finish` |
+| `activity_since` | UTC time this activity started |
+| `activity_done`, `activity_total` | Progress inside the activity, for example validation batches. Null when there is nothing to count |
+| `last_checkpoint` | null, or `optimizer_step`, `path`, `saved_at`, `seconds` of the latest save |
+| `stack_signal` | `SIGUSR1` once that process can dump stacks. Do not send the signal if this field is missing |
+| `start_time` | Linux start time of `pid` (`/proc/<pid>/stat` field 22) |
 
-During training, `status.json` is rewritten at most every 10 seconds, and not while one eval
-runs. An old `updated_at` alone does not mean the process died. `realssl status` checks that:
-it shows `interrupted` for a `running` or `evaluating` run whose process is gone.
+`activity` is written as soon as it changes. During training the rest of `status.json` is
+rewritten at most every 10 seconds. Only the training thread writes these files, so a hang
+leaves `activity_since` and `updated_at` where they were. An old `updated_at` alone does not
+mean the process died. `realssl status` checks that: it shows `interrupted` for a `running`
+or `evaluating` run whose process is gone, and it prints the activity and how long it has
+lasted.
+
+Each device writes `ranks/<rank>.json` with `rank`, `pid`, `start_time`, `activity`,
+`activity_since`, `optimizer_step`, `updated_at`, and `stack_signal` after the handler is
+registered. With several devices the interesting hang is often not rank 0. DataLoader workers
+write `workers/<pid>.json` with the same `pid` and `start_time`.
+
+When `stack_signal` is `SIGUSR1`, `kill -USR1 PID` writes every thread's stack to
+`stacks/<rank>-<pid>.txt` and the process continues. A process that has not registered the
+handler would be killed by that signal.
 
 `realssl status OUT_DIR --json` prints one line per run with `name`, `state`,
-`optimizer_step`, `total_optimizer_steps`, `seconds_since_update` and `error` (the message).
+`optimizer_step`, `total_optimizer_steps`, `seconds_since_update`, `activity`,
+`activity_seconds`, `activity_done`, `activity_total` and `error` (the message).
 
 ## result.json
 
@@ -197,8 +218,9 @@ predicts a normalized target, so those two are not on `train/loss`'s scale: igno
   (batches, larger with gradient accumulation), `epoch`, `train/loss`, `train/lr` (the rate
   for the next step), `train/grad_norm`, `train/input_seconds`
   (seconds of audio in the step, padding excluded; on several devices, the first one's share),
-  `train/throughput_audio_seconds_per_sec` (from the second step), and the objective's own
-  `train/<objective type>/...` values. After a validation they also repeat the latest
+  `train/throughput_audio_seconds_per_sec` (from the second step), `train/skipped_steps`
+  (optimizer steps skipped so far, including `nonfinite_policy: "skip"`), and the objective's
+  own `train/<objective type>/...` values. After a validation they also repeat the latest
   `val/...` values.
 - **Validation rows** have `"event": "validation"`, `optimizer_step`, `epoch` and the
   `val/...` values produced then: `val/loss`, `val/accuracy` for `sft`, and
