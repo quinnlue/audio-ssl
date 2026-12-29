@@ -62,8 +62,16 @@ class GumbelProductQuantizer(nn.Module):
         initialize_linear(self.weight_proj, config.initialization)
         nn.init.uniform_(self.codevectors)
 
-    def forward(self, x: torch.Tensor) -> QuantizerOutput:
-        """Quantize features with shape ``(B, N, input_dim)``."""
+    def forward(
+        self, x: torch.Tensor, mask_time_indices: torch.Tensor | None = None
+    ) -> QuantizerOutput:
+        """Quantize features with shape ``(B, N, input_dim)``.
+
+        ``mask_time_indices`` is a boolean ``(B, N)`` mask, ``True`` for masked
+        prediction positions. Both perplexities average over these positions
+        only, or over all positions without a mask. Every position is
+        quantized either way.
+        """
 
         if x.ndim != 3 or x.shape[-1] != self.input_dim:
             raise ValueError(
@@ -71,6 +79,11 @@ class GumbelProductQuantizer(nn.Module):
                 f"(B, T, {self.input_dim}), got {tuple(x.shape)}"
             )
         batch, time, _ = x.shape
+        if mask_time_indices is not None:
+            if mask_time_indices.shape != x.shape[:2]:
+                raise ValueError("mask_time_indices must match input batch/time shape")
+            if not mask_time_indices.any():
+                raise ValueError("mask_time_indices must select at least one position")
         logits = self.weight_proj(x).view(batch * time * self.num_groups, self.num_vars)
         temperature = self.temperature_scheduler.current_value()
         if self.training:
@@ -85,10 +98,13 @@ class GumbelProductQuantizer(nn.Module):
             probs = F.one_hot(indices, num_classes=self.num_vars).type_as(logits)
 
         soft_probs = torch.softmax(logits.float(), dim=-1)
-        avg_probs = soft_probs.view(batch * time, self.num_groups, self.num_vars).mean(dim=0)
-        prob_perplexity = _perplexity(avg_probs).sum()
-        hard_probs = probs.view(batch * time, self.num_groups, self.num_vars).float().mean(dim=0)
-        code_perplexity = _perplexity(hard_probs).sum()
+        soft_probs = soft_probs.view(batch * time, self.num_groups, self.num_vars)
+        hard_probs = probs.view(batch * time, self.num_groups, self.num_vars).float()
+        if mask_time_indices is not None:
+            selected = mask_time_indices.reshape(-1)
+            soft_probs, hard_probs = soft_probs[selected], hard_probs[selected]
+        prob_perplexity = _perplexity(soft_probs.mean(dim=0)).sum()
+        code_perplexity = _perplexity(hard_probs.mean(dim=0)).sum()
 
         codevectors = self.codevectors.view(1, self.num_groups, self.num_vars, self.var_dim)
         quantized = probs.view(batch * time, self.num_groups, self.num_vars, 1) * codevectors

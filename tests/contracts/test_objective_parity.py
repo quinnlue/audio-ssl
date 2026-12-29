@@ -295,7 +295,7 @@ def _masked_speech_outputs(objective, batch):
             targets=targets, time_mask_indices=time_mask, mask=projected.mask,
         )
 
-    quantizer = objective.quantizer(prepared.x)
+    quantizer = objective.quantizer(prepared.x, time_mask)
     candidates = objective.project_q(quantizer.quantized)
     negatives = []
     for row, mask in zip(candidates, time_mask, strict=True):
@@ -308,6 +308,8 @@ def _masked_speech_outputs(objective, batch):
     assert config.cross_sample_negatives == 0
     choices = torch.cat((candidates[time_mask].unsqueeze(1), torch.stack(negatives)), dim=1)
     logits = F.cosine_similarity(hidden[time_mask].unsqueeze(1).float(), choices.float(), dim=-1)
+    same = (choices[:, 1:] == choices[:, :1]).all(-1)
+    logits = torch.cat((logits[:, :1], logits[:, 1:].masked_fill(same, -torch.inf)), dim=1)
     return SimpleNamespace(
         logits=logits / config.logit_temp,
         targets=torch.zeros(logits.shape[0], dtype=torch.long),
@@ -351,6 +353,11 @@ def test_objective_training_matches_reference_criterion(case, parity_precision):
             if not hasattr(sampled, name):
                 continue
             observed = getattr(sampled, name)
+            if case.type == "wav2vec2" and name == "logits":
+                # Negatives equal to the positive are -inf in both; compare the rest.
+                excluded = expected.isneginf()
+                assert torch.equal(observed.isneginf(), excluded), f"step {step} {name}"
+                observed, expected = observed[~excluded], expected[~excluded]
             if expected.is_floating_point():
                 parity_precision.close(observed, expected, label=f"step {step} {name}")
             else:

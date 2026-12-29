@@ -98,7 +98,9 @@ class Wav2Vec2Objective(Objective):
         ``batch.mask`` follows the default convention: ``True`` means valid.
         ``time_mask_indices`` in the output is objective-specific: ``True``
         means the token was selected as a masked prediction position. Contrastive
-        logits have shape ``(num_masked, 1 + K)``.
+        logits have shape ``(num_masked, 1 + K)``; negatives equal to the
+        positive have the logit ``-inf``. The perplexities, and so the diversity
+        loss, average over the masked prediction positions only.
         """
 
         validate_waveform_batch(batch, owner="Wav2Vec2Objective")
@@ -116,7 +118,7 @@ class Wav2Vec2Objective(Objective):
         encoder_out = encoded.encoder_out
         time_mask_indices = encoded.time_mask
         raw_features = encoded.raw_features
-        quantizer_out = self.quantizer(encoded.prepared_tokens)
+        quantizer_out = self.quantizer(encoded.prepared_tokens, time_mask_indices)
         proj_hid = self.project_hid(encoder_out.z)
         proj_q = self.project_q(quantizer_out.quantized)
         contrastive_loss, logits, targets = wav2vec2_contrastive_loss(
