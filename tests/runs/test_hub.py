@@ -72,9 +72,15 @@ def fake(tmp_path, monkeypatch):
     prohibit_network(monkeypatch.setattr)
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     workspace = Path(__file__).resolve().parents[2]
-    monkeypatch.setenv(
-        "PYTHONPATH", os.pathsep.join([str(inject), str(workspace), str(workspace / "tests")])
-    )
+    ordered = [str(inject)]
+    for item in os.environ.get("PYTHONPATH", "").split(os.pathsep):
+        if item and item not in ordered:
+            ordered.append(item)
+    for item in (workspace / "src", workspace, workspace / "tests"):
+        path = str(item)
+        if path not in ordered:
+            ordered.append(path)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(ordered))
     yield FakeHub(root)
     assert not (root / "network-attempt").exists()
 
