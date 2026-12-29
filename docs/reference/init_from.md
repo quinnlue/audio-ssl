@@ -7,6 +7,7 @@
 ```text
 checkpoint (str, required)
 resolved_checkpoint (str)
+resolved_checkpoint_from (str)
 ```
 
 ## pretrained

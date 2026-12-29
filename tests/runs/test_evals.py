@@ -731,7 +731,10 @@ def test_sys_exit_in_eval_fails_the_eval_not_training(tmp_path: Path) -> None:
     assert payload["error"]["type"] == "SystemExit"
 
 
-def test_legacy_checkpoint_snapshot_resumes_and_evaluates(tmp_path: Path) -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+def test_checkpoint_snapshot_resumes_and_evaluates_after_seed_is_gone(
+    tmp_path: Path, legacy: bool
+) -> None:
     plugin = tmp_path / "legacy_eval.py"
     plugin.write_text(
         "from audiotrainer.evals import Eval, register_eval\n"
@@ -757,8 +760,11 @@ def test_legacy_checkpoint_snapshot_resumes_and_evaluates(tmp_path: Path) -> Non
     ) == 4
     saved_path = run_dir / "config.json"
     saved = json.loads(saved_path.read_text())
-    del saved["init_from"]["resolved_checkpoint"]
-    saved_path.write_text(json.dumps(saved), encoding="utf-8")
+    assert saved["init_from"]["resolved_checkpoint_from"] == "seed.pt"
+    if legacy:
+        del saved["init_from"]["resolved_checkpoint"]
+        del saved["init_from"]["resolved_checkpoint_from"]
+        saved_path.write_text(json.dumps(saved), encoding="utf-8")
     seed.unlink()
     (run_dir / "inputs.json").unlink()  # A folder that old recorded no inputs.
 

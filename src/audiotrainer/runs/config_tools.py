@@ -149,8 +149,9 @@ def _fields_schema(
             entry["default"] = _json_safe_tree(default)
         members[field.name] = entry
     if cls is InitFromCheckpoint:
-        # Written by show and config.json; it may be left out but not set to null.
+        # Written by show and config.json. Omit unavailable values.
         members["resolved_checkpoint"] = {"type": "str", "required": False}
+        members["resolved_checkpoint_from"] = {"type": "str", "required": False}
     return members
 
 

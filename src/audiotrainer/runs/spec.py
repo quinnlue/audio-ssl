@@ -57,6 +57,7 @@ class InitFromPretrained:
 class InitFromCheckpoint:
     checkpoint: str
     resolved_checkpoint: str | None = None
+    resolved_checkpoint_from: str | None = field(default=None, compare=False)
     source_label: str = field(default="run config", compare=False, repr=False)
 
     @property
@@ -126,8 +127,9 @@ class RunSpec:
         With ``resolved``, fill in the operational run and eval defaults too.
         Importable module names are unchanged. Checkpoint paths retain their original
         spelling for identity. Existing resolved locations are preserved. Paths
-        relative to the config are recorded as absolute paths, and home-relative
-        paths are expanded during initialization.
+        relative to the config are recorded as absolute paths alongside the
+        spelling they were resolved from. Home-relative paths are expanded during
+        initialization.
         """
 
         return {
@@ -615,7 +617,9 @@ def _validate_init_from(value: Any, file_label: str) -> list[str]:
     if not isinstance(value, Mapping):
         return [f"{file_label}: init_from must be a mapping or null, got {value!r}"]
     keys = set(value)
-    allowed = frozenset({"pretrained", "checkpoint", "resolved_checkpoint"})
+    allowed = frozenset({
+        "pretrained", "checkpoint", "resolved_checkpoint", "resolved_checkpoint_from",
+    })
     if keys - allowed:
         return _unknown_keys(value, allowed, file_label, "init_from")
     has_pretrained = "pretrained" in value
@@ -624,11 +628,11 @@ def _validate_init_from(value: Any, file_label: str) -> list[str]:
         return [
             f"{file_label}: init_from must set exactly one of pretrained and checkpoint, got {value!r}"
         ]
-    if "resolved_checkpoint" in value and not has_checkpoint:
-        return [
-            f"{file_label}: init_from.resolved_checkpoint="
-            f"{value['resolved_checkpoint']!r} requires init_from.checkpoint"
-        ]
+    for key in ("resolved_checkpoint", "resolved_checkpoint_from"):
+        if key in value and not has_checkpoint:
+            return [
+                f"{file_label}: init_from.{key}={value[key]!r} requires init_from.checkpoint"
+            ]
     if has_pretrained:
         name = value["pretrained"]
         try:
@@ -651,7 +655,14 @@ def _validate_init_from(value: Any, file_label: str) -> list[str]:
                     f"{file_label}: init_from.resolved_checkpoint must be a non-empty string, "
                     f"got {resolved!r}"
                 ]
-            if not _checkpoint_path_matches(checkpoint, resolved):
+            # Older configs only have the path suffix available for comparison.
+            resolved_from = value.get("resolved_checkpoint_from", checkpoint)
+            if not isinstance(resolved_from, str):
+                return [
+                    f"{file_label}: init_from.resolved_checkpoint_from must be str, "
+                    f"got {resolved_from!r}"
+                ]
+            if checkpoint != resolved_from or not _checkpoint_path_matches(checkpoint, resolved):
                 return [_checkpoint_mismatch(file_label, checkpoint, resolved)]
     return []
 
@@ -689,12 +700,17 @@ def _init_from_from_mapping(
     if "checkpoint" in value:
         checkpoint = value["checkpoint"]
         resolved = value.get("resolved_checkpoint")
+        resolved_from = value.get("resolved_checkpoint_from") if resolved is not None else None
         if resolved is None and not checkpoint.startswith("~"):
             absolute = str((config_dir / checkpoint).absolute())
             if absolute != checkpoint:
                 resolved = absolute
+                resolved_from = checkpoint
         return InitFromCheckpoint(
-            checkpoint=checkpoint, resolved_checkpoint=resolved, source_label=file_label
+            checkpoint=checkpoint,
+            resolved_checkpoint=resolved,
+            resolved_checkpoint_from=resolved_from,
+            source_label=file_label,
         )
     return None
 
@@ -991,12 +1007,16 @@ def _init_from_to_mapping(init_from: InitFrom | None) -> Any:
     payload = _init_from_identity_slice(init_from)
     if isinstance(init_from, InitFromCheckpoint):
         resolved = init_from.resolved_checkpoint
-        if resolved is not None:
-            payload["resolved_checkpoint"] = resolved
-        elif not init_from.checkpoint.startswith("~"):
+        resolved_from = init_from.resolved_checkpoint_from
+        if resolved is None and not init_from.checkpoint.startswith("~"):
             absolute = str(Path(init_from.checkpoint).absolute())
             if absolute != init_from.checkpoint:
-                payload["resolved_checkpoint"] = absolute
+                resolved = absolute
+                resolved_from = init_from.checkpoint
+        if resolved is not None:
+            payload["resolved_checkpoint"] = resolved
+            if resolved_from is not None:
+                payload["resolved_checkpoint_from"] = resolved_from
     return payload
 
 
