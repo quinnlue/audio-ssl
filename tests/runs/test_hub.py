@@ -436,3 +436,34 @@ def test_sigterm_cancels_upload_and_keeps_checkpoint(tmp_path, fake):
     record = json_object(run / "hub.json")["steps"]["step_00000001"]
     assert record["state"] == "interrupted" and record["attempts"] == 1
     assert (run / "checkpoints" / "step_00000001.pt").is_file()
+
+def test_resume_after_stop_publishes_final_checkpoint(tmp_path, fake):
+    config = _run_config(tmp_path / "config.json")
+    (fake.root / "block-step_00000001").touch()
+    (fake.root / "block-step_00000002").touch()
+    out = tmp_path / "runs"
+    run = out / "tiny-run"
+    process = subprocess.Popen(
+        [
+            sys.executable, "-m", "audiotrainer.runs.cli", "run",
+            str(config), "--out", str(out), "--cpu",
+        ],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 120
+        while not (run / "result.json").is_file():
+            assert process.poll() is None
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        _cmd("stop", run)
+        assert process.wait(timeout=30) == 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+    assert json_object(run / "status.json")["state"] == "stopped"
+    (fake.root / "block-step_00000001").unlink()
+    (fake.root / "block-step_00000002").unlink()
+    _cmd("run", config, "--out", out, "--cpu", "--resume-stopped")
+    assert (_tree(fake) / "step_00000002" / "meta.json").is_file()

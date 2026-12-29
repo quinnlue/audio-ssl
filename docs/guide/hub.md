@@ -161,7 +161,7 @@ The Hub step contains `weights.safetensors` with the objective tensors,
 file hashes, code hashes, the data fingerprint, the training Git commit, and
 available checkpoint metrics. The files appear together in one commit.
 
-The local run records upload attempts and any dropped steps in `hub.json`. If
+The local run records upload attempts and any dropped steps in `hub.json`. Resuming a stopped run publishes checkpoints that are still on disk. If
 the final wait expires, training can still end as `completed`. The log lists
 unpublished steps and gives the `realssl push` command. If the machine is
 lost, only checkpoints already published or copied elsewhere survive.

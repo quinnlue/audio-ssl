@@ -1441,6 +1441,12 @@ def execute_run(
                     torch.cuda.empty_cache()
         elif evals_only and (run_dir / "result.json").exists():
             result = RunResult.load(run_dir)
+            # Training already finished; a stop during the final upload leaves
+            # checkpoints unpublished. Resume must catch those up.
+            if run_config.hub is not None and is_main():
+                from audiotrainer.hub.uploads import push_run
+
+                push_run(run_dir, lambda: stop.requested)
 
         if result is None:
             return None, 1
