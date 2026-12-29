@@ -43,8 +43,8 @@ def compute_fingerprint(eval_obj: Any, spec: RunSpec) -> str:
     if getattr(eval_obj, "resolve_data", False) and getattr(eval_obj, "data", None) is None:
         data = f"run:{spec.data.fingerprint()}"
         # Saved run specs skip split checks. Validate before reusing a score.
-        if isinstance(spec.data, LocalAudioSource):
-            spec.data.validate()
+        if getattr(eval_obj, "_uses_labels", False) and isinstance(spec.data, LocalAudioSource):
+            spec.data.check_label_names()
         value = f"{value}|{data}" if value else data
     return value
 

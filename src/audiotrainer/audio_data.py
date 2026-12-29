@@ -26,7 +26,7 @@ from audiossl.data.dataset import (
     validate_audio_processor,
 )
 from audiossl.data.filters import check_filter_path, file_sha256
-from audiossl.data.format import AudioManifest, read_manifest
+from audiossl.data.format import read_manifest
 from audiossl.data.mixture import (
     FilteredSplit,
     check_distinct_keys,
@@ -46,23 +46,6 @@ INDEX_FILE = "data/index.npy"
 SUMMARY_FILE = "data/summary.json"
 
 
-def _check_label_names(splits: Sequence[tuple[Path, AudioManifest]]) -> None:
-    # Once checked, the longest list covers every index named by earlier splits.
-    reference_path = None
-    reference_names: tuple[str, ...] = ()
-    for path, manifest in splits:
-        names = manifest.label_names
-        for index, (expected, actual) in enumerate(zip(reference_names, names)):
-            if expected != actual:
-                raise ValueError(
-                    f"label_names differ at index {index}: {reference_path} has {expected!r}, "
-                    f"but {path} has {actual!r}. Rewrite the splits so each shared label ID "
-                    "refers to the same class in both folders."
-                )
-        if len(names) > len(reference_names):
-            reference_path, reference_names = path, names
-
-
 class LocalAudioSource(DataSource):
     """What the sources reading ``realssl.audio`` folders share."""
 
@@ -80,6 +63,23 @@ class LocalAudioSource(DataSource):
 
     def check_objective(self, objective: object) -> None:
         """Reject an objective that the data cannot feed."""
+        if getattr(objective, "type", None) == "sft":
+            self.check_label_names()
+
+    def check_label_names(self) -> None:
+        """Check label IDs when the caller uses labels across splits."""
+
+    def _check_val_label_names(self, train: Path, names: tuple[str, ...]) -> None:
+        val = self._path("val")
+        if val is None or not names:
+            return
+        for index, (expected, actual) in enumerate(zip(names, read_manifest(val).label_names)):
+            if expected != actual:
+                raise ValueError(
+                    f"label_names differ at index {index}: {train} has {expected!r}, "
+                    f"but {val} has {actual!r}. Rewrite the splits so each shared label ID "
+                    "refers to the same class in both folders."
+                )
 
     def _path(self, split: str) -> Path | None:
         written = getattr(self, split)
@@ -87,15 +87,14 @@ class LocalAudioSource(DataSource):
             return None
         return Path(getattr(self, f"resolved_{split}") or written).expanduser()
 
-    def _check_split(self, field: str, written: str, path: Path) -> AudioManifest:
+    def _check_split(self, field: str, written: str, path: Path) -> None:
         try:
-            manifest = read_manifest(path)
+            read_manifest(path)
             for filename in ("dataset_info.json", "state.json"):
                 if not (path / filename).is_file():
                     raise ValueError(f"{path / filename}: expected a file written by save_to_disk")
         except ValueError as exc:
             raise ValueError(f"{field}={written!r}: {exc}") from exc
-        return manifest
 
     def _open(self, field: str, written: str, path: Path, resolved_field: str) -> Path:
         """Check a split that is about to be read. A run folder loads without it, so it may be gone."""
@@ -188,13 +187,16 @@ class AudioDataSource(LocalAudioSource):
 
     def validate(self) -> None:
         crop_sample_count(self.sample_rate, self.crop_seconds)
-        splits = []
         for split in _SPLITS:
             path = self._path(split)
             if path is not None:
-                splits.append((path, self._check_split(f"data.{split}", getattr(self, split), path)))
-        _check_label_names(splits)
+                self._check_split(f"data.{split}", getattr(self, split), path)
         self._check_filters("data.filters", self._filter_paths())
+
+    def check_label_names(self) -> None:
+        if self.val is not None:
+            train = self._path("train")
+            self._check_val_label_names(train, read_manifest(train).label_names)
 
     def fingerprint(self) -> str:
         """Hash the content hashes, filter files and loading options. Reads no audio."""
@@ -411,6 +413,17 @@ class MixtureDataSource(LocalAudioSource):
                 f"data.sources have different label_names {names}; an sft objective needs "
                 "every source to use the same classes"
             )
+        if names:
+            self._check_val_label_names(self._source_path(0), next(iter(names.values())))
+
+    def check_label_names(self) -> None:
+        if self.val is None or not self.sources:
+            return
+        paths = [self._source_path(i) for i in range(len(self.sources))]
+        names = [read_manifest(path).label_names for path in paths]
+        # Mixture batches carry labels only when the sources use the same class list.
+        if all(source_names == names[0] for source_names in names):
+            self._check_val_label_names(paths[0], names[0])
 
     def _source_path(self, number: int) -> Path:
         resolved = self.resolved_sources and self.resolved_sources[number]
@@ -434,22 +447,18 @@ class MixtureDataSource(LocalAudioSource):
             )
         if not self.sources:
             raise ValueError("data.sources=[], expected at least one source")
-        splits = []
         for i, source in enumerate(self.sources):
             field = f"data.sources[{i}]"
             if not 0 < source.weight < math.inf:
                 raise ValueError(f"{field}.weight={source.weight!r}, expected a positive number")
-            path = self._source_path(i)
-            splits.append((path, self._check_split(f"{field}.path", source.path, path)))
+            self._check_split(f"{field}.path", source.path, self._source_path(i))
             self._check_filters(f"{field}.filters", self._source_filters(i))
         try:
             integer_weights([source.weight for source in self.sources])
         except ValueError as exc:
             raise ValueError(f"data.sources: {exc}") from exc
         if self.val is not None:
-            path = self._path("val")
-            splits.append((path, self._check_split("data.val", self.val, path)))
-        _check_label_names(splits)
+            self._check_split("data.val", self.val, self._path("val"))
 
     def fingerprint(self) -> str:
         """Hash the recipe, content hashes, filter files and seed. Reads no audio.

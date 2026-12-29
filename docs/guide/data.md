@@ -55,10 +55,11 @@ from `audiossl.data`.
 - It never writes into a non-empty folder. The split appears only when it is complete; a
   killed write can leave a hidden `.<name>-partial-*` folder beside it, which you can delete.
 
-Use the same class name for each label ID shared by train and validation. The lists can
-have different lengths if they agree at every shared index. If a split has no class names,
-there are no indices to compare. `realssl check` and `realssl run` check this before training,
-including for data supplied to a linear probe or supervised fine-tuning eval.
+Supervised training (`sft`), linear probes, and supervised fine-tuning evals require train
+and validation to use the same class name for each label ID they both name. The lists can
+have different lengths if they agree at every shared index. A split without class names
+has no indices to compare. `realssl check` and `realssl run` check this before training.
+Self-supervised training with no supervised eval on its data allows independent class lists.
 
 `decoder` says how to read the bytes:
 

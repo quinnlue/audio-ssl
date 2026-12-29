@@ -55,9 +55,11 @@ to `val`: leave unwanted clips out when you write the validation split. A row's 
 | `val` | no | One split, used as it is |
 
 Filters do not apply to a mixture's `val` either. It is one folder, so write one validation
-split that holds the clips you want from all sources, with unique keys. Wherever two sources,
-or a source and `val`, both name a label ID, they must use the same class name. The lists can
-have different lengths if they agree at every shared index.
+split that holds the clips you want from all sources, with unique keys. For supervised
+training (`sft`), a linear probe, or a supervised fine-tuning eval, the sources' shared
+class list must agree with `val` at every label ID both lists name. The validation list
+can be shorter or longer. Self-supervised training with no supervised eval on the mixture
+allows independent class lists.
 
 Weights are relative: `0.7, 0.3` and `7, 3` give the same order. The two units give very
 different mixes when clip lengths differ, so there is no default.
@@ -122,8 +124,7 @@ ordinary sampler, including partial batches, gradient accumulation, and the conf
   After editing a filter file, start a new run or restore the original file.
 - `linear_probe` on the run's own data reads every kept row once; weights do not apply.
 - Labels are used only if every source has a `label` column with the same `label_names`.
-  Mixtures with missing labels or compatible but different class lists carry no labels in
-  training batches, and an `sft` objective requires labels and identical class lists.
+  Otherwise batches carry none, and an `sft` objective is refused.
 - Filter paths, like data paths, are read from the config file's folder.
 
 ## Example

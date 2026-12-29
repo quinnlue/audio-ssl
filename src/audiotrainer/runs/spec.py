@@ -410,8 +410,18 @@ def _parse_run_spec(
                 validate_audio_teacher(train.objective, data.sample_rate)
         if data_must_exist or not local:
             _call_validate(data)
-            if local and train is not None:
-                data.check_objective(train.objective)
+            if local:
+                if train is not None:
+                    data.check_objective(train.objective)
+                for index, request in checked_evals:
+                    if (
+                        getattr(request.eval, "_uses_labels", False)
+                        and getattr(request.eval, "data", None) is None
+                    ):
+                        _validate_plugin(
+                            data, file_label, f"evals[{index}].data", errors,
+                            data.check_label_names, source_path="data",
+                        )
 
     if data is not None:
         _validate_plugin(data, file_label, "data", errors, check_data, source_path="data")
@@ -523,6 +533,8 @@ def _check_eval(
             data.prepare(config_dir, processor)
         if must_exist or not local:
             _call_validate(data)
+            if local and getattr(instance, "_uses_labels", False):
+                data.check_label_names()
         if local:
             resolved = {name: getattr(data, name) for name in sorted(data.operational_fields)}
             instance.data.update({key: value for key, value in resolved.items() if value})
