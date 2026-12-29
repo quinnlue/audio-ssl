@@ -125,8 +125,6 @@ model.safetensors
 differently augmented copies, so they also need an [augmentor](#augmentation). Without one the
 config validates but the run fails.
 
-The DINO head L2-normalizes its bottleneck and scores unit-norm prototypes, so its logits are cosine similarities.
-
 `hubert` needs one token every 20 ms, like its teacher, so it needs the waveform front end of
 wav2vec2 and replaces the whole `train` section. The teacher is pinned to a commit of its
 Hugging Face repository (`teacher.encoder_revision`) and downloaded on first use. It also
