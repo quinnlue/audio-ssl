@@ -316,8 +316,8 @@ value, training logs a warning and starts looking for the best value again.
 Check the monitor name in the logs. A missing built-in metric stops training at
 the first validation or epoch end that checks it. The error lists the available
 metrics. Custom validation, scheduled eval, objective, and throughput metrics can
-appear later. A missing value for one of those monitors gives a warning and training
-continues.
+appear later. If the validation or eval that should give the monitor runs without it,
+training logs a warning and continues. Results of other evals do not matter.
 At train end, training warns if there is no best checkpoint and explains why.
 `realssl check` can report a validation monitor typo when its smoke steps reach
 the scheduled validation.

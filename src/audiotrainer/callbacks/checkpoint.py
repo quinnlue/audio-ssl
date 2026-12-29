@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -32,6 +32,16 @@ def _atomic_save(payload: dict[str, Any], dst: Path) -> None:
         fp.flush()
         os.fsync(fp.fileno())
     os.replace(tmp, dst)
+
+
+def missing_monitor_message(monitor: str, keys: Iterable[str], where: str = "") -> str:
+    available = ", ".join(sorted(keys)) or "(none)"
+    return f"Checkpoint monitor {monitor!r} was missing{where}. Available metrics: {available}"
+
+
+def _val_source(key: str) -> str | None:
+    """The eval name in ``val/<eval>/<metric>``, or ``None`` for ``val/<metric>``."""
+    return key.split("/")[1] if key.count("/") > 1 else None
 
 
 def build_checkpoint_payload(
@@ -162,6 +172,8 @@ class Checkpoint(Callback):
             reason = f"monitor {monitor!r} produced no finite values"
         else:
             reason = self._missing_monitor or f"monitor {monitor!r} was never evaluated"
+            if self._missing_monitor is None and state.last_val_metrics:
+                reason += f". Available metrics: {', '.join(sorted(state.last_val_metrics))}"
         logger.warning("best.pt was not written: %s", reason)
 
     def on_validation_end(self, state: TrainerState) -> None:
@@ -261,11 +273,9 @@ class Checkpoint(Callback):
         if monitor.startswith("val/"):
             metrics = state.last_produced_val_metrics
             metric = metrics.get(monitor)
-            if metric is None:
-                self._report_missing_monitor(
-                    state, set(metrics),
-                    optional=not state.fixed_validation_metrics or monitor.count("/") > 1,
-                )
+            # Validation and each eval report separately. Only one of them has the monitor.
+            if metric is None and any(_val_source(key) == _val_source(monitor) for key in metrics):
+                self._report_missing_monitor(state, set(metrics), optional=True)
             return metric
 
         metrics = state.last_metrics
@@ -298,11 +308,7 @@ class Checkpoint(Callback):
         self, state: TrainerState, keys: set[str], *, optional: bool, partial: bool = False,
     ) -> None:
         where = " on some ranks" if partial else ""
-        available = ", ".join(sorted(keys)) or "(none)"
-        message = (
-            f"Checkpoint monitor {self.config.monitor!r} was missing{where}. "
-            f"Available metrics: {available}"
-        )
+        message = missing_monitor_message(self.config.monitor, keys, where)
         if not state.training_finished:
             if not optional:
                 raise ValueError(message)

@@ -10,6 +10,7 @@ from ..evaluation import ClassificationEvaluator, Evaluator, ObjectiveLossEvalua
 from ..evals.rng import isolate_random_state
 from ..state import TrainerState
 from .callback import Callback
+from .checkpoint import missing_monitor_message
 
 
 class ValidationCallback(Callback):
@@ -96,11 +97,18 @@ class ValidationCallback(Callback):
         merged.update(produced)
         state.last_val_metrics = merged
         self._last_val_step = state.optimizer_step
-        state.fixed_validation_metrics = payload["fixed_metrics"]
-        try:
-            self.emit("validation_end")
-        finally:
-            state.fixed_validation_metrics = False
+        if payload["fixed_metrics"] and not state.training_finished:
+            self._check_monitor(state, produced)
+        self.emit("validation_end")
+
+    @staticmethod
+    def _check_monitor(state: TrainerState, produced: dict[str, float]) -> None:
+        """Stop on a misspelt ``val/<metric>``: a built-in evaluator never adds one later."""
+        config = state.run_config.checkpoint
+        if config is None or not config.save_best or config.monitor in produced:
+            return
+        if config.monitor.startswith("val/") and config.monitor.count("/") == 1:
+            raise ValueError(missing_monitor_message(config.monitor, produced))
 
     def state_dict(self) -> dict[str, Any]:
         return {"last_val_step": self._last_val_step}

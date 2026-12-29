@@ -104,9 +104,12 @@ Hook fire points are precise. New callbacks must respect them:
 ---
 
 `Checkpoint` reads training metrics at epoch end and reads newly produced validation
-metrics after each validation. A missing fixed metric is an error during training.
-Custom validation, objective, scheduled eval, and throughput metrics can be delayed. Their absence
-warns once and allows the run to continue. Training ranks skip an observation together
+metrics after each validation. A missing fixed metric is an error during training;
+`ValidationCallback` raises it for the built-in evaluators. Custom validation, objective,
+scheduled eval, and throughput metrics can be delayed. Their absence warns once and allows
+the run to continue. Validation and each scheduled eval report separately, so a result
+without the monitor counts as missing only if it comes from the monitor's own source:
+`val/<metric>` from validation, `val/<eval>/<metric>` from that eval. Training ranks skip an observation together
 if a rank lacks the metric or reports a non-finite value. Validation metrics come from
 rank 0 and are broadcast. During train-end hooks, missing monitors only contribute to
 the warning after final evals if there is no best checkpoint.
@@ -141,7 +144,6 @@ class TrainerState:
     # Validation telemetry — owned by ValidationCallback and in-training evals
     last_val_metrics: dict[str, float]
     last_produced_val_metrics: dict[str, float]
-    fixed_validation_metrics: bool  # True while a built-in evaluator's result is emitted
 
     # save_best tracking — owned by the Checkpoint callback
     best_metric: float | None

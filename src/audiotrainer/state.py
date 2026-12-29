@@ -57,7 +57,6 @@ class TrainerState:
     # --- validation telemetry (owned by ValidationCallback / in-training evals)
     last_val_metrics: dict[str, float] = field(default_factory=dict)
     last_produced_val_metrics: dict[str, float] = field(default_factory=dict)
-    fixed_validation_metrics: bool = field(default=False, kw_only=True)
 
     # --- save_best tracking (owned by Checkpoint callback) --------------
     best_metric: float | None = None
