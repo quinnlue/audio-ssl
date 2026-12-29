@@ -49,6 +49,7 @@ class SFTObjective(Objective):
         if config.freeze_backbone:
             for parameter in self.model.parameters():
                 parameter.requires_grad_(False)
+            self.model.eval()
 
         with runtime_seed_scope(model.config.runtime, "objective/sft"):
             self.head = ClassificationHead(
@@ -57,6 +58,14 @@ class SFTObjective(Objective):
                 config=config.head,
             )
         apply_runtime_to_module(self.head, model.applied_runtime)
+
+    def train(self, mode: bool = True):
+        """Set objective mode while keeping a frozen backbone in eval mode."""
+
+        super().train(mode)
+        if self.config.freeze_backbone:
+            self.model.eval()
+        return self
 
     def forward(self, batch: AudioBatch) -> SFTOutput:
         validate_waveform_batch(batch, owner="SFTObjective")

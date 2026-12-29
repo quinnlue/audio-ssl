@@ -309,8 +309,9 @@ tiny-sft: completed
 "val/accuracy": ...
 ```
 
-`freeze_backbone: true` trains only the classifier. `backbone_lr_scale` gives the model a
-smaller learning rate than the classifier.
+`freeze_backbone: true` trains only the classifier and keeps the model in eval mode: no dropout,
+and BatchNorm uses its saved statistics without updating them. `backbone_lr_scale` gives the
+model a smaller learning rate than the classifier.
 
 ## Common errors
 
