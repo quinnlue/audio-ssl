@@ -17,8 +17,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from audiossl.distributed import is_main, rank as dist_rank
-
+from audiossl.distributed import is_main
+from audiossl.distributed import rank as dist_rank
 from audiotrainer.runs.files import write_json_atomic
 
 ACTIVITIES = frozenset(
@@ -167,7 +167,9 @@ def wrap_worker_init(existing):
     return wrapped
 
 
-def loader_timeout_error(exc: BaseException, timeout_seconds: float, num_workers: int) -> RuntimeError | None:
+def loader_timeout_error(
+    exc: BaseException, timeout_seconds: float, num_workers: int,
+) -> RuntimeError | None:
     if num_workers <= 0 or not timeout_seconds:
         return None
     text = str(exc).lower()
