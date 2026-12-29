@@ -25,8 +25,9 @@ class UFOObjective(Objective):
     Requires a patch-grid tokenizer and an embedding with a prefix (CLS)
     token. Inverse block masking runs between the embedding's ``position``
     and ``finalize`` stages, so the prefix token, entry normalization, and
-    dropout are applied to the visible tokens only. Padding patches are
-    neither preferred for the student view nor scored in either loss.
+    dropout are applied to the visible tokens only. Each clip is masked at
+    ``mask_ratio`` of its own valid patches. Padding patches are never shown
+    to the student nor scored in either loss.
     """
 
     uses_generator = True
@@ -142,7 +143,7 @@ class UFOObjective(Objective):
                 num_masks, dim=0
             )
 
-        _, removal_mask, ids_restore, ids_keep = inverse_block_masking(
+        visible_mask, removal_mask, ids_restore, ids_keep = inverse_block_masking(
             batch_size=patch_tokens.shape[0],
             time_patches=layout.time_patches,
             frequency_patches=layout.frequency_patches,
@@ -155,7 +156,8 @@ class UFOObjective(Objective):
 
         dim = patch_tokens.shape[-1]
         kept_patches = torch.gather(patch_tokens, 1, ids_keep.unsqueeze(-1).expand(-1, -1, dim))
-        kept_mask = torch.gather(patch_mask, 1, ids_keep)
+        # Short clips see fewer patches than there are slots; the rest are masked.
+        kept_mask = torch.gather(visible_mask, 1, ids_keep)
         student_encoded = self.model.encode_embedded(
             embedding.finalize(AudioBatch(x=kept_patches, mask=kept_mask, positions=ids_keep))
         )
@@ -167,6 +169,7 @@ class UFOObjective(Objective):
             student_visible_patches,
             mask_token=self.mask_token,
             ids_restore=ids_restore,
+            kept_mask=kept_mask,
         )
         prediction = self.decoder(restored_patches, layout=layout)
 

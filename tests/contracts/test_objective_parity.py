@@ -247,10 +247,13 @@ def _ufo_outputs(objective, batch):
         valid_mask=valid,
     )
     rows = torch.arange(keep.shape[0])[:, None]
-    visible = AudioBatch(x=patches[rows, keep], mask=valid[rows, keep], positions=keep)
+    seen = ~removed[rows, keep]
+    visible = AudioBatch(x=patches[rows, keep], mask=seen, positions=keep)
     encoded = model.encode_embedded(embedding.finalize(visible))
     restored = objective.mask_token.expand_as(patches).clone()
-    restored[rows, keep] = encoded.z[:, encoded.num_prefix_tokens:]
+    restored[rows.expand_as(keep)[seen], keep[seen]] = (
+        encoded.z[:, encoded.num_prefix_tokens:][seen]
+    )
     x = restored.unflatten(1, (layout.time_patches, layout.frequency_patches))
     for conv, norm, activation in zip(
         objective.decoder.layers[::3], objective.decoder.layers[1::3],
