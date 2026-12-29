@@ -735,10 +735,12 @@ def test_sys_exit_in_eval_fails_the_eval_not_training(tmp_path: Path) -> None:
 def test_checkpoint_snapshot_resumes_and_evaluates_after_seed_is_gone(
     tmp_path: Path, legacy: bool
 ) -> None:
+    # Registrations last for the whole process, so each case needs its own name.
+    eval_name = f"legacy_score_{legacy}".lower()
     plugin = tmp_path / "legacy_eval.py"
     plugin.write_text(
         "from audiotrainer.evals import Eval, register_eval\n"
-        "@register_eval('legacy_score')\n"
+        f"@register_eval('{eval_name}')\n"
         "class Score(Eval):\n"
         "    def run(self, model, ctx):\n"
         "        return {'score': 1.0}\n",
@@ -774,7 +776,7 @@ def test_checkpoint_snapshot_resumes_and_evaluates_after_seed_is_gone(
     assert result is not None and result.optimizer_steps == 2
 
     eval_file = tmp_path / "eval.json"
-    eval_payload = {"type": "legacy_score", "plugins": [str(plugin)]}
+    eval_payload = {"type": eval_name, "plugins": [str(plugin)]}
     eval_file.write_text(json.dumps(eval_payload), encoding="utf-8")
     assert _cli_eval(run_dir, eval_file) == 0
 
