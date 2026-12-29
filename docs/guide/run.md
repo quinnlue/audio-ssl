@@ -142,12 +142,14 @@ ends ([model.md](model.md) shows how to load it).
 | `evaluating` | Training done, evals in progress | Same, but does not train again |
 | `completed` | Training and evals done | Skips it; runs only evals without an up-to-date result |
 | `interrupted` | Stopped by Ctrl-C or SIGTERM after saving | Resumes |
-| `failed` | Training raised an error, or its process was killed | Skips it unless `--retry-failed` |
+| `failed` | Training raised an error, or its process was killed without a stop request | Skips it unless `--retry-failed` |
 | `evals_failed` | Training done, an eval failed | Skips it unless `--retry-failed`, which only reruns evals |
 | `stopped` | Stopped on request (`realssl stop`) | Skips it unless `--resume-stopped` |
 
 `realssl stop RUN_DIR... --reason "text"` asks runs to stop and keep a checkpoint
 ([monitoring.md](monitoring.md#requesting-a-stop)).
+`realssl stop RUN_DIR --kill-after SECONDS` waits, then ends a run that never reads the
+request ([monitoring.md](monitoring.md#ending-a-hung-run)). Resume it with `--resume-stopped`.
 
 `realssl status` shows `interrupted` for a `running` run whose process is gone (for example
 after a reboot), even though `status.json` still says `running`. While a run is alive it also
@@ -229,6 +231,8 @@ an epoch is long.
 - If the machine or the whole queue dies, the next `realssl run` resumes the run.
 - If only the training process is killed (`kill -9`, out of memory), the queue marks the run
   `failed`. `--retry-failed` resumes it.
+- If `realssl stop --kill-after` ended a hung run, the state is `stopped` with `"ended": "killed"`.
+  `--resume-stopped` continues from the last checkpoint.
 
 If only the `realssl run` process is killed, its training processes keep going. A second
 `realssl run` reports them as `already running` and leaves them alone.

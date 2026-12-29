@@ -35,10 +35,20 @@ logger = logging.getLogger(__name__)
 def _worker_init_fn(worker_id: int) -> None:
     worker_seed = torch.initial_seed() % 2**31
     torch.manual_seed(worker_seed + worker_id)
+    _register_data_worker(worker_id)
+
+
+def _register_data_worker(worker_id: int) -> None:
+    try:
+        from audiotrainer.runs.processes import register_data_worker
+
+        register_data_worker(worker_id)
+    except Exception:
+        return
 
 
 def _prepare_loader(loader: DataLoader, config) -> DataLoader:
-    """Apply worker timeout and stack/sidecar init without changing samples."""
+    """Apply worker timeout, process identity, and stack dumps without changing samples."""
 
     workers = int(getattr(loader, "num_workers", 0) or 0)
     if workers <= 0:
@@ -46,12 +56,19 @@ def _prepare_loader(loader: DataLoader, config) -> DataLoader:
     timeout = float(getattr(config, "timeout_seconds", 0) or 0)
     if timeout:
         loader.timeout = timeout
-    existing = loader.worker_init_fn
-    if existing is None:
-        existing = _worker_init_fn
-    from audiotrainer.runs.activity import wrap_worker_init
+    previous = loader.worker_init_fn
 
-    loader.worker_init_fn = wrap_worker_init(existing)
+    def _init(worker_id: int, previous=previous) -> None:
+        from audiotrainer.runs.activity import prepare_data_worker
+
+        prepare_data_worker()
+        if previous is None:
+            _worker_init_fn(worker_id)
+            return
+        previous(worker_id)
+        _register_data_worker(worker_id)
+
+    loader.worker_init_fn = _init
     return loader
 
 

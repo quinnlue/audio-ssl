@@ -25,6 +25,7 @@ from audiotrainer.runs.execute import (
     _write_config,
     check_publishable,
     inspect_run,
+    persist_killed_stop,
     stop_queued_run,
     update_hub_settings,
 )
@@ -739,6 +740,11 @@ def _reconcile_finished_run(
         )
         return "failed"
     if code < 0:
+        if read_stop_request(run_dir) is not None:
+            persist_killed_stop(run_dir)
+            status = _read_json(run_dir / "status.json") or {}
+            if status.get("state") == "stopped":
+                return "stopped"
         signum = -code
         _mark_failed(
             run_dir,
@@ -755,6 +761,11 @@ def _reconcile_finished_run(
             error_type="WorkerBusy",
         )
         return "failed"
+    if read_stop_request(run_dir) is not None and state in {"running", "evaluating", "pending", "interrupted"}:
+        persist_killed_stop(run_dir)
+        status = _read_json(run_dir / "status.json") or {}
+        if status.get("state") == "stopped":
+            return "stopped"
     _mark_failed(
         run_dir,
         spec,

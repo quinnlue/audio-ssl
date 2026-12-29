@@ -133,7 +133,7 @@ def launch_training_ranks(
     # Torchrun's callable workers inherit the launcher group, so a queue-wide
     # forced stop also reaches ranks and their DataLoader children.
     owns_group = os.getpid() == os.getpgrp()
-    env = {**os.environ, _LAUNCHER_PARENT: str(os.getpid())}
+    env = {**os.environ, _LAUNCHER_PARENT: str(os.getpid()), "REALSSL_RUN_DIR": str(run_dir)}
     proc = subprocess.Popen(cmd, start_new_session=not owns_group, env=env)
     try:
         while proc.poll() is None:
@@ -164,6 +164,11 @@ def _launch() -> None:
 
     _bind_to_parent(int(os.environ[_LAUNCHER_PARENT]))
     os.environ[_RANK_PARENT] = str(os.getpid())
+    run_dir = os.environ.get("REALSSL_RUN_DIR")
+    if run_dir:
+        from audiotrainer.runs.processes import register_run_process
+
+        register_run_process(run_dir, role="launcher")
     main()
 
 

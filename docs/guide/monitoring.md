@@ -138,6 +138,34 @@ long-mae: completed
 - A normal rerun skips a `stopped` run, and stopped runs do not make the exit code fail.
   `--resume-stopped` continues it. `realssl eval` can score it if it has a checkpoint.
 
+## Ending a hung run
+
+`realssl stop` is read between optimizer steps. A run that hangs never reads it.
+`realssl stop RUN_DIR --kill-after SECONDS` writes the same request and waits. A healthy
+run still saves `checkpoints/last.pt` and stops. When the time is over, the command asks
+for stacks from processes that announced `stack_signal`, waits 2 seconds, then ends only
+this run's processes: the worker, the DDP launcher, ranks, DataLoader workers, and their
+descendants such as a Hub upload. Other runs of the same queue go on.
+
+The command checks each PID against the start time recorded for this run (`/proc/<pid>/stat`
+field 22) before it sends a signal, so a reused PID is left alone. It does not assume the
+run has its own process group.
+
+If every process of the run is gone, the state becomes `stopped` with `"ended": "killed"`
+and `optimizer_step` of the last checkpoint. `--resume-stopped` continues from `last.pt`.
+If a process is still alive after 30 seconds (for example waiting on disk or a driver),
+the command prints an error and leaves the state as it was, so a second writer is not started.
+
+Without a queue process, `stop --kill-after` writes that final state itself. With a queue,
+a worker that died from a signal is `stopped` when `stop_requested.json` is present, not
+`failed`.
+
+<!-- not-run: ends a hung training process after a wait -->
+```bash
+realssl stop runs/long-mae --kill-after 30 --reason "status is stale"
+realssl run long.json --cpu --out runs --resume-stopped
+```
+
 ## status.json
 
 The current state of a run.

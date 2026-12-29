@@ -37,9 +37,8 @@ from audiotrainer.evals.launch import clear_work_folders
 from audiotrainer.fingerprint import config_fingerprint
 from audiotrainer.runs.activity import (
     RunActivity,
-    bind_run_dir,
-    process_start_time,
     register_stack_dump,
+    stacks_registered,
 )
 from audiotrainer.runs.ddp import (
     assert_devices_available,
@@ -65,6 +64,12 @@ from audiotrainer.runs.inputs import (
     capture_inputs,
     checkpoint_sha256,
     input_changes,
+)
+from audiotrainer.runs.processes import (
+    announce_stack_signal,
+    bind_run_dir,
+    linux_start_time,
+    register_run_process,
 )
 from audiotrainer.runs.stop import StopRequest, clear_stop_request, read_stop_request
 from audiotrainer.runs.spec import (
@@ -138,9 +143,10 @@ class RunResult:
     checkpoints: dict[str, str]
     error: dict[str, Any] | None
     stop_reason: str | None = None
+    ended: str | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        payload = {
             "schema_version": self.schema_version,
             "name": self.name,
             "state": self.state,
@@ -157,6 +163,9 @@ class RunResult:
             "error": self.error,
             **({"stop_reason": self.stop_reason} if self.state == "stopped" else {}),
         }
+        if self.state == "stopped" and self.ended:
+            payload["ended"] = self.ended
+        return payload
 
     @classmethod
     def load(cls, run_dir: str | Path) -> RunResult:
@@ -177,6 +186,7 @@ class RunResult:
             checkpoints=dict(data.get("checkpoints") or {}),
             error=data.get("error"),
             stop_reason=data.get("stop_reason"),
+            ended=data.get("ended") if isinstance(data.get("ended"), str) else None,
         )
 
 
@@ -530,10 +540,13 @@ def _persist_stopped(
     *,
     status: dict[str, Any] | None = None,
     result: RunResult | None = None,
+    ended: str | None = None,
+    optimizer_steps: int | None = None,
 ) -> RunResult:
     if status is None:
         status = _read_status(run_dir) or {}
     training_finished = status.get("training_finished", False) or _training_finalized_in_result(run_dir)
+    last_ckpt = run_dir / "checkpoints" / "last.pt"
     if result is None:
         if (run_dir / "result.json").is_file():
             result = RunResult.load(run_dir)
@@ -542,7 +555,17 @@ def _persist_stopped(
                 spec, spec.train, run_dir, state="stopped", data_fingerprint="",
                 optimizer_steps=int(status.get("optimizer_step") or 0),
             )
-    stopped = replace(result, state="stopped", error=None, stop_reason=request.reason)
+    steps = optimizer_steps
+    if steps is None and ended == "killed":
+        saved = _checkpoint_optimizer_step(last_ckpt)
+        steps = 0 if saved is None else saved
+    if steps is None:
+        steps = result.optimizer_steps
+    stopped = replace(
+        result, state="stopped", error=None, stop_reason=request.reason,
+        optimizer_steps=int(steps), ended=ended,
+        checkpoints=_checkpoint_rel_paths(run_dir),
+    )
     status = {
         "schema_version": SCHEMA_VERSION, "name": spec.name, "attempt": 0,
         "devices": spec.devices, "pid": None, "started_at": None,
@@ -551,11 +574,46 @@ def _persist_stopped(
         "optimizer_step": stopped.optimizer_steps, "current_eval": None, "error": None,
         "updated_at": _utc_now(),
     }
+    if ended:
+        status["ended"] = ended
+    else:
+        status.pop("ended", None)
     if not (run_dir / "config.json").exists():
         _write_config(spec, run_dir)
     write_json_atomic(run_dir / "result.json", stopped.to_json())
     write_json_atomic(run_dir / "status.json", status)
     return stopped
+
+
+def persist_killed_stop(run_dir: Path) -> RunResult | None:
+    """Write ``stopped`` with ``ended: killed`` after this run's processes are gone."""
+
+    run_dir = Path(run_dir)
+    request = read_stop_request(run_dir)
+    if request is None:
+        return None
+    lock = RunLock(run_dir)
+    if not _acquire_run_lock(lock):
+        return None
+    try:
+        request = read_stop_request(run_dir)
+        if request is None:
+            return None
+        status = _read_status(run_dir) or {}
+        state = status.get("state")
+        if state in {"completed", "evals_failed", "stopped"}:
+            return RunResult.load(run_dir) if (run_dir / "result.json").is_file() else None
+        from audiotrainer.runs.spec import load_run_spec_from_run_folder
+
+        spec = load_run_spec_from_run_folder(run_dir)
+        if state == "failed" and status.get("ended") != "killed":
+            # Convert a signal-death failure recorded while a stop was requested.
+            err = status.get("error") if isinstance(status.get("error"), dict) else {}
+            if err.get("type") not in {None, "WorkerSignal", "WorkerExit", "WorkerBusy"}:
+                return RunResult.load(run_dir) if (run_dir / "result.json").is_file() else None
+        return _persist_stopped(spec, run_dir, request, status=status, ended="killed")
+    finally:
+        lock.release()
 
 
 def stop_queued_run(
@@ -1287,7 +1345,7 @@ def execute_run(
             "attempt": attempt,
             "devices": spec.devices,
             "pid": os.getpid(),
-            "start_time": process_start_time(os.getpid()),
+            "start_time": linux_start_time(os.getpid()),
             "started_at": started_at,
             "updated_at": _utc_now(),
             "optimizer_step": (
@@ -1300,6 +1358,7 @@ def execute_run(
         }
         ensure_stdout_log(run_dir)
         bind_run_dir(run_dir)
+        register_run_process(run_dir, role="worker")
         register_stack_dump(run_dir)
         parent_rank = "worker" if spec.devices > 1 else "0"
         activity = RunActivity(
@@ -1307,6 +1366,8 @@ def execute_run(
         )
         activity.activity("startup")
         activity.mark_stacks_ready()
+        if stacks_registered():
+            announce_stack_signal(run_dir, role="worker")
 
         if training_action:
             init_ckpt_hash = inputs["init_checkpoint_sha256"] if resume_from is None else None
@@ -1574,6 +1635,9 @@ def _execute_ddp_rank(
     """Train on one DDP rank. The parent worker owns the lock, evals, and CLI status."""
 
     _assert_identity(spec, run_dir)
+    bind_run_dir(run_dir)
+    rank_id = int(os.environ.get("RANK", "0"))
+    register_run_process(run_dir, role="rank", rank=rank_id)
     device_obj = rank_device(device)
     train_config = _with_device(spec.train, device_obj)
     run_config = spec.run_config(str(run_dir))
@@ -1589,6 +1653,8 @@ def _execute_ddp_rank(
     activity = RunActivity(run_dir, status, owns_status=False)
     activity.activity("startup")
     activity.mark_stacks_ready()
+    if stacks_registered():
+        announce_stack_signal(run_dir, role="rank", rank=rank_id)
     init_rank_process_group(
         device_obj, timeout=collective_timeout(run_config.collective_timeout_minutes),
     )

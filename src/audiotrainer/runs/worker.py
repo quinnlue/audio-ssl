@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import traceback
 from pathlib import Path
@@ -12,6 +13,7 @@ from audiotrainer.runs.check import execute_worker_smoke
 from audiotrainer.runs.ddp import bind_rank_to_launcher, is_torchrun_rank
 from audiotrainer.runs.execute import execute_run
 from audiotrainer.runs.files import write_invalid_config_failure
+from audiotrainer.runs.processes import bind_run_dir, register_run_process
 from audiotrainer.runs.spec import RunSpecValidationError, load_run_spec
 
 
@@ -36,10 +38,21 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     run_dir = args.run_dir.expanduser().resolve()
-    from audiotrainer.runs.activity import bind_run_dir, register_stack_dump
-
     bind_run_dir(run_dir)
-    register_stack_dump(run_dir)
+    if is_torchrun_rank():
+        rank_id = int(os.environ.get("RANK", "0"))
+        register_run_process(run_dir, role="rank", rank=rank_id)
+    else:
+        rank_id = None
+        register_run_process(run_dir, role="worker")
+    from audiotrainer.runs.activity import register_stack_dump
+    from audiotrainer.runs.processes import announce_stack_signal
+
+    if register_stack_dump(run_dir):
+        if rank_id is None:
+            announce_stack_signal(run_dir, role="worker")
+        else:
+            announce_stack_signal(run_dir, role="rank", rank=rank_id)
     try:
         spec = load_run_spec(args.config)
     except RunSpecValidationError as exc:
