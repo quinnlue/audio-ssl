@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import math
 import os
 from collections.abc import Callable
 from pathlib import Path
@@ -16,6 +18,8 @@ from ..fingerprint import _to_plain
 from ..rng import capture_training_rng
 from ..state import TrainerState
 from .callback import Callback
+
+logger = logging.getLogger(__name__)
 
 
 def _atomic_save(payload: dict[str, Any], dst: Path) -> None:
@@ -248,7 +252,13 @@ class Checkpoint(Callback):
         return None
 
     def _is_better(self, candidate: float, current: float | None) -> bool:
-        if current is None:
+        if not math.isfinite(candidate):
+            if is_main():
+                logger.warning(
+                    "Ignoring non-finite checkpoint monitor %r: %s", self.config.monitor, candidate
+                )
+            return False
+        if current is None or not math.isfinite(current):
             return True
         if self.config.mode == "min":
             return candidate < current

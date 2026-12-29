@@ -796,6 +796,13 @@ class Trainer:
         trainer.state.last_val_metrics = dict(payload.get("last_val_metrics", {}))
         trainer.state.best_metric = payload.get("best_metric")
         trainer.state.best_optimizer_step = payload.get("best_optimizer_step")
+        if trainer.state.best_metric is not None and not math.isfinite(trainer.state.best_metric):
+            if is_main():
+                logger.warning(
+                    "Ignoring non-finite best_metric from checkpoint: %s", trainer.state.best_metric
+                )
+            trainer.state.best_metric = None
+            trainer.state.best_optimizer_step = None
         trainer.state.epoch = next_epoch
         trainer._start_epoch = next_epoch
         trainer._resume_batch_index = resume_batch_index

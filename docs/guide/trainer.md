@@ -309,6 +309,10 @@ tiny-sft: completed
 `freeze_backbone: true` trains only the classifier. `backbone_lr_scale` gives the model a
 smaller learning rate than the classifier.
 
+Only finite monitor values can write `best.pt`. Training logs a warning for each
+non-finite value it skips. When resuming from a checkpoint with a non-finite best
+value, training logs a warning and starts looking for the best value again.
+
 ## Common errors
 
 <!-- file: typo.py -->

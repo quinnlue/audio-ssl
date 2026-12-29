@@ -6,6 +6,7 @@ import math
 from dataclasses import asdict
 from pathlib import Path
 
+import pytest
 import torch
 from audiossl.config import CheckpointConfig, EvaluationConfig
 
@@ -127,6 +128,52 @@ def test_best_checkpoint_holds_the_weights_of_the_best_validated_epoch(tmp_path:
     assert_trees_equal(
         best["objective_state"], _load(tmp_path / "epoch_0002.pt")["objective_state"]
     )
+
+
+@pytest.mark.parametrize(("mode", "best"), [("min", 0.2), ("max", 0.8)])
+def test_best_checkpoint_ignores_nonfinite_values(tmp_path: Path, caplog, mode, best) -> None:
+    run = DEFAULT_CASE.run(
+        num_batches=1,
+        max_epochs=6,
+        checkpoint=CheckpointConfig(save_dir=str(tmp_path), save_best=True, mode=mode),
+        evaluation=EvaluationConfig(every_n_epochs=1, at_train_end=False),
+    )
+    recorder = HookRecorder()
+    evaluator = FakeEvaluator(values=[math.nan, math.inf, -math.inf, 0.5, best, math.nan])
+    state = run.trainer(ValidationCallback(evaluator), recorder).fit()
+
+    assert recorder.events.count(("on_checkpoint_written", "best.pt")) == 2
+    assert (state.best_metric, state.best_optimizer_step) == (best, 5)
+    payload = _load(tmp_path / "best.pt")
+    assert (payload["best_metric"], payload["optimizer_step"]) == (best, 5)
+    assert caplog.text.count("Ignoring non-finite checkpoint monitor 'val/loss'") == 4
+
+
+@pytest.mark.parametrize("old_best", [math.nan, math.inf, -math.inf])
+def test_resume_ignores_nonfinite_previous_best(tmp_path: Path, caplog, old_best) -> None:
+    def make_run():
+        return DEFAULT_CASE.run(
+            num_batches=1,
+            max_epochs=2,
+            checkpoint=CheckpointConfig(
+                save_dir=str(tmp_path), save_best=True, keep_last_n=2,
+            ),
+            evaluation=EvaluationConfig(every_n_epochs=1, at_train_end=False),
+        )
+
+    make_run().trainer(ValidationCallback(FakeEvaluator(values=[0.1]))).fit()
+    saved = tmp_path / "epoch_0001.pt"
+    payload = _load(saved)
+    payload.update(best_metric=old_best, best_optimizer_step=1)
+    torch.save(payload, saved)
+    trainer = make_run().resume(saved, ValidationCallback(FakeEvaluator(values=[0.5])))
+
+    assert trainer.state.best_metric is None
+    assert trainer.state.best_optimizer_step is None
+    assert "Ignoring non-finite best_metric from checkpoint" in caplog.text
+    state = trainer.fit()
+    assert (state.best_metric, state.best_optimizer_step) == (0.5, 2)
+    assert _load(tmp_path / "best.pt")["best_metric"] == 0.5
 
 
 def test_best_checkpoint_with_real_objective_loss_evaluator(tmp_path: Path) -> None:
