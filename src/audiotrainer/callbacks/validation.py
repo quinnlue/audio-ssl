@@ -6,7 +6,7 @@ from typing import Any, ClassVar
 
 from audiossl.distributed import broadcast_object, is_main
 
-from ..evaluation import Evaluator
+from ..evaluation import ClassificationEvaluator, Evaluator, ObjectiveLossEvaluator
 from ..evals.rng import isolate_random_state
 from ..state import TrainerState
 from .callback import Callback
@@ -69,7 +69,13 @@ class ValidationCallback(Callback):
                     key if key.startswith("val/") else f"val/{key}": float(value)
                     for key, value in metrics.items()
                 }
-                payload = {"ok": True, "metrics": produced}
+                payload = {
+                    "ok": True,
+                    "metrics": produced,
+                    "fixed_metrics": type(self.evaluator) in (
+                        ClassificationEvaluator, ObjectiveLossEvaluator,
+                    ),
+                }
             except Exception as exc:  # noqa: BLE001 — broadcast so other ranks fail too
                 payload = {
                     "ok": False,
@@ -90,7 +96,11 @@ class ValidationCallback(Callback):
         merged.update(produced)
         state.last_val_metrics = merged
         self._last_val_step = state.optimizer_step
-        self.emit("validation_end")
+        state.fixed_validation_metrics = payload["fixed_metrics"]
+        try:
+            self.emit("validation_end")
+        finally:
+            state.fixed_validation_metrics = False
 
     def state_dict(self) -> dict[str, Any]:
         return {"last_val_step": self._last_val_step}

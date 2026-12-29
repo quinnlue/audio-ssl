@@ -44,6 +44,7 @@ class TrainerState:
     optimizer_step: int = 0
     skipped_optimizer_steps: int = 0
     consecutive_skipped_steps: int = 0
+    training_finished: bool = field(default=False, kw_only=True)
 
     # --- last-batch / last-step telemetry --------------------------------
     last_loss: float | None = None
@@ -56,6 +57,7 @@ class TrainerState:
     # --- validation telemetry (owned by ValidationCallback / in-training evals)
     last_val_metrics: dict[str, float] = field(default_factory=dict)
     last_produced_val_metrics: dict[str, float] = field(default_factory=dict)
+    fixed_validation_metrics: bool = field(default=False, kw_only=True)
 
     # --- save_best tracking (owned by Checkpoint callback) --------------
     best_metric: float | None = None

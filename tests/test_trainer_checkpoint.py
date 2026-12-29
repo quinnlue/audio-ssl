@@ -230,3 +230,132 @@ def test_checkpoint_written_hook_fans_out_every_artifact_in_order(tmp_path: Path
     written = [event[1] for event in recorder.events if event[0] == "on_checkpoint_written"]
     assert written[:3] == ["last.pt", "epoch_0001.pt", "best.pt"]
     assert written[3:5] == ["last.pt", "epoch_0002.pt"]
+
+
+@pytest.mark.parametrize("source", ["train", "val"])
+def test_typo_in_fixed_monitor_fails_on_first_metrics(tmp_path: Path, source: str) -> None:
+    run = DEFAULT_CASE.run(
+        num_batches=2,
+        max_epochs=3,
+        checkpoint=CheckpointConfig(
+            save_dir=str(tmp_path), save_best=True, monitor=f"{source}/los",
+        ),
+        evaluation=EvaluationConfig(every_n_epochs=1) if source == "val" else None,
+    )
+    callbacks = []
+    if source == "val":
+        loader = waveform_loader(num_batches=1, batch_size=2, length=DEFAULT_CASE.waveform_length)
+        callbacks.append(ValidationCallback(ObjectiveLossEvaluator(run.objective, loader)))
+    trainer = run.trainer(*callbacks)
+
+    with pytest.raises(ValueError, match=rf"'{source}/los'.*Available metrics:.*{source}/loss"):
+        trainer.fit()
+
+    assert trainer.state.optimizer_step == 2
+    assert not (tmp_path / "best.pt").exists()
+
+
+def test_missing_monitor_at_final_validation_only_warns(tmp_path: Path, caplog) -> None:
+    run = DEFAULT_CASE.run(
+        num_batches=1,
+        max_epochs=2,
+        checkpoint=CheckpointConfig(save_dir=str(tmp_path), save_best=True, monitor="val/los"),
+        evaluation=EvaluationConfig(),
+    )
+    loader = waveform_loader(num_batches=1, batch_size=2, length=DEFAULT_CASE.waveform_length)
+    state = run.trainer(ValidationCallback(ObjectiveLossEvaluator(run.objective, loader))).fit()
+
+    assert state.optimizer_step == 2
+    assert "best.pt was not written" in caplog.text
+    assert "'val/los'" in caplog.text
+    assert "Available metrics: val/loss" in caplog.text
+    assert (tmp_path / "last.pt").is_file()
+    assert not (tmp_path / "best.pt").exists()
+
+
+def test_missing_monitor_without_validation_warns_at_end(tmp_path: Path, caplog) -> None:
+    run = DEFAULT_CASE.run(
+        num_batches=1,
+        max_epochs=2,
+        checkpoint=CheckpointConfig(save_dir=str(tmp_path), save_best=True),
+        evaluation=EvaluationConfig(every_n_steps=5, at_train_end=False),
+    )
+    state = run.trainer(ValidationCallback(FakeEvaluator())).fit()
+
+    assert state.optimizer_step == 2
+    assert "best.pt was not written" in caplog.text
+    assert "monitor 'val/loss' was never evaluated" in caplog.text
+    assert not (tmp_path / "best.pt").exists()
+
+
+def test_only_nonfinite_monitor_values_warn_at_end(tmp_path: Path, caplog) -> None:
+    run = DEFAULT_CASE.run(
+        num_batches=1,
+        max_epochs=2,
+        checkpoint=CheckpointConfig(save_dir=str(tmp_path), save_best=True),
+        evaluation=EvaluationConfig(every_n_epochs=1, at_train_end=False),
+    )
+    state = run.trainer(ValidationCallback(FakeEvaluator(values=[math.nan, math.inf]))).fit()
+
+    assert state.best_metric is None
+    assert "best.pt was not written" in caplog.text
+    assert "monitor 'val/loss' produced no finite values" in caplog.text
+    assert not (tmp_path / "best.pt").exists()
+
+
+def test_objective_monitor_can_appear_in_a_later_epoch(tmp_path: Path, caplog, monkeypatch) -> None:
+    monitor = "train/jepa/late"
+    run = DEFAULT_CASE.run(
+        num_batches=1,
+        max_epochs=2,
+        checkpoint=CheckpointConfig(save_dir=str(tmp_path), save_best=True, monitor=monitor),
+    )
+    objective_metrics = run.objective.metrics
+
+    def metrics(output, ctx):
+        values = objective_metrics(output, ctx)
+        if ctx.epoch > 0:
+            values["late"] = output.loss.detach()
+        return values
+
+    monkeypatch.setattr(run.objective, "metrics", metrics)
+    state = run.trainer().fit()
+
+    assert f"Checkpoint monitor {monitor!r} was missing" in caplog.text
+    assert "Available metrics: " in caplog.text
+    assert state.best_optimizer_step == 2
+    assert (tmp_path / "best.pt").is_file()
+    assert "best.pt was not written" not in caplog.text
+
+
+def test_custom_validation_monitor_can_appear_later(tmp_path: Path, caplog) -> None:
+    class LateMetric:
+        def evaluate(self, model, state):
+            return {"loss": 0.5, "late": 1.0} if state.optimizer_step == 2 else {"loss": 0.5}
+
+    run = DEFAULT_CASE.run(
+        num_batches=1,
+        max_epochs=2,
+        checkpoint=CheckpointConfig(save_dir=str(tmp_path), save_best=True, monitor="val/late"),
+        evaluation=EvaluationConfig(every_n_epochs=1, at_train_end=False),
+    )
+    state = run.trainer(ValidationCallback(LateMetric())).fit()
+
+    assert "Checkpoint monitor 'val/late' was missing" in caplog.text
+    assert "Available metrics: val/loss" in caplog.text
+    assert state.best_optimizer_step == 2
+    assert (tmp_path / "best.pt").is_file()
+
+
+def test_throughput_monitor_can_appear_in_a_later_epoch(tmp_path: Path, caplog) -> None:
+    monitor = "train/throughput_audio_seconds_per_sec"
+    run = DEFAULT_CASE.run(
+        num_batches=1,
+        max_epochs=2,
+        checkpoint=CheckpointConfig(save_dir=str(tmp_path), save_best=True, monitor=monitor),
+    )
+    state = run.trainer().fit()
+
+    assert f"Checkpoint monitor {monitor!r} was missing" in caplog.text
+    assert state.best_optimizer_step == 2
+    assert (tmp_path / "best.pt").is_file()

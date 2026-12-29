@@ -90,6 +90,23 @@ def test_invalid_discriminator_lists_config_strings(payload, plugin, tmp_path, c
     assert "MelSpectrogramProcessorConfig" not in error
 
 
+def test_check_reports_monitor_typo_when_smoke_validates(payload, tmp_path, capsys):
+    payload["train"]["trainer"]["loop"]["max_steps"] = 2
+    payload["data"]["num_val_examples"] = 4
+    payload["run"] = {
+        "evaluation": {"every_n_steps": 1},
+        "checkpoint": {"save_best": True, "monitor": "val/los"},
+        "stdout_logging": False,
+    }
+    path = tmp_path / "wrong-monitor.json"
+    path.write_text(json.dumps(payload))
+
+    assert main(["check", str(path), "--cpu", "--steps", "2"]) == 1
+    output = capsys.readouterr()
+    assert "Checkpoint monitor 'val/los'" in output.out + output.err
+    assert "Available metrics: val/loss" in output.out + output.err
+
+
 def test_empty_train_reports_all_required_sections(payload, tmp_path, capsys):
     payload["train"] = {}
     path = tmp_path / "wrong.json"

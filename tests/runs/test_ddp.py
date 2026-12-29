@@ -30,6 +30,7 @@ from audiossl.distributed import (
 )
 from audiossl.modelling.model import AudioModel
 from audiotrainer.build import build_trainer
+from audiotrainer.callbacks import Callback
 from audiotrainer.collate_fn import collate_labeled_fn
 from audiotrainer.fingerprint import experiment_payload
 from audiotrainer.runs.spec import (
@@ -671,8 +672,16 @@ def test_nonfinite_on_rank1_raise_does_not_hang(tmp_path: Path) -> None:
     assert results[1]["error"] is not None
 
 
-def _rank_validation(rank: int, world_size: int, save_dir: str):
-    del rank, world_size
+def _rank_validation(rank: int, world_size: int, save_dir: str, monitor: str = "val/loss"):
+    del world_size
+
+    class RankLocalMetric(Callback):
+        phase = "evaluate"
+
+        def on_train_epoch_end(self, state):
+            if rank == 1:
+                state.last_metrics.pop("train/grad_norm", None)
+
     train = c.training(c.sft_objective(), c.model())
     train = replace(
         train,
@@ -688,16 +697,23 @@ def _rank_validation(rank: int, world_size: int, save_dir: str):
     )
     run_config = RunConfig(
         checkpoint=CheckpointConfig(
-            save_dir=save_dir, save_every_n_steps=1, save_best=True, monitor="val/loss"
+            save_dir=save_dir, save_every_n_steps=1, save_best=True, monitor=monitor
         ),
         evaluation=EvaluationConfig(every_n_steps=1, at_train_end=True),
         stdout_logging=False,
     )
-    trainer = build_trainer(train, data, run_config=run_config)
-    trainer.fit()
+    callbacks = [RankLocalMetric()] if monitor == "train/grad_norm" else []
+    trainer = build_trainer(train, data, run_config=run_config, callbacks=callbacks)
+    error = None
+    try:
+        trainer.fit()
+    except ValueError as exc:
+        error = str(exc)
     return {
         "val": dict(trainer.state.last_val_metrics),
         "best": trainer.state.best_metric,
+        "step": trainer.state.optimizer_step,
+        "error": error,
     }
 
 
@@ -714,6 +730,29 @@ def test_validation_save_best_completes(tmp_path: Path) -> None:
     assert results[0]["val"] == results[1]["val"]
     assert (save_dir / "best.pt").is_file()
     assert (save_dir / "last.pt").is_file()
+
+
+def test_missing_monitors_take_the_same_path_on_both_ranks(tmp_path: Path) -> None:
+    for monitor in ("val/los", "train/grad_norm"):
+        save_dir = tmp_path / monitor.replace("/", "-")
+        results = run_ranks(
+            _rank_validation,
+            args=(str(save_dir), monitor),
+            out_dir=save_dir,
+            timeout=60,
+        )
+        assert results[0] == results[1]
+        assert results[0]["best"] is None
+        assert not (save_dir / "best.pt").exists()
+        if monitor == "val/los":
+            assert results[0]["step"] == 1
+            assert results[0]["error"] == (
+                "Checkpoint monitor 'val/los' was missing. Available metrics: val/accuracy, val/loss"
+            )
+        else:
+            assert results[0]["step"] == 2
+            assert results[0]["error"] is None
+            assert (save_dir / "last.pt").is_file()
 
 
 def _rank_error(rank: int, world_size: int):
