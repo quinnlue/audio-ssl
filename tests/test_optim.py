@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -10,6 +11,7 @@ import torch.nn as nn
 from audiossl.config import (
     AdamWOptimizerConfig,
     LARSOptimizerConfig,
+    SGDOptimizerConfig,
 )
 
 from audiotrainer.optim import (
@@ -81,6 +83,59 @@ def test_param_groups_split_decay_by_substring_and_drop_frozen() -> None:
         id(net.norm.weight),
         id(net.norm.bias),
     }
+
+
+class _Shapes(nn.Module):
+    """One parameter of each rank, with names that say nothing about the rank."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scalar = nn.Parameter(torch.ones(()))
+        self.vector = nn.Parameter(torch.ones(3))
+        self.matrix = nn.Parameter(torch.ones(2, 3))
+        self.token = nn.Parameter(torch.ones(1, 1, 3))
+
+
+def _decay_by_name(module: nn.Module, groups: list[dict]) -> dict[str, float]:
+    """Each trainable parameter's weight decay; fails unless each is in exactly one group."""
+    names = {id(p): name for name, p in module.named_parameters() if p.requires_grad}
+    grouped = [(names[id(p)], group["weight_decay"]) for group in groups for p in group["params"]]
+    assert sorted(name for name, _ in grouped) == sorted(names.values())
+    return dict(grouped)
+
+
+@pytest.mark.parametrize(
+    "config_cls", [AdamWOptimizerConfig, SGDOptimizerConfig, LARSOptimizerConfig]
+)
+def test_no_weight_decay_1d_exempts_scalars_and_vectors_only(config_cls) -> None:
+    module = _Shapes()
+
+    by_default = build_optimizer(module, config_cls(lr=0.1, weight_decay=0.2))
+    switched_off = build_optimizer(
+        module, config_cls(lr=0.1, weight_decay=0.2, no_weight_decay_1d=False)
+    )
+    with_pattern = build_optimizer(
+        module, config_cls(lr=0.1, weight_decay=0.2, no_weight_decay_patterns=("token",))
+    )
+
+    exempt = {"scalar": 0.0, "vector": 0.0, "matrix": 0.2, "token": 0.2}
+    assert _decay_by_name(module, by_default.param_groups) == exempt
+    assert _decay_by_name(module, switched_off.param_groups) == dict.fromkeys(exempt, 0.2)
+    assert _decay_by_name(module, with_pattern.param_groups) == {**exempt, "token": 0.0}
+
+
+def test_callers_and_configs_without_the_1d_flag_keep_name_patterns_only() -> None:
+    module = _Shapes()
+    config = SimpleNamespace(
+        type="sgd", lr=0.1, momentum=0.0, nesterov=False,
+        weight_decay=0.2, no_weight_decay_patterns=("scalar",),
+    )  # fmt: skip
+    expected = {"scalar": 0.0, "vector": 0.2, "matrix": 0.2, "token": 0.2}
+
+    groups = build_param_groups(module, weight_decay=0.2, no_weight_decay_patterns=("scalar",))
+
+    assert _decay_by_name(module, groups) == expected
+    assert _decay_by_name(module, build_optimizer(module, config).param_groups) == expected
 
 
 def test_param_groups_reject_typo_patterns_and_fully_frozen_modules() -> None:

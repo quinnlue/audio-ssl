@@ -112,6 +112,7 @@ class Objective(nn.Module):
             self,
             weight_decay=config.weight_decay,
             no_weight_decay_patterns=config.no_weight_decay_patterns,
+            no_weight_decay_1d=getattr(config, "no_weight_decay_1d", False),
         )
 
     # ----------------------------------------------------------- lifecycle ---

@@ -345,6 +345,7 @@ run folder .../runs/tiny-mae has identity '...', expected '...'
 | `... 1 failed earlier (use --retry-failed)` | Read `error` in `status.json` and `stdout.log`, fix, add `--retry-failed` |
 | `Changed inputs: ... Use --accept-stale or a new name.` | See [stale runs](#stale-runs) |
 | `Trainer.from_checkpoint: fingerprint mismatch` | The data changed since the checkpoint. Use a new `name` |
+| `Trainer.from_checkpoint: optimizer parameter groups differ` | The run started on a version that ignored `no_weight_decay_1d`. Finish it with that version, or use a new `name` with `init_from` |
 | `worker died from signal 9` | The process was killed, often for memory. Lower the batch size, `--retry-failed` |
 | `GPU mode error: ...` | Do not mix `devices: 1` and `devices: N` in one queue |
 | `another queue holds .../.queue.lock` | A `realssl run` is already using this `--out` |

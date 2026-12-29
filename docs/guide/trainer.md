@@ -159,7 +159,10 @@ needs scikit-learn, which is **not** installed with this library: `uv pip instal
 {"type": "lars", "lr": 0.1, "momentum": 0.9, "eta": 0.001}
 ```
 
-Biases, norms and mask tokens get no weight decay unless `no_weight_decay_1d` is false.
+Parameters with at most one dimension get no weight decay unless `no_weight_decay_1d` is false:
+biases, norms and the JEPA, UFO, HuBERT and wav2vec 2.0 mask tokens. Parameters with more
+dimensions do decay, including the MAE mask token, the EAT CLS token and learned positions. To
+exempt those too, put part of their name in `no_weight_decay_patterns`, such as `["mask_token"]`.
 
 ## Schedule
 
