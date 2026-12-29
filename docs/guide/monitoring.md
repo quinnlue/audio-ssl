@@ -227,6 +227,23 @@ final checkpoint time to publish. Once the final wait expires, a run can finish
 with unpublished steps. If the host disappears, checkpoints that were only on
 that host are lost. See [hub.md](hub.md) for publishing steps that still exist.
 
+## W&B checkpoints
+
+Set `run.loggers` to a `wandb` entry with `"upload_checkpoints": true` to log checkpoints
+as W&B artifacts. Each save logs one artifact: the numbered snapshot when
+`save_every_n_steps` or `save_every_n_epochs` writes one, otherwise `last.pt`. `best.pt` is
+not uploaded.
+
+If the previous artifact is still sending, the new one is skipped and the skip is printed.
+The run does not queue a second upload behind the first. The same skip applies at the end
+of training: a last checkpoint is not waited on if an earlier artifact is still sending.
+At the end of a managed W&B run, `finish` waits at most 1800 seconds. Unfinished uploads
+stay in the local W&B run directory and can be sent later with `wandb sync`. A caller-owned
+run passed as `WandBLogger(..., run=wandb_run)` keeps its own finish.
+
+If the machine disappears, local checkpoints remain only if the disk still has them.
+W&B artifacts that had not finished sending are missing until that local run is synced.
+
 ## Exit codes and events
 
 `realssl run` exits 0 (every run `completed` or `stopped`), 1 (any other state), 2 (bad

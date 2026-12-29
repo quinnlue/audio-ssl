@@ -26,6 +26,10 @@ class WandBConfig:
     Every fresh run gets a new wandb run id, which is persisted in the
     checkpoint. With ``resume=True`` a resumed trainer continues that wandb run;
     with ``resume=False`` it starts a new one.
+
+    ``upload_checkpoints`` logs one artifact per save: the snapshot when a
+    snapshot schedule writes one, otherwise ``last.pt``. A save is skipped when
+    the previous artifact is still sending.
     """
 
     project: str
