@@ -206,6 +206,27 @@ predicts a normalized target, so those two are not on `train/loss`'s scale: igno
 
 When a run resumes, rows after the checkpoint's step are removed.
 
+## hub.json
+
+When `run.hub` is configured, read this file alongside training status.
+
+| Field | Meaning |
+|---|---|
+| `uploader` | State (`idle`, `uploading`, `retrying`, `refused`, `stopped`), PID, step, and available timestamps |
+| `uploader.bytes_total` | Size of the bundle once it has been prepared. `bytes_sent` is omitted when the Hub client gives no byte counts |
+| `last_ok` | Highest optimizer step confirmed on the Hub and the time it was confirmed |
+| `waiting` | Steps ready or waiting to retry, newest handover first |
+| `skipped` | Dropped steps with their time and reason |
+| `steps` | Per-step state, number of attempts and latest error |
+| `failed_in_a_row` | Consecutive attempts that did not publish |
+| `training_waited_seconds` | Time the training thread waited for room with `when_behind: "wait"` |
+
+Training normally continues while the uploader runs. `activity: "upload"` in
+`status.json` means the training thread is waiting for room or giving the
+final checkpoint time to publish. Once the final wait expires, a run can finish
+with unpublished steps. If the host disappears, checkpoints that were only on
+that host are lost. See [hub.md](hub.md) for publishing steps that still exist.
+
 ## Exit codes and events
 
 `realssl run` exits 0 (every run `completed` or `stopped`), 1 (any other state), 2 (bad

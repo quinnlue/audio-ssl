@@ -53,6 +53,9 @@ persistent_workers (bool, default false)
 repo_id (str, required)
 private (bool, default true)
 timeout_seconds (float, default 300.0)
+max_waiting (int, default 2)
+when_behind (one of ['skip', 'wait'], default "skip")
+final_timeout_seconds (float, default 1800.0)
 ```
 
 Other objects named above are described in [logger.md](logger.md).

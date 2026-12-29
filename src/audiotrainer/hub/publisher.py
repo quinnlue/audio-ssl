@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import ctypes
 import math
 import os
 import re
@@ -62,6 +61,8 @@ class Publisher:
             ]
             if job.get("trained"):
                 command.extend(("--trained-attempt", job["trained"]))
+            if background:
+                command.append("--background")
             if not cfg.private:
                 command.append("--allow-public")
             process = subprocess.Popen(
@@ -206,25 +207,12 @@ class Publisher:
             self.stopped()
 
 
-def _lower_priority() -> None:
-    try:
-        os.nice(3)
-    except OSError:
-        pass
-    if sys.platform == "linux":
-        # Best-effort class, lowest I/O priority. Some containers block ioprio_set.
-        libc = ctypes.CDLL(None)
-        if hasattr(libc, "ioprio_set"):
-            libc.ioprio_set(1, 0, (2 << 13) | 7)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("run", type=Path)
     parser.add_argument("parent", type=int)
     args = parser.parse_args()
     _bind_to_parent(args.parent)
-    _lower_priority()
     stopped = False
 
     def stop(_signum, _frame):

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+import os
+import sys
 from pathlib import Path
 
 from huggingface_hub.utils import HfHubHTTPError
@@ -14,6 +17,18 @@ from audiotrainer.hub.queue import file_key
 from audiotrainer.hub.transport import open_hub
 from audiotrainer.runs.ddp import _bind_to_parent
 from audiotrainer.runs.files import write_json_atomic
+
+
+def _lower_priority() -> None:
+    try:
+        os.nice(3)
+    except OSError:
+        pass
+    if sys.platform == "linux":
+        # Best-effort class, lowest I/O priority. Some containers block ioprio_set.
+        libc = ctypes.CDLL(None)
+        if hasattr(libc, "ioprio_set"):
+            libc.ioprio_set(1, 0, (2 << 13) | 7)
 
 
 def main() -> None:
@@ -28,8 +43,11 @@ def main() -> None:
     parser.add_argument("--snapshot")
     parser.add_argument("--trained-attempt")
     parser.add_argument("--file-key", type=int, nargs=4)
+    parser.add_argument("--background", action="store_true")
     args = parser.parse_args()
     _bind_to_parent(args.parent)
+    if args.background:
+        _lower_priority()
     state = "failed"
 
     def record_size(bytes_total: int) -> None:

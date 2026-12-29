@@ -924,21 +924,40 @@ def _bind_callbacks(
 
     # Also without run.hub: it may be added later, and then push needs to know.
     checkpoint_cb.bind_snapshot_record(snapshot_recorder(run_dir, status_cb.attempt))
-    if run_config.hub is not None and is_main():
+    if run_config.hub is not None and (is_main() or run_config.hub.when_behind == "wait"):
         from audiotrainer.hub.uploads import BackgroundUploads
+        from audiotrainer.main_only import run_on_main
 
-        hub = interrupt_cb.uploads = BackgroundUploads(run_dir, run_config.hub, status_cb.attempt)
+        hub = (
+            BackgroundUploads(run_dir, run_config.hub, status_cb.attempt) if is_main() else None
+        )
+        interrupt_cb.uploads = hub
+        wait = run_config.hub.when_behind == "wait"
 
         def upload(state: TrainerState, path: Path, final: bool) -> None:
             status = status_cb._status
             previous = status.get("activity", "train")
-            hub.enqueue(
-                path, state.optimizer_step, interrupt_cb.requested, final=final,
-                on_wait=lambda: _upload_activity(run_dir, status, "upload"),
-                on_resume=lambda: _upload_activity(run_dir, status, previous),
-            )
 
-        checkpoint_cb.bind_snapshot_upload(upload, hub.retain)
+            def handover(stop_requested: Callable[[], bool]) -> None:
+                assert hub is not None
+                hub.enqueue(
+                    path, state.optimizer_step, stop_requested, final=final,
+                    on_wait=lambda: _upload_activity(run_dir, status, "upload"),
+                    on_resume=lambda: _upload_activity(run_dir, status, previous),
+                )
+
+            if wait and path.name != "last.pt":
+                # In wait mode, other ranks must wait outside any collective.
+                try:
+                    run_on_main(handover, directory=run_dir, stop_requested=interrupt_cb.requested)
+                except (OSError, RuntimeError) as exc:
+                    print(f"Could not hand over Hub checkpoint: {exc}", file=sys.stderr)
+            else:
+                handover(interrupt_cb.requested)
+
+        checkpoint_cb.bind_snapshot_upload(
+            upload, hub.retain if hub is not None else lambda _: set(), upload_barrier=wait,
+        )
     for callback in trainer.callbacks:
         if isinstance(callback, InTrainingEvals):
             callback.bind(

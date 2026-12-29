@@ -96,6 +96,7 @@ class Checkpoint(Callback):
         self._callback_states_provider: Any = None
         self._scaler_state_provider: Any = None
         self._upload: Callable[[TrainerState, Path, bool], None] | None = None
+        self._upload_barrier = False
         self._retain_pending: Callable[[list[Path]], set[Path]] | None = None
         self._written: Callable[[int, Path], None] | None = None
 
@@ -103,9 +104,12 @@ class Checkpoint(Callback):
         self,
         upload: Callable[[TrainerState, Path, bool], None],
         retain_pending: Callable[[list[Path]], set[Path]],
+        *,
+        upload_barrier: bool = False,
     ) -> None:
         """Hand periodic and final snapshots to the publisher on rank 0."""
         self._upload = upload
+        self._upload_barrier = upload_barrier
         self._retain_pending = retain_pending
 
     def bind_snapshot_record(self, written: Callable[[int, Path], None] | None) -> None:
@@ -206,8 +210,9 @@ class Checkpoint(Callback):
             _atomic_save(payload, snapshot_path)
             self._record(state, snapshot_path)
             self.emit("checkpoint_written", path=snapshot_path)
-            if self._upload is not None:
-                self._upload(state, snapshot_path, False)
+        if self._upload is not None and (is_main() or self._upload_barrier):
+            self._upload(state, snapshot_path, False)
+        if is_main():
             self._prune_rotated(snapshot_path.name.split("_", maxsplit=1)[0])
 
     def _maybe_write_best(self, state: TrainerState) -> None:

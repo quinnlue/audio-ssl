@@ -234,6 +234,9 @@ def test_visibility_is_checked_at_each_write(tmp_path, fake, permission):
 
 def test_failed_upload_retains_snapshot_push_repairs_partial_step(tmp_path, fake):
     config = _run_config(tmp_path / "config.json")
+    raw = json_object(config)
+    raw["run"]["checkpoint"]["keep_last_n"] = 2
+    _write(config, raw)
     fail = fake.root / "fail-step_00000001"
     fail.touch()
     _cmd("run", config, "--out", tmp_path / "runs", "--cpu")
@@ -241,7 +244,7 @@ def test_failed_upload_retains_snapshot_push_repairs_partial_step(tmp_path, fake
     assert json_object(run / "status.json")["state"] == "completed"
     ledger = json_object(run / "hub.json")["steps"]
     assert ledger["step_00000001"]["state"] == "failed"
-    assert ledger["step_00000001"]["attempts"] == 2
+    assert ledger["step_00000001"]["attempts"] == 1
     assert (run / "checkpoints" / "step_00000001.pt").is_file()
     assert ledger["step_00000002"]["state"] == "completed"
     fail.unlink()
