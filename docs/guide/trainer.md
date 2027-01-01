@@ -95,6 +95,9 @@ model.safetensors
 | `dino` | `head` | DINO |
 | `sft` | `num_classes`, `head.depth`, `head.hidden_dim` | Supervised classification |
 
+`mae` and `ufo` apply `mask_ratio` to each clip's own patches, so a short clip in a padded batch
+is masked as much as a long one.
+
 `mae`, `ufo` and `hubert` only fit some models
 ([which](model.md#which-objectives-fit-which-model)). Each of these replaces
 `train.objective` in the example:

@@ -10,7 +10,7 @@ from audiossl.rng import generator_device
 
 
 def num_visible_tokens(*, time_patches: int, frequency_patches: int, mask_ratio: float) -> int:
-    """Fixed number of visible (kept) patch tokens per row for ``mask_ratio``."""
+    """Number of encoder slots per row: what a fully valid row keeps for ``mask_ratio``."""
     num_tokens = time_patches * frequency_patches
     return max(1, int(round(num_tokens * (1.0 - float(mask_ratio)))))
 
@@ -28,29 +28,36 @@ def inverse_block_masking(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sample inverse block masks over a 2-D patch grid — fully vectorized.
 
-    Every row keeps exactly ``num_visible_tokens(...)`` tokens (a rectangular
-    student batch, so no per-row padding downstream). Visible tokens form
-    spatially-contiguous blocks: random ``block_size`` blocks are placed in a
-    random order and the cells revealed by the earliest blocks are kept until
-    the fixed visible budget is filled. Implemented with batched ``randint`` +
+    Every row gets ``num_visible_tokens(...)`` encoder slots, so the student
+    batch is rectangular. Visible tokens form spatially-contiguous blocks:
+    random ``block_size`` blocks are placed in a random order and the cells
+    revealed by the earliest blocks are kept until the row's visible budget is
+    filled. Implemented with batched ``randint`` +
     ``scatter_reduce`` + ``argsort`` — no Python per-row loop and no
     ``.item()`` device→host syncs (the previous implementation issued tens of
     thousands of syncs per step).
 
-    With a boolean ``(B, N)`` ``valid_mask``, padding cells rank after every
-    valid cell, so they are kept only when a row has fewer valid cells than
-    the visible budget. Callers must still mask kept padding for the encoder.
+    The visible budget of a row is ``round(valid * (1 - mask_ratio))``, at
+    least 1 and never all of its valid cells when it has 2 or more. ``valid``
+    counts the row's ``True`` cells in the boolean ``(B, N)`` ``valid_mask``,
+    or the whole grid without one, so a clip is masked at the same ratio
+    however far its batch pads it. Slots beyond the budget are surplus:
+    callers must mask them for the encoder and drop its output there. Gather
+    ``visible_mask`` at ``ids_keep`` to find the slots that count.
 
     Returns
     -------
     visible_mask : (B, N) bool
-        ``True`` where a token is kept for the student encoder.
+        ``True`` where the student encoder sees the token. Never padding.
     removal_mask : (B, N) bool
-        ``True`` where a token is masked (included in the frame loss).
+        ``~visible_mask``: masked tokens and padding. The frame loss covers
+        ``removal_mask & valid_mask``.
     ids_restore : (B, N) long
-        Permutation restoring shuffled (kept-then-masked) tokens to patch order.
+        Permutation restoring shuffled tokens (visible, then the rest) to
+        patch order.
     ids_keep : (B, K) long
-        Indices of the kept tokens in original patch order (for a single gather).
+        Patch index of each encoder slot (for a single gather): the row's
+        visible tokens first, then its surplus slots.
     """
     if not (0.0 < float(mask_ratio) < 1.0):
         raise ValueError(f"mask_ratio must be in (0, 1), got {mask_ratio!r}")
@@ -120,12 +127,16 @@ def inverse_block_masking(
             )
         score = score + (~valid_mask).to(score.dtype) * (float(num_blocks) + 2.0)
 
-    ids_shuffle = torch.argsort(score, dim=1)  # first target_visible -> kept
+    ids_shuffle = torch.argsort(score, dim=1)  # first target_visible -> encoder slots
     ids_restore = torch.argsort(ids_shuffle, dim=1)
     ids_keep = ids_shuffle[:, :target_visible].contiguous()
 
-    visible_mask = torch.zeros((batch_size, num_tokens), dtype=torch.bool, device=device)
-    visible_mask.scatter_(1, ids_keep, True)
+    if valid_mask is None:
+        valid_mask = torch.ones((batch_size, num_tokens), dtype=torch.bool, device=device)
+    valid_counts = valid_mask.sum(dim=1, keepdim=True)
+    row_visible = torch.round(valid_counts.to(torch.float64) * (1.0 - float(mask_ratio)))
+    row_visible = torch.minimum(row_visible.to(torch.long), valid_counts - 1).clamp(min=1)
+    visible_mask = (ids_restore < row_visible) & valid_mask
     removal_mask = ~visible_mask
 
     return visible_mask, removal_mask, ids_restore, ids_keep
@@ -136,8 +147,13 @@ def restore_patch_tokens(
     *,
     mask_token: torch.Tensor,
     ids_restore: torch.Tensor,
+    kept_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Restore full patch sequences by inserting mask tokens."""
+    """Restore full patch sequences by inserting mask tokens.
+
+    ``kept_mask`` is a boolean ``(B, K)`` mask over ``visible_tokens``; slots
+    marked ``False`` (surplus, not seen by the encoder) become mask tokens too.
+    """
     batch_size, num_tokens = ids_restore.shape
     dim = visible_tokens.shape[-1]
     num_visible = visible_tokens.shape[1]
@@ -145,6 +161,10 @@ def restore_patch_tokens(
     if num_masked < 0:
         raise ValueError("restore_patch_tokens received more visible tokens than total tokens")
 
+    if kept_mask is not None:
+        visible_tokens = torch.where(
+            kept_mask.unsqueeze(-1), visible_tokens, mask_token.reshape(1, 1, dim)
+        )
     expanded_mask = mask_token.reshape(1, 1, dim).expand(batch_size, num_masked, dim)
     full = torch.cat([visible_tokens, expanded_mask], dim=1)
     return torch.gather(

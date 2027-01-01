@@ -315,6 +315,15 @@ Checks at top of `forward` **in order**:
 - Return `MAEOutput`; `removal_mask` marks every removed position and
   `target_mask = removal_mask & token_valid` marks the scored ones.
 
+**UFO:**
+
+- Sample inverse block masks with `valid_mask=tokens.mask`. Each row shows the
+  encoder `round((1 - mask_ratio) * valid patches)`, at least 1 and never all of
+  them when it has 2 or more.
+- The student batch is rectangular. Surplus slots of short clips are masked for
+  the encoder, and the decoder gets the mask token there and at padding.
+- `frame_mask` marks exactly the valid patches the encoder did not see.
+
 Internal batch-shaped dataclasses (e.g. paired-views container) are **allowed** inside the objective; the public boundary remains `AudioBatch` only.
 
 ### 4.4 `ObjectiveOutput` hierarchy
