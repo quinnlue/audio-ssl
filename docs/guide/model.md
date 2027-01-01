@@ -178,6 +178,12 @@ picks the device.
 move slowly (`batch_norm_momentum` 0.01), so after a very short run, evaluation features are
 barely normalized and validation loss can be far from training loss.
 
+With `log_mel` enabled, `log_mel_top_db` sets how far below each clip's peak the
+log-mel values can go. Use `null` to disable this floor. The floor also applies
+to MAE reconstruction targets. Waveform padding is zero-filled before the
+spectrogram, and a change in padded length can still change the windows at a
+clip's edge.
+
 ## Other encoders
 
 Each of these replaces `train.model.encoder`:

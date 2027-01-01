@@ -211,7 +211,7 @@ def compute_batch_norm(self, batch: AudioBatch) -> AudioBatch: ...
 | Method | Input | Output | Notes |
 | --- | --- | --- | --- |
 | `compute_melspec` | rank-2 waveform `AudioBatch`, `(B, T_raw)` | rank-3 mel-power `AudioBatch`, `(B, T_feat, n_mels)` | owns device move, masked waveform zero-fill, mel transform, and output mask computation |
-| `compute_amplitude_to_db` | rank-3 feature `AudioBatch`, `(B, T_feat, n_mels)` | rank-3 feature `AudioBatch`, same shape | identity when `config.log_mel` is false |
+| `compute_amplitude_to_db` | rank-3 feature `AudioBatch`, `(B, T_feat, n_mels)` | rank-3 feature `AudioBatch`, same shape | applies `log_mel_top_db` per clip when set. Identity when `config.log_mel` is false |
 | `compute_batch_norm` | rank-3 feature `AudioBatch`, `(B, T_feat, n_mels)` | rank-3 feature `AudioBatch`, same shape | identity when `config.batch_norm` is false; owns `(B,T,F) <-> (B,F,T)` transposes around `MaskedFeatureBatchNorm1d` |
 
 These methods must compose exactly to `forward`:
