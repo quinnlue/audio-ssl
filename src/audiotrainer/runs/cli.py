@@ -70,6 +70,10 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def cmd_stop(args: argparse.Namespace) -> int:
     failed = False
+    kill_after = getattr(args, "kill_after", None)
+    if kill_after is not None and (kill_after != kill_after or kill_after <= 0):
+        print("--kill-after must be a number of seconds greater than 0", file=sys.stderr)
+        return 2
     for path in args.run_dirs:
         folder = path.expanduser()
         if not ((folder / "status.json").is_file() or (folder / "config.json").is_file()):
@@ -77,12 +81,17 @@ def cmd_stop(args: argparse.Namespace) -> int:
             failed = True
             continue
         try:
-            request_stop(folder, args.reason)
+            if kill_after is None:
+                request_stop(folder, args.reason)
+                print(f"{path}: stop requested")
+            else:
+                from audiotrainer.runs.force_stop import force_stop_run
+
+                if force_stop_run(folder, kill_after=float(kill_after), reason=args.reason) != 0:
+                    failed = True
         except OSError as exc:
             print(f"{path}: cannot write stop_requested.json: {exc}", file=sys.stderr)
             failed = True
-        else:
-            print(f"{path}: stop requested")
     return int(failed)
 
 
@@ -350,6 +359,13 @@ def main(argv: list[str] | None = None) -> int:
     stop = sub.add_parser("stop", help="Request a cooperative stop for one or more runs")
     stop.add_argument("run_dirs", nargs="+", type=Path)
     stop.add_argument("--reason")
+    stop.add_argument(
+        "--kill-after",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="Wait this long for a cooperative stop, then end a hung run",
+    )
     stop.set_defaults(func=cmd_stop)
 
     check = sub.add_parser("check", help="Validate configs and optionally smoke-run them")

@@ -135,7 +135,10 @@ def execute_worker_smoke(
         return
     if is_torchrun_rank():
         selected = rank_device(device)
-        init_rank_process_group(selected)
+        from audiotrainer.runs.ddp import collective_timeout
+
+        timeout = collective_timeout(spec.run_config(str(run_dir)).collective_timeout_minutes)
+        init_rank_process_group(selected, timeout=timeout)
         try:
             execute_smoke(spec, run_dir, device=selected, steps=steps, evaluate=False)
         finally:
@@ -488,6 +491,11 @@ def read_status_rows(out_dir: str | Path) -> list[dict[str, Any]]:
             error_line = error.get("message") or error.get("type")
         elif error:
             error_line = str(error)
+        activity_name = status.get("activity")
+        activity_age = None
+        activity_since = _parse_updated_at(status.get("activity_since"))
+        if activity_since is not None:
+            activity_age = (now - activity_since).total_seconds()
         rows.append(
             {
                 "name": status.get("name") or child.name,
@@ -496,6 +504,10 @@ def read_status_rows(out_dir: str | Path) -> list[dict[str, Any]]:
                 "total_optimizer_steps": status.get("total_optimizer_steps"),
                 "seconds_since_update": age,
                 "error": error_line,
+                "activity": activity_name,
+                "activity_seconds": activity_age,
+                "activity_done": status.get("activity_done"),
+                "activity_total": status.get("activity_total"),
                 **({"stop_reason": status.get("stop_reason")} if state == "stopped" else {}),
             }
         )
@@ -519,6 +531,14 @@ def print_status(out_dir: str | Path, *, json_output: bool = False) -> int:
         line = (
             f"{row['name']}: {row['state']}  step {step}/{total}  updated {age_txt} ago"
         )
+        activity_name = row.get("activity")
+        if activity_name:
+            held = row.get("activity_seconds")
+            held_txt = f"{held:.0f}s" if isinstance(held, (int, float)) else "?"
+            line += f"  {activity_name} {held_txt}"
+            done, all_n = row.get("activity_done"), row.get("activity_total")
+            if isinstance(done, int) and isinstance(all_n, int):
+                line += f" {done}/{all_n}"
         if row.get("error"):
             line += f"  error: {row['error']}"
         if row.get("stop_reason"):

@@ -9,13 +9,14 @@ Operational settings for one training run.
 ```text
 checkpoint (CheckpointConfig or null, default {"save_every_n_epochs": 1, "save_every_n_steps": null, "keep_last_n": 1, "save_best": false, "monitor": "val/loss", "mode": "min"})
 evaluation (EvaluationConfig or null, default null)
-loader (LoaderConfig, default {"num_workers": 0, "pin_memory": false, "prefetch_factor": null, "persistent_workers": false})
+loader (LoaderConfig, default {"num_workers": 0, "pin_memory": false, "prefetch_factor": null, "persistent_workers": false, "timeout_seconds": 0.0})
 stdout_logging (bool, default true)
 log_every_n_steps (int, default 1)
 loggers (tuple[WandBConfig, ...], default [])
 require_clean_git (bool, default false)
 provenance_mismatch (one of ['warn', 'raise'], default "warn")
 hub (HubConfig or null, default null)
+collective_timeout_minutes (float, default 60.0)
 ```
 
 ## CheckpointConfig
@@ -45,6 +46,7 @@ num_workers (int, default 0)
 pin_memory (bool, default false)
 prefetch_factor (int or null, default null)
 persistent_workers (bool, default false)
+timeout_seconds (float, default 0.0)
 ```
 
 ## HubConfig

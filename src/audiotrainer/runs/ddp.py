@@ -40,12 +40,21 @@ def rank_device(requested: str | torch.device) -> torch.device:
     return torch.device("cuda", local_rank)
 
 
-def init_rank_process_group(device: torch.device) -> None:
-    """Initialize the rank process group with a 60-minute collective timeout."""
+def collective_timeout(minutes: float | None = None) -> timedelta:
+    """Process-group timeout. ``minutes`` defaults to the historical 60."""
+    if minutes is None:
+        return PROCESS_GROUP_TIMEOUT
+    return timedelta(minutes=float(minutes))
+
+
+def init_rank_process_group(
+    device: torch.device, *, timeout: timedelta | None = None,
+) -> None:
+    """Initialize the rank process group with the configured collective timeout."""
     if dist.is_initialized():
         return
     backend = "nccl" if device.type == "cuda" else "gloo"
-    dist.init_process_group(backend=backend, timeout=PROCESS_GROUP_TIMEOUT)
+    dist.init_process_group(backend=backend, timeout=timeout or PROCESS_GROUP_TIMEOUT)
 
 
 def destroy_rank_process_group() -> None:
@@ -124,7 +133,7 @@ def launch_training_ranks(
     # Torchrun's callable workers inherit the launcher group, so a queue-wide
     # forced stop also reaches ranks and their DataLoader children.
     owns_group = os.getpid() == os.getpgrp()
-    env = {**os.environ, _LAUNCHER_PARENT: str(os.getpid())}
+    env = {**os.environ, _LAUNCHER_PARENT: str(os.getpid()), "REALSSL_RUN_DIR": str(run_dir)}
     proc = subprocess.Popen(cmd, start_new_session=not owns_group, env=env)
     try:
         while proc.poll() is None:
@@ -155,6 +164,11 @@ def _launch() -> None:
 
     _bind_to_parent(int(os.environ[_LAUNCHER_PARENT]))
     os.environ[_RANK_PARENT] = str(os.getpid())
+    run_dir = os.environ.get("REALSSL_RUN_DIR")
+    if run_dir:
+        from audiotrainer.runs.processes import register_run_process
+
+        register_run_process(run_dir, role="launcher")
     main()
 
 

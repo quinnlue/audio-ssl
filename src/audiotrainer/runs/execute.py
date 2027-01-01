@@ -35,8 +35,14 @@ from audiotrainer.data import run_positions
 from audiotrainer.callbacks.checkpoint import _atomic_save
 from audiotrainer.evals.launch import clear_work_folders
 from audiotrainer.fingerprint import config_fingerprint
+from audiotrainer.runs.activity import (
+    RunActivity,
+    register_stack_dump,
+    stacks_registered,
+)
 from audiotrainer.runs.ddp import (
     assert_devices_available,
+    collective_timeout,
     destroy_rank_process_group,
     init_rank_process_group,
     is_torchrun_rank,
@@ -58,6 +64,12 @@ from audiotrainer.runs.inputs import (
     capture_inputs,
     checkpoint_sha256,
     input_changes,
+)
+from audiotrainer.runs.processes import (
+    announce_stack_signal,
+    bind_run_dir,
+    linux_start_time,
+    register_run_process,
 )
 from audiotrainer.runs.stop import StopRequest, clear_stop_request, read_stop_request
 from audiotrainer.runs.spec import (
@@ -131,9 +143,10 @@ class RunResult:
     checkpoints: dict[str, str]
     error: dict[str, Any] | None
     stop_reason: str | None = None
+    ended: str | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        payload = {
             "schema_version": self.schema_version,
             "name": self.name,
             "state": self.state,
@@ -150,6 +163,9 @@ class RunResult:
             "error": self.error,
             **({"stop_reason": self.stop_reason} if self.state == "stopped" else {}),
         }
+        if self.state == "stopped" and self.ended:
+            payload["ended"] = self.ended
+        return payload
 
     @classmethod
     def load(cls, run_dir: str | Path) -> RunResult:
@@ -170,6 +186,7 @@ class RunResult:
             checkpoints=dict(data.get("checkpoints") or {}),
             error=data.get("error"),
             stop_reason=data.get("stop_reason"),
+            ended=data.get("ended") if isinstance(data.get("ended"), str) else None,
         )
 
 
@@ -523,10 +540,13 @@ def _persist_stopped(
     *,
     status: dict[str, Any] | None = None,
     result: RunResult | None = None,
+    ended: str | None = None,
+    optimizer_steps: int | None = None,
 ) -> RunResult:
     if status is None:
         status = _read_status(run_dir) or {}
     training_finished = status.get("training_finished", False) or _training_finalized_in_result(run_dir)
+    last_ckpt = run_dir / "checkpoints" / "last.pt"
     if result is None:
         if (run_dir / "result.json").is_file():
             result = RunResult.load(run_dir)
@@ -535,7 +555,17 @@ def _persist_stopped(
                 spec, spec.train, run_dir, state="stopped", data_fingerprint="",
                 optimizer_steps=int(status.get("optimizer_step") or 0),
             )
-    stopped = replace(result, state="stopped", error=None, stop_reason=request.reason)
+    steps = optimizer_steps
+    if steps is None and ended == "killed":
+        saved = _checkpoint_optimizer_step(last_ckpt)
+        steps = 0 if saved is None else saved
+    if steps is None:
+        steps = result.optimizer_steps
+    stopped = replace(
+        result, state="stopped", error=None, stop_reason=request.reason,
+        optimizer_steps=int(steps), ended=ended,
+        checkpoints=_checkpoint_rel_paths(run_dir),
+    )
     status = {
         "schema_version": SCHEMA_VERSION, "name": spec.name, "attempt": 0,
         "devices": spec.devices, "pid": None, "started_at": None,
@@ -544,11 +574,46 @@ def _persist_stopped(
         "optimizer_step": stopped.optimizer_steps, "current_eval": None, "error": None,
         "updated_at": _utc_now(),
     }
+    if ended:
+        status["ended"] = ended
+    else:
+        status.pop("ended", None)
     if not (run_dir / "config.json").exists():
         _write_config(spec, run_dir)
     write_json_atomic(run_dir / "result.json", stopped.to_json())
     write_json_atomic(run_dir / "status.json", status)
     return stopped
+
+
+def persist_killed_stop(run_dir: Path) -> RunResult | None:
+    """Write ``stopped`` with ``ended: killed`` after this run's processes are gone."""
+
+    run_dir = Path(run_dir)
+    request = read_stop_request(run_dir)
+    if request is None:
+        return None
+    lock = RunLock(run_dir)
+    if not _acquire_run_lock(lock):
+        return None
+    try:
+        request = read_stop_request(run_dir)
+        if request is None:
+            return None
+        status = _read_status(run_dir) or {}
+        state = status.get("state")
+        if state in {"completed", "evals_failed", "stopped"}:
+            return RunResult.load(run_dir) if (run_dir / "result.json").is_file() else None
+        from audiotrainer.runs.spec import load_run_spec_from_run_folder
+
+        spec = load_run_spec_from_run_folder(run_dir)
+        if state == "failed" and status.get("ended") != "killed":
+            # Convert a signal-death failure recorded while a stop was requested.
+            err = status.get("error") if isinstance(status.get("error"), dict) else {}
+            if err.get("type") not in {None, "WorkerSignal", "WorkerExit", "WorkerBusy"}:
+                return RunResult.load(run_dir) if (run_dir / "result.json").is_file() else None
+        return _persist_stopped(spec, run_dir, request, status=status, ended="killed")
+    finally:
+        lock.release()
 
 
 def stop_queued_run(
@@ -616,11 +681,11 @@ class _StatusCallback(Callback):
     phase = "log"
     name = "RunStatus"
 
-    def __init__(self, run_dir: Path, status: dict[str, Any]) -> None:
+    def __init__(self, run_dir: Path, status: dict[str, Any], activity: RunActivity) -> None:
         super().__init__()
         self._run_dir = run_dir
         self._status = status
-        self._last_write = 0.0
+        self._activity = activity
         self._started: float | None = None
         self._previous_seconds = 0.0
 
@@ -633,6 +698,21 @@ class _StatusCallback(Callback):
         current = time.monotonic() - self._started if self._started is not None else 0.0
         return self._previous_seconds + current
 
+    def activity(
+        self, name: str, *, done: int | None = None, total: int | None = None,
+    ) -> None:
+        """Record what this rank is doing. Writes at once. Same name keeps activity_since.
+
+        Call only from the training thread. Never raises. Integrators may wrap
+        blocking Hub wait with ``status_cb.activity("upload")`` and then restore
+        the previous name, or use ``status_cb.holding("upload")``.
+        """
+        self._activity.activity(name, done=done, total=total)
+
+    def holding(self, name: str, *, done: int | None = None, total: int | None = None):
+        """Context manager around :meth:`activity` that restores the previous name."""
+        return self._activity.holding(name, done=done, total=total)
+
     def state_dict(self) -> dict[str, Any]:
         return {"training_seconds": self.training_seconds}
 
@@ -640,31 +720,42 @@ class _StatusCallback(Callback):
         self._previous_seconds = float(state.get("training_seconds", 0.0))
 
     def _touch(self, state: TrainerState, *, force: bool = False) -> None:
-        if not is_main():
-            return
-        now = time.monotonic()
-        if not force and now - self._last_write < _STATUS_MIN_INTERVAL_SEC:
-            return
-        self._last_write = now
-        self._status["updated_at"] = _utc_now()
-        self._status["optimizer_step"] = state.optimizer_step
-        write_json_atomic(self._run_dir / "status.json", self._status)
+        self._activity.note_step(state.optimizer_step, force=force)
 
     def show_eval(self, state: TrainerState, name: str | None) -> None:
         """Name the eval that training waits for, and keep the status fresh meanwhile."""
         self._status["current_eval"] = name
+        if name:
+            self.activity("eval")
         self._touch(state, force=True)
+
+    def on_checkpoint_written(self, state: TrainerState, path: Path) -> None:
+        self._activity.note_checkpoint(path, state.optimizer_step)
 
     def on_train_start(self, state: TrainerState) -> None:
         self._started = time.monotonic()
+        self.activity("train")
         self._touch(state, force=True)
 
     def on_optimizer_step(self, state: TrainerState, ctx: StepContext) -> None:  # noqa: ARG002
+        if self._activity.name != "train":
+            self.activity("train")
         self._touch(state)
+
+    def on_validation_start(self, state: TrainerState) -> None:
+        del state
+        if self._activity.name != "validate":
+            self.activity("validate")
+
+    def on_validation_end(self, state: TrainerState) -> None:
+        del state
+        if self._status.get("state") == "running":
+            self.activity("train")
 
     def on_train_end(self, state: TrainerState) -> None:
         self._previous_seconds = self.training_seconds
         self._started = None
+        self.activity("finish")
         self._touch(state, force=True)
 
 
@@ -926,7 +1017,8 @@ def _bind_callbacks(
         hub = HubUploads(run_dir, run_config.hub)
 
         def upload(state: TrainerState, path: Path) -> None:
-            _, stopped = hub.upload(path, state.optimizer_step, interrupt_cb.requested)
+            with status_cb.holding("upload"):
+                _, stopped = hub.upload(path, state.optimizer_step, interrupt_cb.requested)
             if stopped:
                 interrupt_cb.stop(state, save=False)
 
@@ -1036,8 +1128,15 @@ def run_eval_stage(
 
     def show(name: str | None) -> None:
         status["current_eval"] = name
+        status["activity"] = "eval"
+        status["activity_since"] = status.get("activity_since") or _utc_now()
+        if name is None and status.get("activity") == "eval":
+            status["activity_since"] = _utc_now()
         status["updated_at"] = _utc_now()
-        write_json_atomic(run_dir / "status.json", status)
+        try:
+            write_json_atomic(run_dir / "status.json", status)
+        except OSError:
+            return
 
     summaries = dict(result.evals) if training_action else {}
     pending = [request for request in spec.evals if request.name not in summaries]
@@ -1246,6 +1345,7 @@ def execute_run(
             "attempt": attempt,
             "devices": spec.devices,
             "pid": os.getpid(),
+            "start_time": linux_start_time(os.getpid()),
             "started_at": started_at,
             "updated_at": _utc_now(),
             "optimizer_step": (
@@ -1257,18 +1357,29 @@ def execute_run(
             "error": None,
         }
         ensure_stdout_log(run_dir)
-        write_json_atomic(run_dir / "status.json", status)
+        bind_run_dir(run_dir)
+        register_run_process(run_dir, role="worker")
+        register_stack_dump(run_dir)
+        parent_rank = "worker" if spec.devices > 1 else "0"
+        activity = RunActivity(
+            run_dir, status, rank=parent_rank, owns_status=True,
+        )
+        activity.activity("startup")
+        activity.mark_stacks_ready()
+        if stacks_registered():
+            announce_stack_signal(run_dir, role="worker")
 
         if training_action:
             init_ckpt_hash = inputs["init_checkpoint_sha256"] if resume_from is None else None
             interrupt_cb = _InterruptCallback(stop, run_dir)
             interrupt_cb.check_startup()
-            status_cb = _StatusCallback(run_dir, status)
+            status_cb = _StatusCallback(run_dir, status, activity)
             spec.data.prepare_training_run(
                 run_dir, train_config, spec.devices,
                 resume=resume_from is not None,
             )
             if spec.devices > 1:
+                activity.owns_status = False
                 write_attempt_record(
                     run_dir,
                     attempt,
@@ -1290,6 +1401,10 @@ def execute_run(
                         stop_requested=lambda: stop.requested,
                     )
                 prior_status = _read_status(run_dir) or {}
+                status.clear()
+                status.update(prior_status)
+                activity.adopt_status(status)
+                activity.owns_status = True
                 state_after = prior_status.get("state")
                 if state_after == "stopped":
                     return RunResult.load(run_dir), 0
@@ -1363,6 +1478,7 @@ def execute_run(
                     write_json_atomic(run_dir / "status.json", status)
                     return None, 4
 
+                activity.activity("finish")
                 (run_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
                 _export_model(trainer.model, run_dir / "checkpoints" / "model.safetensors")
                 result = _training_result(
@@ -1417,10 +1533,13 @@ def execute_run(
                     return result, 3
                 return result, 3
 
+        if spec.evals:
+            activity.activity("eval")
         final = run_eval_stage(
             spec, run_dir, result, device=device_obj, stop_requested=lambda: stop.requested,
             retry_failed=retry_failed, training_action=training_action,
         )
+        activity.activity("finish")
         if (request := read_stop_request(run_dir)) is not None:
             return _persist_stopped(spec, run_dir, request, status=status, result=final), 0
         if final.state == "interrupted":
@@ -1516,8 +1635,10 @@ def _execute_ddp_rank(
     """Train on one DDP rank. The parent worker owns the lock, evals, and CLI status."""
 
     _assert_identity(spec, run_dir)
+    bind_run_dir(run_dir)
+    rank_id = int(os.environ.get("RANK", "0"))
+    register_run_process(run_dir, role="rank", rank=rank_id)
     device_obj = rank_device(device)
-    init_rank_process_group(device_obj)
     train_config = _with_device(spec.train, device_obj)
     run_config = spec.run_config(str(run_dir))
     last_ckpt = run_dir / "checkpoints" / "last.pt"
@@ -1526,7 +1647,23 @@ def _execute_ddp_rank(
     stop.install()
     trainer = None
     status = _read_status(run_dir) or {}
-    status_cb = _StatusCallback(run_dir, status)
+    bind_run_dir(run_dir)
+    register_stack_dump(run_dir)
+    # Record this rank before the collective so a hang in init is visible.
+    activity = RunActivity(run_dir, status, owns_status=False)
+    activity.activity("startup")
+    activity.mark_stacks_ready()
+    if stacks_registered():
+        announce_stack_signal(run_dir, role="rank", rank=rank_id)
+    init_rank_process_group(
+        device_obj, timeout=collective_timeout(run_config.collective_timeout_minutes),
+    )
+    from audiossl.distributed import is_main
+
+    activity.owns_status = is_main()
+    if activity.owns_status:
+        activity.mark_stacks_ready()
+    status_cb = _StatusCallback(run_dir, status, activity)
     interrupt_cb = _InterruptCallback(stop, run_dir)
     manifest = run_dir / INPUTS_FILENAME
     data_fingerprint = (
@@ -1567,6 +1704,7 @@ def _execute_ddp_rank(
                 write_json_atomic(run_dir / "status.json", status)
             return None, 4
 
+        activity.activity("finish")
         if is_main():
             (run_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
             _export_model(trainer.model, run_dir / "checkpoints" / "model.safetensors")

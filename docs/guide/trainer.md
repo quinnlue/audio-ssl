@@ -193,6 +193,9 @@ number of steps.
 | `nonfinite_policy` | `raise` | `raise` fails the run on a NaN or infinite loss; `skip` drops that step |
 | `max_consecutive_skipped_steps` | 20 | With `skip`, fail after this many in a row |
 
+Each `metrics.jsonl` step row has `train/skipped_steps`, the number of skipped optimizer
+steps so far. With `skip`, a run cannot skip in silence.
+
 Set `max_steps` or `max_epochs`. With both, training stops at whichever comes first and the
 schedule is built over `max_steps`.
 

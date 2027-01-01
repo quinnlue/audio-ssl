@@ -579,6 +579,8 @@ class MixtureDataSource(LocalAudioSource):
         kwargs: dict = {}
         if loader.num_workers > 0 and loader.prefetch_factor is not None:
             kwargs["prefetch_factor"] = loader.prefetch_factor
+        if loader.num_workers > 0 and loader.timeout_seconds:
+            kwargs["timeout"] = float(loader.timeout_seconds)
         return DataLoader(
             dataset,
             batch_size=batch.per_device_batch_size,
