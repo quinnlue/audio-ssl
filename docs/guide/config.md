@@ -87,7 +87,9 @@ realssl show my-mae.json > my-mae.resolved.json
 realssl check my-mae.resolved.json --cpu --steps 3
 ```
 
-`show` writes the complete config to stdout. It imports the config's plugins and writes plugin file paths in full, so you can save the output in another folder. A relative `init_from.checkpoint` stays as written, and `init_from.resolved_checkpoint` records where it points. The original and the printed config have the same run identity.
+`show` writes the complete config to stdout. It imports the config's plugins and writes plugin file paths in full, so you can save the output in another folder. A relative `init_from.checkpoint` stays as written. For paths resolved relative to the config, `init_from.resolved_checkpoint` records the absolute path, and `init_from.resolved_checkpoint_from` records the original spelling. The original and the printed config have the same run identity.
+
+If you edit `init_from.checkpoint`, delete `init_from.resolved_checkpoint` so the new path is resolved from the current config. Older files without `resolved_checkpoint_from` still use the path suffix check and can silently keep the old path after an edit that leaves the suffix unchanged.
 
 A run folder's `config.json` holds the same resolved settings. The runner sets `run.run_dir` and `run.checkpoint.save_dir`, so leave them out of your configs.
 

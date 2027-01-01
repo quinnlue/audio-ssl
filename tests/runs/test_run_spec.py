@@ -214,23 +214,43 @@ def test_plugin_module_name_round_trips(tmp_path: Path, minimal_run_json: Path) 
     assert reloaded.plugin_entries == ("audiotrainer.synthetic_data",)
 
 
+@pytest.mark.parametrize(
+    "checkpoint", ["../weights/other.pt", "../../weights/start.pt", "../weights/./start.pt"]
+)
 def test_edited_checkpoint_rejects_stale_resolved_path(
-    tmp_path: Path, minimal_run_json: Path
+    tmp_path: Path, minimal_run_json: Path, checkpoint: str
 ) -> None:
     payload = json.loads(minimal_run_json.read_text())
-    payload["init_from"] = {"checkpoint": "../weights/./start.pt"}
+    payload["init_from"] = {"checkpoint": "../weights/start.pt"}
     original = load_run_spec_from_mapping(payload, tmp_path)
     edited = original.to_json()
-    edited["init_from"]["checkpoint"] = "../weights/other.pt"
+    edited["init_from"]["checkpoint"] = checkpoint
 
     with pytest.raises(RunSpecValidationError) as exc:
         load_run_spec_from_mapping(edited, tmp_path, source_label="copied.json")
     message = str(exc.value)
     for expected in (
         "copied.json", "init_from.checkpoint", "init_from.resolved_checkpoint",
-        "../weights/other.pt", "start.pt", "delete",
+        checkpoint, "start.pt", "delete",
     ):
         assert expected in message
+
+    del edited["init_from"]["resolved_checkpoint"]
+    updated = load_run_spec_from_mapping(edited, tmp_path)
+    assert updated.init_from.path == tmp_path / checkpoint
+    assert updated.to_json()["init_from"]["resolved_checkpoint_from"] == checkpoint
+
+
+def test_legacy_checkpoint_keeps_suffix_matching(tmp_path: Path, minimal_run_json: Path) -> None:
+    payload = json.loads(minimal_run_json.read_text())
+    resolved = str(tmp_path / "project" / "weights" / "start.pt")
+    payload["init_from"] = {
+        "checkpoint": "../../weights/start.pt",
+        "resolved_checkpoint": resolved,
+    }
+    spec = load_run_spec_from_mapping(payload, tmp_path / "project" / "configs")
+    assert spec.init_from.path == Path(resolved)
+    assert spec.to_json()["init_from"] == payload["init_from"]
 
 
 @pytest.mark.parametrize(
@@ -298,6 +318,11 @@ def test_tilde_checkpoint_checks_the_expanded_path_when_needed(
         (
             {"init_from": {"checkpoint": "seed.pt", "resolved_checkpoint": ""}},
             "init_from.resolved_checkpoint must be a non-empty string",
+        ),
+        (
+            {"init_from": {"checkpoint": "seed.pt", "resolved_checkpoint": "/old/seed.pt",
+                           "resolved_checkpoint_from": None}},
+            "init_from.resolved_checkpoint_from must be str",
         ),
         ({"init_from": {"pretrained": "nope", "checkpoint": "/x"}}, "exactly one"),
         ({"evals": [{"type": "x", "name": []}]}, "evals\\[0\\].name must be str, got list"),

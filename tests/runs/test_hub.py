@@ -178,7 +178,9 @@ def test_portable_config_and_source_paths(tmp_path, fake):
         "name": "portable", "train": {}, "run": {"hub": {"repo_id": REPO},
                                                   "loggers": [{"dir": local}]},
         "plugins": [], "data": mixture, "evals": [{"name": "probe", "data": audio}],
-        "init_from": {"checkpoint": local, "resolved_checkpoint": local},
+        "init_from": {
+            "checkpoint": local, "resolved_checkpoint": local, "resolved_checkpoint_from": local,
+        },
         "identity": "b" * 64,
     }
     _write(run / "config.json", raw)

@@ -582,11 +582,25 @@ def test_show_keeps_identity_and_location_of_a_relative_checkpoint(
     assert reloaded.init_from.path == original.init_from.path
     assert reloaded.to_json(resolved=True) == original.to_json(resolved=True)
 
+    legacy = json.loads(shown.read_text())
+    if "resolved_checkpoint" in legacy["init_from"]:
+        assert legacy["init_from"].pop("resolved_checkpoint_from") == checkpoint
+    else:
+        assert "resolved_checkpoint_from" not in legacy["init_from"]
+    shown.write_text(json.dumps(legacy))
+    legacy_spec = load_run_spec(shown)
+    assert legacy_spec.init_from == original.init_from
+    assert run_identity(legacy_spec) == run_identity(original)
+    assert config_fingerprint(legacy_spec.train, data_fingerprint=legacy_spec.data.fingerprint()) == (
+        config_fingerprint(original.train, data_fingerprint=original.data.fingerprint())
+    )
+
 
 def test_schema_of_checkpoint_init_lists_only_json_fields():
     assert config_schema("init_from", "checkpoint")["fields"] == {
         "checkpoint": {"type": "str", "required": True},
         "resolved_checkpoint": {"type": "str", "required": False},
+        "resolved_checkpoint_from": {"type": "str", "required": False},
     }
 
 
