@@ -29,8 +29,10 @@ Correctness comes before pretty much everything.
 The worst failure is not a crash. It is a run that finishes cleanly with wrong numbers:
 nobody reads the code, so nobody notices, and the numbers get published.
 
-A method named after a paper is that method. Where it differs, the documentation says how.
-What has not been proven is refused unless the config allows it.
+A method named after a paper is that method. Where it differs, the documentation says how. Each
+published method, and each part on its own, is proven. Proven parts may be combined freely: an
+EAT objective on another backbone is a normal use, not an exception. A part that has not been
+proven is refused unless the config allows it.
 
 ### 2. Nothing hidden
 
@@ -46,9 +48,10 @@ Bit-for-bit identical numbers are not required. They cost too much.
 
 ### 4. Results, not conclusions
 
-The library trains and measures. It does not judge what it measured. It keeps the raw
-records, per example or per token, and puts only simple averages on top. Reading meaning into
-them is the job of whoever runs the experiment.
+The library trains and measures. It does not judge what it measured. Analysis happens outside
+it. Built-in evals keep the raw records, per example or per token, and put only simple averages
+on top. Agents can write their own evals, and are asked to reduce the raw outputs as little as
+possible. Reading meaning into them is the job of whoever runs the experiment.
 
 ### 5. Clean
 
@@ -94,7 +97,9 @@ It should behave like this:
 6. **Errors say what to fix:** the file, the field, the bad value and the allowed values.
 7. **Quiet output.** About one line per state change. Logs go to files, because agents pay
    for every line they read.
-8. **Extended from outside.** An eval, data source, objective or model part can be a plugin
+8. **A monitor can wake an agent.** Whenever something fails, is skipped or needs a look, an
+   outside tool can see it in the files at once.
+9. **Extended from outside.** An eval, data source, objective or model part can be a plugin
    file in the agent's own folder, named by the config.
 
 ## What belongs here
@@ -131,7 +136,9 @@ Say these out loud when they matter to a claim.
   scores are checked with released weights. Full pretraining runs are not repeated.
 - **Another environment.** With different hardware or dependency versions the library warns
   and records it. It does not promise the same numbers.
+- **New combinations.** Published methods are checked whole, and parts are checked one by one.
+  A new combination of parts is assumed to work, and is not compared with any source.
 - **Plugins.** The library records a plugin's source. It does not vouch for what it computes.
-- **Your experiment design.** Which data you score on, how many seeds you run and what you
-  compare against are recorded, not judged. A trustworthy result still needs a sound
-  experiment.
+- **Your experiment design.** Which data you score on, how you tune an eval, how many seeds you
+  run and what you compare against are recorded, not judged. A trustworthy result still needs a
+  sound experiment.
