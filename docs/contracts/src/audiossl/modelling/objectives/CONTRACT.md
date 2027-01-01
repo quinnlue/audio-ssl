@@ -287,6 +287,7 @@ Checks at top of `forward` **in order**:
 
 - Build two augmented global views via `create_contrastive_views(..., strategy="augmentation")`; multi-crop is out of scope for v1.
 - Student path: `model.pipeline(view)` → `model.get_cls(out)` → `DINOHead`.
+- `DINOHead` L2-normalizes bottleneck features and uses a weight-normalized prototype layer whose frozen scale is filled with 1, so logits are cosine similarities.
 - Teacher path: EMA model + head, or stop-grad student model + head under `no_grad` and temporary `eval()`.
 - Compute two cross-view DINO CE terms, excluding same-view pairs, using fixed scalar temperatures and the current center buffer.
 - Return `DINOOutput` with `teacher_logits_uncentered` for `on_after_forward` centering.
