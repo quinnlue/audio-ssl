@@ -44,6 +44,7 @@ class TrainerState:
     optimizer_step: int = 0
     skipped_optimizer_steps: int = 0
     consecutive_skipped_steps: int = 0
+    training_finished: bool = field(default=False, kw_only=True)
 
     # --- last-batch / last-step telemetry --------------------------------
     last_loss: float | None = None

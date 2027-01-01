@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
+import math
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -17,6 +19,8 @@ from ..rng import capture_training_rng
 from ..state import TrainerState
 from .callback import Callback
 
+logger = logging.getLogger(__name__)
+
 
 def _atomic_save(payload: dict[str, Any], dst: Path) -> None:
     """Crash-safe save: write to ``<dst>.tmp``, fsync, then ``os.replace``."""
@@ -28,6 +32,16 @@ def _atomic_save(payload: dict[str, Any], dst: Path) -> None:
         fp.flush()
         os.fsync(fp.fileno())
     os.replace(tmp, dst)
+
+
+def missing_monitor_message(monitor: str, keys: Iterable[str], where: str = "") -> str:
+    available = ", ".join(sorted(keys)) or "(none)"
+    return f"Checkpoint monitor {monitor!r} was missing{where}. Available metrics: {available}"
+
+
+def _val_source(key: str) -> str | None:
+    """The eval name in ``val/<eval>/<metric>``, or ``None`` for ``val/<metric>``."""
+    return key.split("/")[1] if key.count("/") > 1 else None
 
 
 def build_checkpoint_payload(
@@ -93,6 +107,8 @@ class Checkpoint(Callback):
         self._last_step_checkpoint: int | None = None
         self._last_last_pt_optimizer_step: int | None = None
         self._last_is_current = False
+        self._missing_monitor: str | None = None
+        self._saw_nonfinite_monitor = False
         self._callback_states_provider: Any = None
         self._scaler_state_provider: Any = None
         self._upload: Callable[[TrainerState, Path], None] | None = None
@@ -142,6 +158,23 @@ class Checkpoint(Callback):
             self._write_last(state)
         if self._upload is not None:
             self._upload(state, self.save_dir / "last.pt")
+
+    def warn_if_no_best(self, state: TrainerState) -> None:
+        """Report a missing best checkpoint after all final evals have run."""
+        if not self.config.save_best or not is_main():
+            return
+        monitor = self.config.monitor
+        if state.best_metric is not None:
+            if (self.save_dir / "best.pt").is_file():
+                return
+            reason = f"monitor {monitor!r} did not improve the saved best value"
+        elif self._saw_nonfinite_monitor:
+            reason = f"monitor {monitor!r} produced no finite values"
+        else:
+            reason = self._missing_monitor or f"monitor {monitor!r} was never evaluated"
+            if self._missing_monitor is None and state.last_val_metrics:
+                reason += f". Available metrics: {', '.join(sorted(state.last_val_metrics))}"
+        logger.warning("best.pt was not written: %s", reason)
 
     def on_validation_end(self, state: TrainerState) -> None:
         self._last_is_current = False
@@ -237,18 +270,61 @@ class Checkpoint(Callback):
 
     def _read_metric(self, state: TrainerState) -> float | None:
         monitor = self.config.monitor
-        if monitor in state.last_val_metrics:
-            return state.last_val_metrics[monitor]
-        if monitor in state.last_metrics:
-            return state.last_metrics[monitor]
-        if monitor == "train/loss" and state.last_loss is not None:
-            return state.last_loss
-        if monitor == "val/loss":
-            return state.last_val_metrics.get("val/loss")
-        return None
+        if monitor.startswith("val/"):
+            metrics = state.last_produced_val_metrics
+            metric = metrics.get(monitor)
+            # Validation and each eval report separately. Only one of them has the monitor.
+            if metric is None and any(_val_source(key) == _val_source(monitor) for key in metrics):
+                self._report_missing_monitor(state, set(metrics), optional=True)
+            return metric
+
+        metrics = state.last_metrics
+        metric = metrics.get(monitor)
+        if monitor == "train/loss" and metric is None and state.last_loss is not None:
+            metric = state.last_loss
+            metrics = {**metrics, monitor: metric}
+
+        # All ranks must skip an incomplete or non-finite observation together.
+        observations = gather_objects((metric, tuple(metrics)))
+        if any(value is None for value, _ in observations):
+            available = {key for _, keys in observations for key in keys}
+            if available:
+                partial = any(value is not None for value, _ in observations)
+                # Throughput takes two timed steps. Objectives supply train/<type>/<metric>.
+                optional = (
+                    partial
+                    or monitor.count("/") > 1
+                    or monitor == "train/throughput_audio_seconds_per_sec"
+                )
+                self._report_missing_monitor(state, available, optional=optional, partial=partial)
+            return None
+
+        for value, _ in observations:
+            if not math.isfinite(value):
+                return value
+        return metric
+
+    def _report_missing_monitor(
+        self, state: TrainerState, keys: set[str], *, optional: bool, partial: bool = False,
+    ) -> None:
+        where = " on some ranks" if partial else ""
+        message = missing_monitor_message(self.config.monitor, keys, where)
+        if not state.training_finished:
+            if not optional:
+                raise ValueError(message)
+            if self._missing_monitor is None and is_main():
+                logger.warning("%s", message)
+        self._missing_monitor = message
 
     def _is_better(self, candidate: float, current: float | None) -> bool:
-        if current is None:
+        if not math.isfinite(candidate):
+            self._saw_nonfinite_monitor = True
+            if is_main():
+                logger.warning(
+                    "Ignoring non-finite checkpoint monitor %r: %s", self.config.monitor, candidate
+                )
+            return False
+        if current is None or not math.isfinite(current):
             return True
         if self.config.mode == "min":
             return candidate < current

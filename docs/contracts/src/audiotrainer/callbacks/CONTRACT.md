@@ -71,7 +71,7 @@ class MyCallback(Callback):
 **Constructor rules:**
 
 - All parameters are keyword-only and required (per project style: no hyperparameter defaults in function signatures).
-- Validate at construction. A misconfigured callback must raise *before* `Trainer.fit()` runs.
+- Validate settings at construction when possible. Checkpoint monitors depend on which metrics training and validation produce.
 - Store per-instance state with a leading-underscore name (`self._last_logged_step`, `self._save_dir`). Public attributes are part of the API and need a reason.
 - Declaring `phase` places the callback in the shared ordering (`evaluate` → `checkpoint` → `log` → `observe`); within a phase, registration order is preserved.
 - Emit cross-callback events via `self.emit(event, **payload)` after the trainer calls `attach(emit)` during construction.
@@ -103,6 +103,17 @@ Hook fire points are precise. New callbacks must respect them:
 
 ---
 
+`Checkpoint` reads training metrics at epoch end and reads newly produced validation
+metrics after each validation. A missing fixed metric is an error during training;
+`ValidationCallback` raises it for the built-in evaluators. Custom validation, objective,
+scheduled eval, and throughput metrics can be delayed. Their absence warns once and allows
+the run to continue. Validation and each scheduled eval report separately, so a result
+without the monitor counts as missing only if it comes from the monitor's own source:
+`val/<metric>` from validation, `val/<eval>/<metric>` from that eval. Training ranks skip an observation together
+if a rank lacks the metric or reports a non-finite value. Validation metrics come from
+rank 0 and are broadcast. During train-end hooks, missing monitors only contribute to
+the warning after final evals if there is no best checkpoint.
+
 ## 4. `TrainerState` field ownership
 
 ```python
@@ -121,6 +132,7 @@ class TrainerState:
     epoch: int
     global_step: int
     optimizer_step: int
+    training_finished: bool  # True during the train-end hooks
 
     # Telemetry — owned by Trainer
     last_loss: float | None
@@ -129,8 +141,9 @@ class TrainerState:
     last_input_seconds: float | None
     last_throughput_audio_seconds_per_sec: float | None
 
-    # Validation telemetry — owned by ValidationCallback
+    # Validation telemetry — owned by ValidationCallback and in-training evals
     last_val_metrics: dict[str, float]
+    last_produced_val_metrics: dict[str, float]
 
     # save_best tracking — owned by the Checkpoint callback
     best_metric: float | None
@@ -142,7 +155,7 @@ class TrainerState:
 | Identity | Trainer sets at `__init__`. Never mutated by anyone afterward. |
 | Counters | Trainer-only. Callbacks **read**. Any callback writing these breaks the loop. |
 | Telemetry | Trainer-only. Callbacks **read**. |
-| `last_val_metrics` | [`ValidationCallback`](validation.py)-only. Other callbacks **read**. |
+| Validation telemetry | [`ValidationCallback`](validation.py) and in-training evals. Other callbacks **read**. |
 | `best_metric` / `best_optimizer_step` | [`Checkpoint`](checkpoint.py)-only. Other callbacks **read**. A second callback writing here is a contract violation — if you need a different "best" semantic, store it on `self`. |
 
 If your callback needs a new piece of state that other callbacks should observe, do not add a field to `TrainerState` unilaterally. Propose a change to this contract first.

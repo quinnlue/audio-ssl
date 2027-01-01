@@ -309,6 +309,19 @@ tiny-sft: completed
 `freeze_backbone: true` trains only the classifier. `backbone_lr_scale` gives the model a
 smaller learning rate than the classifier.
 
+Only finite monitor values can write `best.pt`. Training logs a warning for each
+non-finite value it skips. When resuming from a checkpoint with a non-finite best
+value, training logs a warning and starts looking for the best value again.
+
+Check the monitor name in the logs. A missing built-in metric stops training at
+the first validation or epoch end that checks it. The error lists the available
+metrics. Custom validation, scheduled eval, objective, and throughput metrics can
+appear later. If the validation or eval that should give the monitor runs without it,
+training logs a warning and continues. Results of other evals do not matter.
+At train end, training warns if there is no best checkpoint and explains why.
+`realssl check` can report a validation monitor typo when its smoke steps reach
+the scheduled validation.
+
 ## Common errors
 
 <!-- file: typo.py -->

@@ -467,6 +467,7 @@ class Trainer:
         self._pending_step_loss_sum = 0.0
         self._pending_step_loss_count = 0
         self._stop = False
+        self.state.training_finished = False
 
         with _run_file_logging(self._resolve_run_dir()):
             try:
@@ -492,8 +493,7 @@ class Trainer:
                     self._call_callbacks("on_train_epoch_end")
                     epoch += 1
                     self._resume_batch_index = 0
-                self._call_objective_hooks("on_train_end")
-                self._call_callbacks("on_train_end")
+                self._finish_training()
             except BaseException as exc:
                 try:
                     self._call_callbacks("on_exception", exc=exc)
@@ -512,6 +512,7 @@ class Trainer:
         if self.train_loader is not None or self._update_session_active:
             raise RuntimeError("Trainer.update_session requires an idle loader-free trainer")
         self._update_session_active = True
+        self.state.training_finished = False
         self._last_step_perf_counter = time.perf_counter()
         try:
             with _run_file_logging(self._resolve_run_dir()):
@@ -524,8 +525,7 @@ class Trainer:
                     yield self
                     self._call_objective_hooks("on_epoch_end")
                     self._call_callbacks("on_train_epoch_end")
-                    self._call_objective_hooks("on_train_end")
-                    self._call_callbacks("on_train_end")
+                    self._finish_training()
                 except BaseException as exc:
                     try:
                         self._call_callbacks("on_exception", exc=exc)
@@ -796,6 +796,13 @@ class Trainer:
         trainer.state.last_val_metrics = dict(payload.get("last_val_metrics", {}))
         trainer.state.best_metric = payload.get("best_metric")
         trainer.state.best_optimizer_step = payload.get("best_optimizer_step")
+        if trainer.state.best_metric is not None and not math.isfinite(trainer.state.best_metric):
+            if is_main():
+                logger.warning(
+                    "Ignoring non-finite best_metric from checkpoint: %s", trainer.state.best_metric
+                )
+            trainer.state.best_metric = None
+            trainer.state.best_optimizer_step = None
         trainer.state.epoch = next_epoch
         trainer._start_epoch = next_epoch
         trainer._resume_batch_index = resume_batch_index
@@ -1289,6 +1296,14 @@ class Trainer:
                 f"got {type(batch).__name__}"
             )
         return batch.to(self._device, non_blocking=True)
+
+    def _finish_training(self) -> None:
+        self.state.training_finished = True
+        self._call_objective_hooks("on_train_end")
+        self._call_callbacks("on_train_end")
+        for callback in self.callbacks:
+            if isinstance(callback, Checkpoint):
+                callback.warn_if_no_best(self.state)
 
     def _call_callbacks(self, method_name: str, **kwargs: Any) -> None:
         for callback in self.callbacks:

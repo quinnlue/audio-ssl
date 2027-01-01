@@ -637,3 +637,61 @@ def test_resuming_the_final_eval_keeps_the_checkpoint_epoch(tmp_path: Path) -> N
     assert (row["optimizer_step"], row["epoch"]) == (6, 0)
     best = torch.load(run_dir / "checkpoints" / "best.pt", map_location="cpu", weights_only=False)
     assert (best["optimizer_step"], best["epoch"]) == (6, 0)
+
+
+# --- the monitor of save_best ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("monitor", "validate_every", "eval_every", "best_step"),
+    [
+        ("val/loss", 2, 1, None),  # The eval reports before the first validation.
+        ("val/probe/score", 1, 2, 4),  # Validation reports before the first eval.
+    ],
+)
+def test_valid_monitor_logs_nothing_with_validation_and_evals(
+    tmp_path: Path, monitor, validate_every, eval_every, best_step,
+) -> None:
+    config = _config(
+        tmp_path / "valid", plugin=PROBE,
+        evals=[_probe("probe", eval_every, scores=[0.9, 0.5, 0.9, 0.1])],
+        data={"num_val_examples": 4},
+        run={
+            "checkpoint": {"save_best": True, "monitor": monitor},
+            "evaluation": {"every_n_steps": validate_every},
+        },
+    )
+    run_dir = tmp_path / "run"
+    assert _finish(_worker(config, run_dir)) == 0, _log(run_dir)
+
+    log = (run_dir / "train.log").read_text()
+    assert "effective batch size" in log  # The log is there, so the next line means something.
+    assert "callbacks.checkpoint" not in log, log
+    rows = [row for row in _rows(run_dir / "metrics.jsonl") if monitor in row]
+    best = min(rows, key=lambda row: row[monitor])
+    payload = torch.load(run_dir / "checkpoints" / "best.pt", weights_only=False)
+    assert payload["best_metric"] == best[monitor]
+    assert payload["best_optimizer_step"] == best["optimizer_step"]
+    assert best_step in (None, best["optimizer_step"])
+
+
+@pytest.mark.parametrize(
+    ("monitor", "early"), [("val/probe/scor", True), ("val/prob/score", False)],
+)
+def test_misspelt_eval_monitor_warns_and_the_run_completes(tmp_path: Path, monitor, early) -> None:
+    config = _config(
+        tmp_path / "typo", plugin=PROBE, evals=[_probe("probe", 1, scores=[0.4, 0.3])],
+        data={"num_val_examples": 4}, max_steps=2,
+        run={
+            "checkpoint": {"save_best": True, "monitor": monitor},
+            "evaluation": {"every_n_steps": 1},
+        },
+    )
+    run_dir = tmp_path / "run"
+    assert _finish(_worker(config, run_dir)) == 0, _log(run_dir)
+
+    log = (run_dir / "train.log").read_text()
+    assert log.count(f"Checkpoint monitor {monitor!r} was missing. Available") == (2 if early else 0)
+    ending = log.partition("best.pt was not written: ")[2]
+    assert repr(monitor) in ending and "val/probe/score" in ending
+    assert not (run_dir / "checkpoints" / "best.pt").exists()
