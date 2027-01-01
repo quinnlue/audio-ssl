@@ -80,8 +80,13 @@ def build_param_groups(
     *,
     weight_decay: float,
     no_weight_decay_patterns: tuple[str, ...],
+    no_weight_decay_1d: bool = False,
 ) -> list[dict]:
     """Split ``module``'s trainable parameters into a decay and a no-decay group.
+
+    ``no_weight_decay_1d`` exempts every parameter of rank <= 1. It defaults to
+    False here so that callers written before it existed keep their groups; the
+    built-in optimizer configs pass their own value, which defaults to True.
 
     Raises if any individual pattern matches zero parameters, or if there are
     no trainable parameters at all.
@@ -94,10 +99,10 @@ def build_param_groups(
         if not param.requires_grad:
             continue
         hit = [pattern for pattern in no_weight_decay_patterns if pattern in name]
-        if hit:
+        for pattern in hit:
+            matched_by_pattern[pattern] += 1
+        if hit or (no_weight_decay_1d and param.ndim <= 1):
             no_decay.append(param)
-            for pattern in hit:
-                matched_by_pattern[pattern] += 1
         else:
             decay.append(param)
     if not decay and not no_decay:
@@ -112,10 +117,11 @@ def build_param_groups(
             "against named_parameters() qualified names."
         )
     logger.info(
-        "param groups for %s: decay=%d no_decay=%d (patterns=%s)",
+        "param groups for %s: decay=%d no_decay=%d (1d=%s patterns=%s)",
         type(module).__name__,
         len(decay),
         len(no_decay),
+        no_weight_decay_1d,
         matched_by_pattern,
     )
     groups: list[dict] = []
@@ -143,6 +149,7 @@ def build_optimizer(
             module,
             weight_decay=config.weight_decay,
             no_weight_decay_patterns=config.no_weight_decay_patterns,
+            no_weight_decay_1d=getattr(config, "no_weight_decay_1d", False),
         )
     type_name = getattr(config, "type", None)
     if not isinstance(type_name, str):

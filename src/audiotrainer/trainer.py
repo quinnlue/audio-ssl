@@ -744,6 +744,7 @@ class Trainer:
             runner_managed=runner_managed,
         )
 
+        _check_optimizer_groups(payload["optimizer_state"], trainer.optimizer, path)
         trainer.optimizer.load_state_dict(payload["optimizer_state"])
         # Rebuild horizon-dependent schedules against the new total_steps.
         scheduler_cfg = train_config.trainer.scheduler
@@ -1334,6 +1335,35 @@ def _broadcast_training_error(exc: BaseException) -> None:
             abort()
     except Exception:
         return
+
+
+def _check_optimizer_groups(
+    saved: dict[str, Any], optimizer: torch.optim.Optimizer, path: Path
+) -> None:
+    """Refuse optimizer state whose parameter groups differ from ``optimizer``'s.
+
+    State is stored by position, so it would land on other parameters, and a saved
+    group's weight decay would replace the current one.
+    """
+    saved_groups = saved.get("param_groups")
+    if saved_groups is None:
+        return
+    groups = optimizer.param_groups
+    old_sizes = [len(group["params"]) for group in saved_groups]
+    new_sizes = [len(group["params"]) for group in groups]
+    decays_exempt = old_sizes == new_sizes and any(
+        new.get("weight_decay") == 0 and old.get("weight_decay")
+        for old, new in zip(saved_groups, groups, strict=True)
+    )
+    if old_sizes != new_sizes or decays_exempt:
+        raise RuntimeError(
+            f"Trainer.from_checkpoint: optimizer parameter groups differ from {path}. "
+            f"Parameters per group: checkpoint={old_sizes}, now={new_sizes}. "
+            "Older versions ignored no_weight_decay_1d and applied weight decay to biases, "
+            "norms and other 1-D parameters, so their optimizer state does not fit. Finish "
+            "this run with the version that started it, or start a run under a new name "
+            "with init_from set to this checkpoint, which keeps the weights only."
+        )
 
 
 def _matches_resume_config(

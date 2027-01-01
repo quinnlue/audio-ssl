@@ -899,8 +899,10 @@ class AudioAugmentorConfig:
 class AdamWOptimizerConfig:
     """AdamW optimizer with configurable weight-decay exclusions.
 
-    ``no_weight_decay_1d`` exempts every rank <= 1 parameter (biases, norm
-    scales, mask tokens). ``no_weight_decay_patterns`` exempts additional
+    ``no_weight_decay_1d`` exempts every rank <= 1 parameter: biases, norm
+    scales, and mask tokens stored as a vector. Parameters of higher rank still
+    decay, such as the MAE mask token ``(1, 1, D)``, the EAT CLS token and learned
+    positions. ``no_weight_decay_patterns`` exempts additional
     parameters by qualified-name substring; every pattern must match at least
     one trainable parameter.
     """

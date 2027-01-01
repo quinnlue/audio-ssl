@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Any
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
 from audiossl.config import OptimizerConfig, SFTObjectiveConfig
@@ -50,6 +49,7 @@ class SFTObjective(Objective):
         if config.freeze_backbone:
             for parameter in self.model.parameters():
                 parameter.requires_grad_(False)
+            self.model.eval()
 
         with runtime_seed_scope(model.config.runtime, "objective/sft"):
             self.head = ClassificationHead(
@@ -58,6 +58,14 @@ class SFTObjective(Objective):
                 config=config.head,
             )
         apply_runtime_to_module(self.head, model.applied_runtime)
+
+    def train(self, mode: bool = True):
+        """Set objective mode while keeping a frozen backbone in eval mode."""
+
+        super().train(mode)
+        if self.config.freeze_backbone:
+            self.model.eval()
+        return self
 
     def forward(self, batch: AudioBatch) -> SFTOutput:
         validate_waveform_batch(batch, owner="SFTObjective")
@@ -114,60 +122,20 @@ class SFTObjective(Objective):
         return metrics
 
     def param_groups(self, config: OptimizerConfig) -> list[dict]:
-        from audiotrainer.optim import build_param_groups
-
+        groups = super().param_groups(config)
         scale = float(self.config.backbone_lr_scale)
         if self.config.freeze_backbone or scale == 1.0:
-            return build_param_groups(
-                self,
-                weight_decay=config.weight_decay,
-                no_weight_decay_patterns=config.no_weight_decay_patterns,
-            )
+            return groups
 
         base_lr = float(config.lr)
-        decay_backbone: list[nn.Parameter] = []
-        no_decay_backbone: list[nn.Parameter] = []
-        decay_head: list[nn.Parameter] = []
-        no_decay_head: list[nn.Parameter] = []
-        patterns = config.no_weight_decay_patterns
-
-        for name, param in self.named_parameters():
-            if not param.requires_grad:
-                continue
-            is_head = name.startswith("head.")
-            hit = [pattern for pattern in patterns if pattern in name]
-            if is_head:
-                (no_decay_head if hit else decay_head).append(param)
-            else:
-                (no_decay_backbone if hit else decay_backbone).append(param)
-
-        groups: list[dict] = []
-        if decay_backbone:
-            groups.append(
-                {
-                    "params": decay_backbone,
-                    "weight_decay": config.weight_decay,
-                    "lr": base_lr * scale,
-                }
-            )
-        if no_decay_backbone:
-            groups.append(
-                {
-                    "params": no_decay_backbone,
-                    "weight_decay": 0.0,
-                    "lr": base_lr * scale,
-                }
-            )
-        if decay_head:
-            groups.append(
-                {"params": decay_head, "weight_decay": config.weight_decay, "lr": base_lr}
-            )
-        if no_decay_head:
-            groups.append({"params": no_decay_head, "weight_decay": 0.0, "lr": base_lr})
-
-        if not groups:
-            raise ValueError("SFTObjective.param_groups: no trainable parameters")
-        return groups
+        head = {id(param) for param in self.head.parameters()}
+        scaled: list[dict] = []
+        for is_head, lr in ((False, base_lr * scale), (True, base_lr)):
+            for group in groups:
+                params = [param for param in group["params"] if (id(param) in head) == is_head]
+                if params:
+                    scaled.append({**group, "params": params, "lr": lr})
+        return scaled
 
 
 __all__ = ["SFTObjective"]

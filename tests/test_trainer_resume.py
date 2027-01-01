@@ -209,6 +209,69 @@ def test_resume_from_missing_file_raises(tmp_path: Path) -> None:
         DEFAULT_CASE.run().resume(tmp_path / "missing.pt")
 
 
+def _use_groups_by_name_only(run: Run, patterns: tuple[str, ...]) -> None:
+    """Group parameters as releases that ignored ``no_weight_decay_1d`` did."""
+
+    def param_groups(config):
+        named = list(run.objective.named_parameters())
+        exempt = [p for n, p in named if p.requires_grad and any(x in n for x in patterns)]
+        ids = {id(p) for p in exempt}
+        decay = [p for _, p in named if p.requires_grad and id(p) not in ids]
+        groups = [
+            {"params": decay, "weight_decay": config.weight_decay},
+            {"params": exempt, "weight_decay": 0.0},
+        ]
+        return [group for group in groups if group["params"]]
+
+    run.objective.param_groups = param_groups
+
+
+@pytest.mark.parametrize("patterns", [(), ("bias", "norm")], ids=["no_patterns", "bias_norm"])
+def test_resume_refuses_a_checkpoint_with_other_optimizer_groups(patterns, tmp_path: Path) -> None:
+    config = DEFAULT_CASE.training_config(
+        max_epochs=1, optimizer=AdamWOptimizerConfig(lr=1e-3, no_weight_decay_patterns=patterns)
+    )
+    checkpoint = epoch_checkpoints(tmp_path)
+    old = DEFAULT_CASE.run(config=config, checkpoint=checkpoint)
+    _use_groups_by_name_only(old, patterns)
+    old.fit()
+    saved = torch.load(tmp_path / "last.pt", weights_only=False)["optimizer_state"]
+    new = DEFAULT_CASE.run(config=config, checkpoint=checkpoint)
+    if patterns:
+        assert len(saved["param_groups"]) == len(new.trainer().optimizer.param_groups) == 2
+
+    extended = replace(
+        config, trainer=replace(config.trainer, loop=replace(config.trainer.loop, max_epochs=2))
+    )
+    with pytest.raises(RuntimeError, match="no_weight_decay_1d.*new name.*init_from"):
+        DEFAULT_CASE.run(config=extended, checkpoint=checkpoint).resume(
+            tmp_path / "last.pt", TrainingTrace()
+        )
+
+
+def test_resume_refuses_equal_group_sizes_that_would_restore_weight_decay(tmp_path: Path) -> None:
+    config = DEFAULT_CASE.training_config(
+        max_epochs=1, optimizer=AdamWOptimizerConfig(lr=1e-3, weight_decay=0.1)
+    )
+    checkpoint = epoch_checkpoints(tmp_path)
+
+    def train_vectors_only(run: Run) -> Run:
+        for param in run.objective.parameters():
+            param.requires_grad_(param.requires_grad and param.ndim <= 1)
+        return run
+
+    old = train_vectors_only(DEFAULT_CASE.run(config=config, checkpoint=checkpoint))
+    _use_groups_by_name_only(old, ())
+    old.fit()
+
+    extended = replace(
+        config, trainer=replace(config.trainer, loop=replace(config.trainer.loop, max_epochs=2))
+    )
+    new = train_vectors_only(DEFAULT_CASE.run(config=extended, checkpoint=checkpoint))
+    with pytest.raises(RuntimeError, match="no_weight_decay_1d"):
+        new.resume(tmp_path / "last.pt", TrainingTrace())
+
+
 class _BatchTracker(Callback):
     def __init__(self, batches: list[torch.Tensor]) -> None:
         self._batches = batches
