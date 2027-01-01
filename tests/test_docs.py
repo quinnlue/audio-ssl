@@ -27,6 +27,8 @@ MARKDOWN = [
     REPO / "README.md",
     REPO / "AGENTS.md",
     REPO / "docs" / "README.md",
+    REPO / "docs" / "INTENT.md",
+    REPO / "docs" / "RULES.md",
     *guide_pages(),
     *sorted((REPO / "docs" / "reference").glob("*.md")),
 ]

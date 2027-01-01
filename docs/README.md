@@ -18,8 +18,11 @@ These pages are enough to train and evaluate models without reading the source.
 | Publish checkpoints to the Hugging Face Hub, or score published ones | [guide/hub.md](guide/hub.md) |
 | Follow runs from a script or another agent | [guide/monitoring.md](guide/monitoring.md) |
 
-[contracts/](contracts/README.md) holds internal design rules for people changing the
-library. You do not need it to use the library.
+Before you change the library, read [INTENT.md](INTENT.md) (what the owner wants) and
+[RULES.md](RULES.md) (the rules every change follows).
+
+[contracts/](contracts/README.md) holds older design notes on single components. Where they
+disagree with RULES.md, RULES.md wins. You do not need them to use the library.
 
 ## Setup
 
