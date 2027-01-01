@@ -6,7 +6,8 @@ One installable library with two import packages:
 - **`audiotrainer`** — training loop, callbacks, optimizers, and augmentation
 
 It is built for AI agents: they write config files, run one command and read JSON files,
-without reading the source. [docs/INTENT.md](docs/INTENT.md) explains the goal and the limits.
+without reading the source. [docs/INTENT.md](docs/INTENT.md) explains the goal, and
+[docs/RULES.md](docs/RULES.md) the rules that changes follow.
 
 Imports stay separate (`import audiossl`, `import audiotrainer`). Modelling code does not depend on the trainer at import time; the trainer depends on `audiossl` at runtime.
 
