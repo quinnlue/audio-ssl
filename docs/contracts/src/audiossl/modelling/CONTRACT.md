@@ -201,7 +201,7 @@ or a non-finite value fails with the parameter name and step.
 | --- | --- |
 | `tests/contracts/test_encoder_parity.py` | Independent PyTorch equations for all registered encoder families, with ragged masks, explicit RoPE positions, and all three Branchformer merge modes |
 | `tests/contracts/test_frontend_parity.py` | PyTorch convolution, patch extraction, time-frequency embeddings, and masked BatchNorm, plus torchaudio Kaldi filterbanks for the EAT front end |
-| `tests/integrations/{hubert,wav2vec2}/` | Randomly initialized Hugging Face speech backbones and the wav2vec 2.0 Gumbel quantizer. These cases run offline with the locked dependencies |
+| `tests/integrations/{hubert,wav2vec2}/` | Randomly initialized Hugging Face speech backbones, the wav2vec 2.0 Gumbel quantizer, and the wav2vec 2.0 contrastive and diversity losses. These cases run offline with the locked dependencies |
 | `tests/contracts/test_objective_parity.py` | Reference forward graphs and criteria for every registered SSL objective, plus DINO center, EMA teacher, and quantizer temperature updates |
 | `tests/reproducibility/` | Seed isolation, numerical fingerprints, and exact continuation after saving and reloading objective, optimizer, and RNG state |
 

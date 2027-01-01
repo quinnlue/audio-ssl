@@ -32,6 +32,11 @@ def sample_negatives(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Sample negative quantized targets for masked wav2vec 2.0 positions.
 
+    Within-clip negatives are drawn from the other masked frames of the same
+    clip, cross-sample negatives from the other masked frames of the whole
+    batch. A frame that has no other masked frame to draw from gets itself;
+    ``wav2vec2_contrastive_loss`` excludes such negatives.
+
     Parameters
     ----------
     quantized_features
@@ -43,9 +48,11 @@ def sample_negatives(
     Returns
     -------
     negatives
-        Sampled negatives with shape ``(num_masked, K, D)``.
+        Sampled negatives with shape ``(num_masked, K, D)``, within-clip
+        negatives first.
     indices
-        Sample indices with shape ``(num_masked, K)``.
+        Positions of the negatives in the flattened ``(B * N, D)`` features,
+        with shape ``(num_masked, K)``.
     """
 
     if quantized_features.ndim != 3:
@@ -60,42 +67,42 @@ def sample_negatives(
         empty = positives.new_empty((total_masked, 0, positives.shape[-1]))
         return empty, torch.empty((total_masked, 0), dtype=torch.long, device=positives.device)
 
-    per_sample = []
     indices = []
     batch, _, _ = quantized_features.shape
     flat = quantized_features.reshape(-1, quantized_features.shape[-1])
+    masked_positions = torch.nonzero(mask_time_indices.reshape(-1), as_tuple=False).flatten()
     rng_device = generator_device(generator)
     for batch_index in range(batch):
         row_positions = torch.nonzero(mask_time_indices[batch_index], as_tuple=False).flatten()
         if row_positions.numel() == 0:
             continue
-        row_features = quantized_features[batch_index, row_positions]
+        row_positions = row_positions + batch_index * mask_time_indices.shape[1]
         for local_index in range(row_positions.numel()):
-            choices = []
             choice_indices = []
             if num_negatives > 0:
                 local_choices = torch.randint(
-                    max(row_features.shape[0] - 1, 1),
+                    max(row_positions.numel() - 1, 1),
                     (num_negatives,),
                     generator=generator,
                     device=rng_device,
                 )
                 local_choices = local_choices + (local_choices >= local_index).long()
-                local_choices = local_choices.clamp_max(row_features.shape[0] - 1)
-                choices.append(row_features[local_choices])
-                choice_indices.append(local_choices)
+                local_choices = local_choices.clamp_max(row_positions.numel() - 1)
+                choice_indices.append(row_positions[local_choices])
             if cross_sample_negatives > 0:
                 flat_choices = torch.randint(
-                    flat.shape[0],
+                    max(total_masked - 1, 1),
                     (cross_sample_negatives,),
                     generator=generator,
                     device=rng_device,
                 )
-                choices.append(flat[flat_choices])
-                choice_indices.append(flat_choices)
-            per_sample.append(torch.cat(choices, dim=0))
+                # ``len(indices)`` is this frame's place among all masked frames.
+                flat_choices = flat_choices + (flat_choices >= len(indices)).long()
+                flat_choices = flat_choices.clamp_max(total_masked - 1)
+                choice_indices.append(masked_positions[flat_choices])
             indices.append(torch.cat(choice_indices, dim=0))
-    return torch.stack(per_sample, dim=0), torch.stack(indices, dim=0)
+    sampled = torch.stack(indices, dim=0)
+    return flat[sampled], sampled
 
 
 def wav2vec2_contrastive_loss(
@@ -113,7 +120,8 @@ def wav2vec2_contrastive_loss(
     ``mask_time_indices`` is objective-specific: ``True`` means a masked
     prediction position. Returned logits have shape ``(num_masked, 1 + K)``,
     where column 0 is the positive target and the remaining columns are
-    negatives.
+    negatives. Negatives whose vector equals the positive are excluded: their
+    logit is ``-inf``. A frame with no other negative contributes zero loss.
     """
 
     if logit_temp <= 0:
@@ -135,6 +143,10 @@ def wav2vec2_contrastive_loss(
     candidates = torch.cat([targets_features.unsqueeze(1), negatives], dim=1)
     logits = F.cosine_similarity(predicted.unsqueeze(1).float(), candidates.float(), dim=-1)
     logits = logits / logit_temp
+    neg_is_pos = (negatives == targets_features.unsqueeze(1)).all(dim=-1)
+    logits = torch.cat(
+        [logits[:, :1], logits[:, 1:].masked_fill(neg_is_pos, float("-inf"))], dim=1
+    )
     targets = torch.zeros(logits.shape[0], dtype=torch.long, device=logits.device)
     loss = F.cross_entropy(logits, targets)
     return loss, logits, targets

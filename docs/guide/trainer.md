@@ -125,6 +125,12 @@ model.safetensors
 differently augmented copies, so they also need an [augmentor](#augmentation). Without one the
 config validates but the run fails.
 
+`wav2vec2` draws `num_negatives` wrong answers for each masked token from the other masked
+tokens of the same clip, and `cross_sample_negatives` (default 0) from the other masked tokens
+of the whole batch. A draw equal to the right answer does not count. The diversity loss and the
+logged `prob_perplexity` and `code_perplexity` also look at masked tokens only, so padding does
+not change them.
+
 `hubert` needs one token every 20 ms, like its teacher, so it needs the waveform front end of
 wav2vec2 and replaces the whole `train` section. The teacher is pinned to a commit of its
 Hugging Face repository (`teacher.encoder_revision`) and downloaded on first use. It also
