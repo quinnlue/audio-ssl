@@ -246,6 +246,85 @@ def test_bad_data_config_is_refused_before_training(root: Path, data: dict, mess
         load_run_spec(_write(root / "configs" / "run.json", data))
 
 
+@pytest.mark.parametrize("data", [_audio(), _mixture()])
+def test_sft_rejects_swapped_validation_labels(root: Path, data: dict) -> None:
+    rows = ({**row, "label": 1 - row["label"]} for row in tone_rows(4, source="swapped"))
+    write_dataset(rows, root / "data" / "swapped", label_names=["high", "low"])
+    config = _write(
+        root / "configs" / "run.json", {**data, "val": "../data/swapped"},
+        objective=c.sft_objective(num_classes=2),
+    )
+
+    with pytest.raises(RunSpecValidationError) as error:
+        load_run_spec(config)
+    for part in ("data/a", "data/swapped", "index 0", "'low'", "'high'", "Rewrite"):
+        assert part in str(error.value)
+
+
+@pytest.mark.parametrize("data", [_audio(), _mixture()])
+@pytest.mark.parametrize("names", [["low"], ["low", "high", "other"], [], None])
+def test_config_accepts_compatible_validation_labels(root: Path, data: dict, names) -> None:
+    rows = list(tone_rows(4, source="compatible"))
+    if names == ["low"]:
+        rows = [row for row in rows if row["label"] == 0]
+    if names is None:
+        for row in rows:
+            del row["label"]
+    write_dataset(rows, root / "data" / "compatible", label_names=names or ())
+    load_run_spec(_write(
+        root / "configs" / "run.json", {**data, "val": "../data/compatible"},
+        objective=c.sft_objective(num_classes=2),
+    ))
+
+
+def test_check_rejects_swapped_eval_labels_without_smoke(root: Path) -> None:
+    rows = ({**row, "label": 1 - row["label"]} for row in tone_rows(4, source="swapped"))
+    write_dataset(rows, root / "data" / "swapped", label_names=["high", "low"])
+    evals = [{"type": "linear_probe", "data": _mixture(val="../data/swapped")}]
+    config = _write(root / "configs" / "run.json", _audio(), evals=evals)
+    result = _realssl("check", config, "--cpu", "--smoke", "none", cwd=root)
+    output = result.stdout + result.stderr
+    assert result.returncode == 2, output
+    for part in ("evals[0].data", "data/a", "data/swapped", "index 0", "'low'", "'high'"):
+        assert part in output
+
+
+@pytest.mark.parametrize("data", [_audio(), _mixture()])
+def test_ssl_check_allows_independent_label_names(root: Path, data: dict) -> None:
+    write_dataset(tone_rows(4, source="unrelated"), root / "data" / "unrelated",
+                  label_names=["rain", "dog"])
+    if data["type"] == "audio":
+        data = {**data, "val": "../data/unrelated"}
+    else:
+        data = {**data, "sources": [
+            data["sources"][0], {"path": "../data/unrelated", "weight": 0.3},
+        ]}
+    config = _write(root / "configs" / "run.json", data)
+    load_run_spec(config)
+    result = _realssl("check", config, "--cpu", "--smoke", "none", cwd=root)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("evaluation", [
+    {"type": "linear_probe"},
+    {"type": "sft", "trainer": {
+        "optimizer": {"type": "adamw", "lr": 0.001},
+        "scheduler": {"type": "constant"},
+        "batch": {"per_device_batch_size": 2},
+        "loop": {"max_steps": 1},
+    }},
+])
+def test_check_rejects_conflicting_labels_in_inherited_eval_data(root: Path, evaluation) -> None:
+    write_dataset(tone_rows(4, source="unrelated"), root / "data" / "unrelated",
+                  label_names=["rain", "dog"])
+    config = _write(root / "configs" / "run.json", _audio(val="../data/unrelated"),
+                    evals=[evaluation])
+    result = _realssl("check", config, "--cpu", "--smoke", "none", cwd=root)
+    assert result.returncode == 2, result.stdout + result.stderr
+    for part in ("evals[0]", "data/a", "data/unrelated", "index 0", "'low'", "'rain'"):
+        assert part in result.stdout + result.stderr
+
+
 def test_a_mixture_needs_max_steps(root: Path) -> None:
     config = _write(root / "configs" / "run.json", _mixture(), max_steps=None)
     with pytest.raises(RunSpecValidationError, match="max_steps=None, but data.type='mixture'"):

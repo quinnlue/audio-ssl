@@ -55,6 +55,12 @@ from `audiossl.data`.
 - It never writes into a non-empty folder. The split appears only when it is complete; a
   killed write can leave a hidden `.<name>-partial-*` folder beside it, which you can delete.
 
+Supervised training (`sft`), linear probes, and supervised fine-tuning evals require train
+and validation to use the same class name for each label ID they both name. The lists can
+have different lengths if they agree at every shared index. A split without class names
+has no indices to compare. `realssl check` and `realssl run` check this before training.
+Self-supervised training with no supervised eval on its data allows independent class lists.
+
 `decoder` says how to read the bytes:
 
 | `decoder` | `audio` holds | Also needed |
@@ -332,6 +338,7 @@ data/missing invalid — data/missing/audiodata.json: manifest must be a readabl
 | `data.sample_rate=..., expected train.model.processor.sr=...` | Make the two equal |
 | `data.crop_seconds=... yields N Kaldi frames, expected 1 to ...target_length=...` | Shorten the crop or raise `target_length` |
 | `data.train='...': .../audiodata.json: manifest must be ...` | The path is wrong or the folder is not a split |
+| `label_names differ at index ...` | Rewrite the splits with a common class order and the matching numeric labels |
 | `data.resolved_train=... is not an absolute path matching data.train=...` | Delete `resolved_train` |
 | `dataset destination must be absent or an empty directory` | Write to a new folder, or delete the old one |
 | `key='...', expected a unique key (duplicate)` | Give every clip its own key |

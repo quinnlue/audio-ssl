@@ -46,6 +46,7 @@ class SupervisedFineTuning(Eval):
     """
 
     resolve_data = True
+    _uses_labels = True
 
     trainer: dict[str, Any]
     data: dict[str, Any] | None = None
@@ -82,10 +83,10 @@ class SupervisedFineTuning(Eval):
     def fingerprint(self) -> str:
         if self.data is None:
             return ""  # The library adds the run's own data.
-        return build_data_source(self.data, "sft.data").fingerprint()
+        return build_data_source(self.data, "sft.data", uses_labels=True).fingerprint()
 
     def run(self, model, ctx: EvalContext) -> dict[str, float]:
-        source = eval_data_source(self.data, "sft.data", ctx)
+        source = eval_data_source(self.data, "sft.data", ctx, uses_labels=True)
         trainer = _build_value(TrainerConfig, self.trainer, "sft.trainer", strict_scalars=True)
         loader = ctx.loader_config()
         val = source.make_val_loader(

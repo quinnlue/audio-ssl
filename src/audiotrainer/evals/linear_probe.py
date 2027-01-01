@@ -44,6 +44,7 @@ class LinearProbe(Eval):
     """
 
     resolve_data = True
+    _uses_labels = True
 
     data: dict[str, Any] | None = None
     pooling: str = "mean"
@@ -67,10 +68,10 @@ class LinearProbe(Eval):
     def fingerprint(self) -> str:
         if self.data is None:
             return ""  # The library adds the run's own data.
-        return build_data_source(self.data, "linear_probe.data").fingerprint()
+        return build_data_source(self.data, "linear_probe.data", uses_labels=True).fingerprint()
 
     def run(self, model, ctx: EvalContext) -> dict[str, float]:
-        source = eval_data_source(self.data, "linear_probe.data", ctx)
+        source = eval_data_source(self.data, "linear_probe.data", ctx, uses_labels=True)
         batch = ctx.run_spec.train.trainer.batch
         batch = replace(
             batch,

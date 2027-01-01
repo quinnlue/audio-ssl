@@ -63,6 +63,23 @@ class LocalAudioSource(DataSource):
 
     def check_objective(self, objective: object) -> None:
         """Reject an objective that the data cannot feed."""
+        if getattr(objective, "type", None) == "sft":
+            self.check_label_names()
+
+    def check_label_names(self) -> None:
+        """Check label IDs when the caller uses labels across splits."""
+
+    def _check_val_label_names(self, train: Path, names: tuple[str, ...]) -> None:
+        val = self._path("val")
+        if val is None or not names:
+            return
+        for index, (expected, actual) in enumerate(zip(names, read_manifest(val).label_names)):
+            if expected != actual:
+                raise ValueError(
+                    f"label_names differ at index {index}: {train} has {expected!r}, "
+                    f"but {val} has {actual!r}. Rewrite the splits so each shared label ID "
+                    "refers to the same class in both folders."
+                )
 
     def _path(self, split: str) -> Path | None:
         written = getattr(self, split)
@@ -175,6 +192,11 @@ class AudioDataSource(LocalAudioSource):
             if path is not None:
                 self._check_split(f"data.{split}", getattr(self, split), path)
         self._check_filters("data.filters", self._filter_paths())
+
+    def check_label_names(self) -> None:
+        if self.val is not None:
+            train = self._path("train")
+            self._check_val_label_names(train, read_manifest(train).label_names)
 
     def fingerprint(self) -> str:
         """Hash the content hashes, filter files and loading options. Reads no audio."""
@@ -391,6 +413,17 @@ class MixtureDataSource(LocalAudioSource):
                 f"data.sources have different label_names {names}; an sft objective needs "
                 "every source to use the same classes"
             )
+        if names:
+            self._check_val_label_names(self._source_path(0), next(iter(names.values())))
+
+    def check_label_names(self) -> None:
+        if self.val is None or not self.sources:
+            return
+        paths = [self._source_path(i) for i in range(len(self.sources))]
+        names = [read_manifest(path).label_names for path in paths]
+        # Mixture batches carry labels only when the sources use the same class list.
+        if all(source_names == names[0] for source_names in names):
+            self._check_val_label_names(paths[0], names[0])
 
     def _source_path(self, number: int) -> Path:
         resolved = self.resolved_sources and self.resolved_sources[number]

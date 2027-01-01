@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from audiotrainer.audio_data import LocalAudioSource
 from audiotrainer.evals.rng import isolate_random_state
 from audiotrainer.evals.source import eval_source_record
 from audiotrainer.provenance import git_state
@@ -41,6 +42,9 @@ def compute_fingerprint(eval_obj: Any, spec: RunSpec) -> str:
         raise TypeError(f"{type(eval_obj).__name__}.fingerprint() must return str, got {value!r}")
     if getattr(eval_obj, "resolve_data", False) and getattr(eval_obj, "data", None) is None:
         data = f"run:{spec.data.fingerprint()}"
+        # Saved run specs skip split checks. Validate before reusing a score.
+        if getattr(eval_obj, "_uses_labels", False) and isinstance(spec.data, LocalAudioSource):
+            spec.data.check_label_names()
         value = f"{value}|{data}" if value else data
     return value
 

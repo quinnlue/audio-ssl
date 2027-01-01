@@ -55,8 +55,11 @@ to `val`: leave unwanted clips out when you write the validation split. A row's 
 | `val` | no | One split, used as it is |
 
 Filters do not apply to a mixture's `val` either. It is one folder, so write one validation
-split that holds the clips you want from all sources, with unique keys and, for labels, the
-sources' `label_names`.
+split that holds the clips you want from all sources, with unique keys. For supervised
+training (`sft`), a linear probe, or a supervised fine-tuning eval, the sources' shared
+class list must agree with `val` at every label ID both lists name. The validation list
+can be shorter or longer. Self-supervised training with no supervised eval on the mixture
+allows independent class lists.
 
 Weights are relative: `0.7, 0.3` and `7, 3` give the same order. The two units give very
 different mixes when clip lengths differ, so there is no default.
@@ -374,6 +377,7 @@ realssl check endless.json --smoke none --cpu
 | `...: N key(s) are also in ..., but sources must not share keys` | The same key is in two sources. Merge them, or give one its own prefix |
 | `data.weight_unit=..., expected one of examples, seconds` | Say which of the two the weights mean |
 | `train.trainer.loop.max_steps=None, but data.type='mixture' needs it` | Set `max_steps` |
+| `label_names differ at index ...` | Rewrite the named splits with a common class order and the matching numeric labels |
 | `data.sources have different label_names` | For `sft`, write the splits with the same `label_names` |
 | `data.resolved_sources=... is not an absolute path matching ...` | Delete `resolved_sources` |
 | `.../summary.json: data_fingerprint=..., but the data and filter files now give ...` | A run cannot be resumed on other data: restore the files, or use a new run folder |
